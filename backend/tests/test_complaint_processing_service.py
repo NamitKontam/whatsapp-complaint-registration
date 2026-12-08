@@ -796,7 +796,7 @@ def test_greeting_starts_new_conversation_without_complaint_details(
     assert result.message.text_content is None
     greeting_reply = get_whatsapp_reply(result)
     assert greeting_reply.startswith(
-        "Hello! 👋 Please describe the issue you want to report."
+        "Hello! Please describe the issue you want to report."
     )
     assert "photo/image" in greeting_reply
     assert "audio/voice message" in greeting_reply
@@ -832,8 +832,12 @@ def test_greeting_preserves_active_draft_and_conversation_state(
         == ConversationState.ASKING_FOR_MORE_INFO
     )
     assert greeting_result.message.text_content is None
-    assert get_whatsapp_reply(greeting_result).startswith(
-        "Hello! Please continue sharing the details of your complaint."
+    greeting_reply = get_whatsapp_reply(greeting_result)
+    assert isinstance(greeting_reply, InteractiveWhatsAppReply)
+    assert greeting_reply.body == "🤔 Want to complete old complaint?"
+    assert greeting_reply.buttons == (
+        {"id": "complaint_resume_old", "title": "Yes"},
+        {"id": "complaint_create_new", "title": "No. Create new"},
     )
 
     yes_result = process_incoming_message(
@@ -863,8 +867,12 @@ def test_greeting_preserves_active_draft_and_conversation_state(
         == ConversationState.AWAITING_ADDITIONAL_INFO
     )
     assert additional_info_greeting.message.text_content is None
-    assert get_whatsapp_reply(additional_info_greeting).startswith(
-        "Hello! Please send the additional information about your complaint."
+    additional_info_reply = get_whatsapp_reply(additional_info_greeting)
+    assert isinstance(additional_info_reply, InteractiveWhatsAppReply)
+    assert additional_info_reply.body == "🤔 Want to complete old complaint?"
+    assert additional_info_reply.buttons == (
+        {"id": "complaint_resume_old", "title": "Yes"},
+        {"id": "complaint_create_new", "title": "No. Create new"},
     )
 
 
@@ -909,7 +917,7 @@ def test_greeting_after_submission_starts_a_new_draft(
     )
     assert greeting_result.message.text_content is None
     assert get_whatsapp_reply(greeting_result).startswith(
-        "Hello! 👋 Please describe the issue you want to report."
+        "Hello! Please describe the issue you want to report."
     )
 
 
@@ -1016,7 +1024,7 @@ def test_greeting_after_expiry_starts_a_fresh_draft(db_session):
     assert greeting_result.complaint.last_activity_at is None
     assert greeting_result.message.text_content is None
     assert get_whatsapp_reply(greeting_result).startswith(
-        "Hello! 👋 Please describe the issue you want to report."
+        "Hello! Please describe the issue you want to report."
     )
 
 
@@ -1951,3 +1959,162 @@ def test_duplicate_incoming_message_does_not_create_duplicate_outbox(
     assert isinstance(expected_reply, InteractiveWhatsAppReply)
     assert outbound_message.body == expected_reply.body
     assert outbound_message.interactive_buttons == list(expected_reply.buttons)
+
+
+def test_greeting_on_active_draft_resume_old_complaint_asking_for_more_info(
+    db_session,
+):
+    first_result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="There is a water leak on my street",
+            whatsapp_message_id="wamid.resume-old-1",
+        ),
+    )
+
+    greeting_result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Hi",
+            whatsapp_message_id="wamid.resume-old-hi",
+        ),
+    )
+    greeting_reply = get_whatsapp_reply(greeting_result)
+    assert isinstance(greeting_reply, InteractiveWhatsAppReply)
+    assert greeting_reply.body == "🤔 Want to complete old complaint?"
+
+    resume_result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.INTERACTIVE,
+            interactive_reply=InteractiveReply(
+                reply_type=InteractiveReplyType.BUTTON,
+                reply_id="complaint_resume_old",
+                title="Yes",
+            ),
+            whatsapp_message_id="wamid.resume-old-yes",
+        ),
+    )
+
+    assert resume_result.resumed_old_complaint is True
+    assert resume_result.complaint.id == first_result.complaint.id
+    assert (
+        resume_result.complaint.conversation_state
+        == ConversationState.ASKING_FOR_MORE_INFO
+    )
+    resume_reply = get_whatsapp_reply(resume_result)
+    assert isinstance(resume_reply, InteractiveWhatsAppReply)
+    assert resume_reply.body.startswith(
+        "Would you like to add more details to your complaint?"
+    )
+    assert resume_reply.buttons == (
+        {"id": "complaint_add_more", "title": "Yes, add details"},
+        {"id": "complaint_submit", "title": "No, submit"},
+    )
+
+
+def test_greeting_on_active_draft_resume_old_complaint_awaiting_additional_info(
+    db_session,
+):
+    first_result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Broken streetlight",
+            whatsapp_message_id="wamid.resume-add-1",
+        ),
+    )
+    process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.INTERACTIVE,
+            interactive_reply=InteractiveReply(
+                reply_type=InteractiveReplyType.BUTTON,
+                reply_id="complaint_add_more",
+                title="Yes, add details",
+            ),
+            whatsapp_message_id="wamid.resume-add-more",
+        ),
+    )
+    process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Hi",
+            whatsapp_message_id="wamid.resume-add-hi",
+        ),
+    )
+
+    resume_result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.INTERACTIVE,
+            interactive_reply=InteractiveReply(
+                reply_type=InteractiveReplyType.BUTTON,
+                reply_id="complaint_resume_old",
+                title="Yes",
+            ),
+            whatsapp_message_id="wamid.resume-add-yes",
+        ),
+    )
+
+    assert resume_result.resumed_old_complaint is True
+    assert resume_result.complaint.id == first_result.complaint.id
+    assert (
+        resume_result.complaint.conversation_state
+        == ConversationState.AWAITING_ADDITIONAL_INFO
+    )
+    resume_reply = get_whatsapp_reply(resume_result)
+    assert isinstance(resume_reply, str)
+    assert "additional information" in resume_reply
+
+
+def test_greeting_on_active_draft_create_new_complaint(db_session):
+    first_result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="There is a water leak on my street",
+            whatsapp_message_id="wamid.create-new-1",
+        ),
+    )
+
+    process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Hi",
+            whatsapp_message_id="wamid.create-new-hi",
+        ),
+    )
+
+    new_result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.INTERACTIVE,
+            interactive_reply=InteractiveReply(
+                reply_type=InteractiveReplyType.BUTTON,
+                reply_id="complaint_create_new",
+                title="No. Create new",
+            ),
+            whatsapp_message_id="wamid.create-new-no",
+        ),
+    )
+
+    assert new_result.created_new_complaint is True
+    assert new_result.complaint.id != first_result.complaint.id
+    assert new_result.complaint.status == ComplaintStatus.DRAFT
+    assert (
+        new_result.complaint.conversation_state
+        == ConversationState.AWAITING_COMPLAINT
+    )
+    db_session.refresh(first_result.complaint)
+    assert first_result.complaint.status == ComplaintStatus.ABANDONED
+
+    new_reply = get_whatsapp_reply(new_result)
+    assert isinstance(new_reply, str)
+    assert new_reply.startswith(
+        "Hello! Please describe the issue you want to report."
+    )

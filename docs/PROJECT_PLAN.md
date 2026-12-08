@@ -12,6 +12,68 @@ The project will be developed incrementally, with each phase understood,
 implemented, and tested before moving to the next. This document is the
 shared project brief and starting point for future work.
 
+### High-Level Architecture Flow (ER Diagram)
+
+```mermaid
+erDiagram
+    META_WHATSAPP_CLOUD_API ||--o{ WEBHOOK_ROUTE : "1. POST /api/webhooks/whatsapp"
+    WEBHOOK_ROUTE ||--o{ POSTGRESQL_DATABASE : "2. Verify signature, parse & save event"
+    WEBHOOK_ROUTE ||--|| META_WHATSAPP_CLOUD_API : "3. Return 200 OK immediately"
+
+    INBOUND_WORKER }o--|| POSTGRESQL_DATABASE : "4. Poll every 5s & claim event"
+    INBOUND_WORKER ||--o{ COMPLAINT_PROCESSING_SERVICE : "5. Download media & process"
+    COMPLAINT_PROCESSING_SERVICE ||--|| CONVERSATION_STATE_MACHINE : "6. Manage user, draft & state"
+    COMPLAINT_PROCESSING_SERVICE ||--|| WHATSAPP_REPLY_SERVICE : "7. Build reply text / buttons"
+    COMPLAINT_PROCESSING_SERVICE ||--o{ POSTGRESQL_DATABASE : "8. Queue reply in outbox"
+
+    OUTBOX_WORKER }o--|| POSTGRESQL_DATABASE : "9. Poll every 5s for due messages"
+    OUTBOX_WORKER ||--o{ META_WHATSAPP_CLOUD_API : "10. Send text / buttons via Graph API"
+
+    META_WHATSAPP_CLOUD_API {
+        string webhook_payload
+        string x_hub_signature_256
+        string graph_api_response
+    }
+
+    WEBHOOK_ROUTE {
+        string file "webhooks.py"
+        string endpoint "/api/webhooks/whatsapp"
+    }
+
+    POSTGRESQL_DATABASE {
+        table inbound_whatsapp_events
+        table users
+        table complaints
+        table complaint_messages
+        table outbound_whatsapp_messages
+    }
+
+    INBOUND_WORKER {
+        string file "whatsapp_inbox_worker.py"
+        int poll_interval_seconds "5"
+    }
+
+    COMPLAINT_PROCESSING_SERVICE {
+        string file "complaint_processing_service.py"
+        string action "process_incoming_message"
+    }
+
+    CONVERSATION_STATE_MACHINE {
+        string file "conversation_service.py"
+        string states "AWAITING_COMPLAINT | ASKING_FOR_MORE_INFO | AWAITING_ADDITIONAL_INFO | COMPLETED"
+    }
+
+    WHATSAPP_REPLY_SERVICE {
+        string file "whatsapp_reply_service.py"
+        string action "get_whatsapp_reply"
+    }
+
+    OUTBOX_WORKER {
+        string file "whatsapp_outbox_worker.py"
+        int poll_interval_seconds "5"
+    }
+```
+
 ## 2. Goals
 
 -   Receive inbound WhatsApp messages through the Meta WhatsApp Cloud
