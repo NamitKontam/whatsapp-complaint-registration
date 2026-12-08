@@ -39,6 +39,12 @@ class Settings(BaseSettings):
         gt=0,
     )
 
+    whatsapp_greeting_cooldown_seconds: int = Field(
+        default=60,
+        gt=0,
+        le=86400,
+    )
+
     whatsapp_outbox_max_attempts: int = Field(
         default=5,
         gt=0,

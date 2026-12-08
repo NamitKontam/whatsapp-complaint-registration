@@ -855,6 +855,7 @@ def test_greeting_preserves_active_draft_and_conversation_state(
             text_content="Hi",
             whatsapp_message_id="wamid.greeting-awaiting-additional",
         ),
+        now=datetime.now(UTC) + timedelta(seconds=61),
     )
 
     assert (
@@ -2118,3 +2119,138 @@ def test_greeting_on_active_draft_create_new_complaint(db_session):
     assert new_reply.startswith(
         "Hello! Please describe the issue you want to report."
     )
+
+
+def test_duplicate_greeting_webhook_delivery_sends_one_greeting(db_session):
+    msg = create_incoming_message(
+        message_type=MessageKind.TEXT,
+        text_content="Hi",
+        whatsapp_message_id="wamid.dup-hi-1",
+    )
+    first = process_incoming_message(db=db_session, message=msg)
+    second = process_incoming_message(db=db_session, message=msg)
+
+    assert first.is_duplicate is False
+    assert first.greeting_suppressed is False
+    assert get_whatsapp_reply(first) is not None
+
+    assert second.is_duplicate is True
+    assert get_whatsapp_reply(second) is None
+
+
+def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import delete, select
+    from sqlalchemy.orm import Session
+    from app.models.user import User
+
+    phone = "919876540099"
+    base_time = datetime(2026, 2, 1, 12, 0, 0, tzinfo=UTC)
+
+    def _send_hi(idx: int):
+        with Session(test_engine) as session:
+            result = process_incoming_message(
+                db=session,
+                message=create_incoming_message(
+                    message_type=MessageKind.TEXT,
+                    text_content="Hi",
+                    whatsapp_number=phone,
+                    whatsapp_message_id=f"wamid.parallel-hi-{idx}",
+                ),
+                now=base_time,
+            )
+            return result.greeting_suppressed
+
+    try:
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            suppressed_flags = list(executor.map(_send_hi, range(5)))
+
+        # Exactly 1 won the claim (greeting_suppressed=False), 4 were suppressed
+        assert suppressed_flags.count(False) == 1
+        assert suppressed_flags.count(True) == 4
+    finally:
+        from sqlalchemy import text
+
+        with Session(test_engine) as cleanup_session:
+            cleanup_session.execute(
+                text(
+                    "TRUNCATE TABLE outbound_whatsapp_messages, complaint_messages, "
+                    "unsupported_whatsapp_messages, complaints, users, "
+                    "inbound_whatsapp_events, pending_whatsapp_statuses CASCADE"
+                )
+            )
+            cleanup_session.commit()
+
+
+def test_greeting_after_cooldown_expires_sends_again(db_session):
+    t0 = datetime(2026, 2, 2, 10, 0, 0, tzinfo=UTC)
+    first = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Hi",
+            whatsapp_message_id="wamid.cooldown-1",
+        ),
+        now=t0,
+    )
+    assert first.greeting_suppressed is False
+    assert get_whatsapp_reply(first) is not None
+
+    within_cooldown = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Hi",
+            whatsapp_message_id="wamid.cooldown-2",
+        ),
+        now=t0 + timedelta(seconds=30),
+    )
+    assert within_cooldown.greeting_suppressed is True
+    assert get_whatsapp_reply(within_cooldown) is None
+
+    after_cooldown = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Hi",
+            whatsapp_message_id="wamid.cooldown-3",
+        ),
+        now=t0 + timedelta(seconds=61),
+    )
+    assert after_cooldown.greeting_suppressed is False
+    assert get_whatsapp_reply(after_cooldown) is not None
+
+
+def test_failed_send_resets_greeting_claim(db_session):
+    from app.services.complaint_processing_service import reset_greeting_claim
+
+    t0 = datetime(2026, 2, 3, 10, 0, 0, tzinfo=UTC)
+    phone = "919876543210"
+    first = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Hi",
+            whatsapp_number=phone,
+            whatsapp_message_id="wamid.reset-claim-1",
+        ),
+        now=t0,
+    )
+    assert first.greeting_suppressed is False
+
+    # Simulate send failure -> reset claim
+    reset_greeting_claim(db_session, first.user.whatsapp_number)
+    db_session.flush()
+
+    retry = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Hi",
+            whatsapp_number=phone,
+            whatsapp_message_id="wamid.reset-claim-2",
+        ),
+        now=t0 + timedelta(seconds=5),
+    )
+    assert retry.greeting_suppressed is False
+    assert get_whatsapp_reply(retry) is not None

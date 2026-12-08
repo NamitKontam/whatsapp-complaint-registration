@@ -3,7 +3,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy import and_, delete, exists, func, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
@@ -400,3 +400,19 @@ async def run_inbound_inbox_worker() -> None:
 
         if not processed:
             await asyncio.sleep(settings.whatsapp_inbox_poll_interval_seconds)
+
+
+def cleanup_old_processed_events(
+    db: Session,
+    *,
+    retention_days: int = 7,
+    now: datetime | None = None,
+) -> int:
+    """Delete processed inbound webhook events older than retention_days."""
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
+    result = db.execute(
+        delete(InboundWhatsAppEvent).where(
+            InboundWhatsAppEvent.created_at < cutoff
+        )
+    )
+    return result.rowcount or 0

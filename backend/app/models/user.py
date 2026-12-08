@@ -28,6 +28,25 @@ class User(Base):
         nullable=True,
     )
 
+    session_state: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default="NEW",
+        default="NEW",
+    )
+
+    last_greeted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

@@ -62,7 +62,7 @@ def get_whatsapp_reply(
 ) -> str | InteractiveWhatsAppReply | None:
     """Choose the appropriate WhatsApp reply for a processed message."""
 
-    if result.is_duplicate:
+    if result.is_duplicate or result.greeting_suppressed:
         return None
 
     if result.is_unsupported:

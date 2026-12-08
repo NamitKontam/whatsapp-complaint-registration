@@ -1,10 +1,12 @@
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
 
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_message import ComplaintMessage, MessageType
@@ -52,6 +54,7 @@ class ComplaintProcessingResult:
     submitted: bool
     needs_more_information: bool
     is_greeting: bool = False
+    greeting_suppressed: bool = False
     is_unsupported: bool = False
     is_ambiguous_reply: bool = False
     resumed_old_complaint: bool = False
@@ -69,6 +72,45 @@ def _map_message_type(message_type: MessageKind) -> MessageType:
         MessageKind.UNSUPPORTED: MessageType.OTHER,
     }
     return mapping[message_type]
+
+
+def _claim_greeting_cooldown(
+    db: Session,
+    user_id: uuid.UUID,
+    now: datetime,
+) -> bool:
+    """Atomically claim the right to send a greeting if cooldown has elapsed."""
+    cooldown_seconds = get_settings().whatsapp_greeting_cooldown_seconds
+    cooldown_cutoff = now - timedelta(seconds=cooldown_seconds)
+    claimed_id = db.scalar(
+        update(User)
+        .where(
+            User.id == user_id,
+            or_(
+                User.last_greeted_at.is_(None),
+                User.last_greeted_at < cooldown_cutoff,
+            ),
+        )
+        .values(
+            last_greeted_at=now,
+            session_state="GREETED",
+            updated_at=now,
+        )
+        .returning(User.id)
+    )
+    return claimed_id is not None
+
+
+def reset_greeting_claim(
+    db: Session,
+    whatsapp_number: str,
+) -> None:
+    """Reset last_greeted_at to NULL if sending the greeting failed."""
+    db.execute(
+        update(User)
+        .where(User.whatsapp_number == whatsapp_number)
+        .values(last_greeted_at=None)
+    )
 
 
 def _get_locked_user(
@@ -567,6 +609,14 @@ async def process_incoming_message(
         # 9. Handle submission before changing the state to COMPLETED.
         submitted = False
         needs_more_information = False
+        greeting_suppressed = False
+
+        if is_greeting:
+            greeting_suppressed = not _claim_greeting_cooldown(
+                db=db,
+                user_id=user.id,
+                now=processing_time,
+            )
 
         if (
             not is_greeting
@@ -601,6 +651,7 @@ async def process_incoming_message(
             submitted=submitted,
             needs_more_information=needs_more_information,
             is_greeting=is_greeting,
+            greeting_suppressed=greeting_suppressed,
             is_unsupported=is_unsupported,
             is_ambiguous_reply=is_ambiguous_reply,
             resumed_old_complaint=resumed_old_complaint,
