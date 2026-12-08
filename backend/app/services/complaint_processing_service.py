@@ -54,6 +54,8 @@ class ComplaintProcessingResult:
     is_greeting: bool = False
     is_unsupported: bool = False
     is_ambiguous_reply: bool = False
+    resumed_old_complaint: bool = False
+    created_new_complaint: bool = False
     unsupported_inbound_message_id: uuid.UUID | None = None
 
 
@@ -472,6 +474,22 @@ async def process_incoming_message(
         is_greeting = message.message_type == MessageKind.TEXT and is_greeting_reply(
             message.text_content or ""
         )
+        interactive_reply_id = (
+            message.interactive_reply.reply_id
+            if message.message_type == MessageKind.INTERACTIVE
+            and message.interactive_reply is not None
+            else None
+        )
+        resumed_old_complaint = interactive_reply_id == "complaint_resume_old"
+        created_new_complaint = interactive_reply_id == "complaint_create_new"
+        if created_new_complaint and complaint is not None:
+            complaint.status = ComplaintStatus.ABANDONED
+            db.flush()
+            complaint = get_or_create_active_complaint(
+                db,
+                user.id,
+                now=processing_time,
+            )
         is_ambiguous_reply = (
             complaint is not None
             and complaint.conversation_state == ConversationState.ASKING_FOR_MORE_INFO
@@ -550,7 +568,13 @@ async def process_incoming_message(
         submitted = False
         needs_more_information = False
 
-        if not is_greeting and not is_unsupported and not is_ambiguous_reply:
+        if (
+            not is_greeting
+            and not is_unsupported
+            and not is_ambiguous_reply
+            and not resumed_old_complaint
+            and not created_new_complaint
+        ):
             if event == ConversationEvent.NO:
                 if complaint is None:
                     raise RuntimeError("Complaint is required to process submission")
@@ -579,6 +603,8 @@ async def process_incoming_message(
             is_greeting=is_greeting,
             is_unsupported=is_unsupported,
             is_ambiguous_reply=is_ambiguous_reply,
+            resumed_old_complaint=resumed_old_complaint,
+            created_new_complaint=created_new_complaint,
             unsupported_inbound_message_id=unsupported_inbound_message_id,
         )
 

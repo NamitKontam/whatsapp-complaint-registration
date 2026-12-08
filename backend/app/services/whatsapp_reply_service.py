@@ -105,23 +105,63 @@ def get_whatsapp_reply(
             "Please describe the issue in detail so we can help. ✍️"
         )
 
-    if result.is_greeting:
+    if result.created_new_complaint:
+        return _with_media_guidance(
+            "Hello! Please describe the issue you want to report. 👋"
+        )
+
+    if result.resumed_old_complaint:
         if result.complaint is None:
-            raise RuntimeError("Greeting result has no complaint")
+            raise RuntimeError("Resumed result has no complaint")
+        if (
+            result.complaint.conversation_state
+            == ConversationState.ASKING_FOR_MORE_INFO
+        ):
+            return InteractiveWhatsAppReply(
+                body=_with_media_guidance(
+                    "Would you like to add more details to your complaint? 🤔"
+                ),
+                buttons=(
+                    {
+                        "id": "complaint_add_more",
+                        "title": "Yes, add details",
+                    },
+                    {
+                        "id": "complaint_submit",
+                        "title": "No, submit",
+                    },
+                ),
+            )
         if (
             result.complaint.conversation_state
             == ConversationState.AWAITING_ADDITIONAL_INFO
         ):
             return _with_media_guidance(
-                "Hello! Please send the additional information about your complaint. 📄"
+                "👍 Please send the additional information about your complaint. 📄"
             )
+        return _with_media_guidance(
+            "Hello! Please describe the issue you want to report. 👋"
+        )
 
-        if (
-            result.complaint.conversation_state
-            == ConversationState.ASKING_FOR_MORE_INFO
-        ):
-            return _with_media_guidance(
-                "Hello! Please continue sharing the details of your complaint. 💬"
+    if result.is_greeting:
+        if result.complaint is None:
+            raise RuntimeError("Greeting result has no complaint")
+        if result.complaint.conversation_state in {
+            ConversationState.ASKING_FOR_MORE_INFO,
+            ConversationState.AWAITING_ADDITIONAL_INFO,
+        }:
+            return InteractiveWhatsAppReply(
+                body="🤔 Want to complete old complaint?",
+                buttons=(
+                    {
+                        "id": "complaint_resume_old",
+                        "title": "Yes",
+                    },
+                    {
+                        "id": "complaint_create_new",
+                        "title": "No. Create new",
+                    },
+                ),
             )
 
         return _with_media_guidance(
