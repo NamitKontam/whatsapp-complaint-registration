@@ -7,7 +7,6 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_message import ComplaintMessage, MessageType
 from app.models.outbound_whatsapp_message import (

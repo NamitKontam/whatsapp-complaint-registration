@@ -48,7 +48,7 @@ def verify_whatsapp_webhook(
 @router.post("/whatsapp")
 async def receive_whatsapp_webhook(
     request: Request,
-    db: Session = Depends(get_db),  # noqa: B008
+    db: Session = Depends(get_db),
     x_hub_signature_256: str | None = Header(default=None),
 ):
     settings = get_settings()
@@ -95,7 +95,7 @@ async def receive_whatsapp_webhook(
         raise HTTPException(
             status_code=400,
             detail="Invalid JSON payload",
-        )
+        ) from None
 
     if not isinstance(payload, dict):
         raise HTTPException(
@@ -136,7 +136,7 @@ async def receive_whatsapp_webhook(
     description="Test endpoint for Swagger: parses any WhatsApp webhook payload using the Pydantic parser and returns normalized messages and status receipts.",
 )
 def test_parse_whatsapp_payload(
-    payload: dict = Body(  # noqa: B008
+    payload: dict = Body( 
         ...,
         openapi_examples={
             "Text Message": {
@@ -302,7 +302,10 @@ def test_parse_whatsapp_payload(
     try:
         return parse_webhook_payload(payload)
     except PayloadValidationError as err:
-        raise HTTPException(status_code=400, detail=str(err))
+        raise HTTPException(
+            status_code=400,
+            detail=str(err),
+        ) from err
 
 
 @router.get(

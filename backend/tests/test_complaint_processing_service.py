@@ -2140,9 +2140,9 @@ def test_duplicate_greeting_webhook_delivery_sends_one_greeting(db_session):
 
 def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
     from concurrent.futures import ThreadPoolExecutor
-    from sqlalchemy import delete, select
+
     from sqlalchemy.orm import Session
-    from app.models.user import User
+
 
     phone = "919876540099"
     base_time = datetime(2026, 2, 1, 12, 0, 0, tzinfo=UTC)

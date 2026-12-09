@@ -78,7 +78,9 @@ def _parse_timestamp(timestamp_val: Any) -> datetime:
                     f"Invalid ISO timestamp format: {timestamp_val}"
                 ) from err
             if dt.tzinfo is None:
-                raise PayloadValidationError("Timestamp must be timezone-aware")
+                raise PayloadValidationError(
+                    "Timestamp must be timezone-aware"
+                ) from None
             return dt.astimezone(UTC)
 
     raise PayloadValidationError(f"Unsupported timestamp type: {type(timestamp_val)}")

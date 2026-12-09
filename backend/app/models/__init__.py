@@ -8,6 +8,8 @@ from app.models.unsupported_whatsapp_message import UnsupportedWhatsAppMessage
 from app.models.user import User
 
 __all__ = [
+    "Admin",
+    "AdminRole",
     "Complaint",
     "ComplaintMessage",
     "InboundWhatsAppEvent",
@@ -15,6 +17,4 @@ __all__ = [
     "PendingWhatsAppStatus",
     "UnsupportedWhatsAppMessage",
     "User",
-    "Admin",
-    "AdminRole",
 ]
