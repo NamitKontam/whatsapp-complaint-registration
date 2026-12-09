@@ -11,32 +11,42 @@ export default function SummaryCards({ summary }) {
     {
       label: "Total Complaints",
       value: summary.total_complaints,
+      trend: "All active & closed records",
       icon: ClipboardList,
-      color: "bg-slate-100 text-slate-700",
+      topBorder: "border-t-4 border-t-[#128C7E]",
+      iconTile: "bg-[#128C7E]/15 text-[#128C7E]",
     },
     {
       label: "Submitted",
       value: summary.submitted,
+      trend: "Awaiting initial triage",
       icon: Inbox,
-      color: "bg-blue-50 text-blue-700",
+      topBorder: "border-t-4 border-t-amber-500",
+      iconTile: "bg-amber-100 text-amber-700",
     },
     {
       label: "Under Review",
       value: summary.under_review,
+      trend: "Currently being investigated",
       icon: Clock,
-      color: "bg-amber-50 text-amber-700",
+      topBorder: "border-t-4 border-t-blue-500",
+      iconTile: "bg-blue-100 text-blue-700",
     },
     {
       label: "Resolved",
       value: summary.resolved,
+      trend: "Completed & closed",
       icon: CheckCircle2,
-      color: "bg-emerald-50 text-emerald-700",
+      topBorder: "border-t-4 border-t-green-500",
+      iconTile: "bg-green-100 text-green-700",
     },
     {
       label: "Rejected",
       value: summary.rejected,
+      trend: "Closed without action",
       icon: XCircle,
-      color: "bg-rose-50 text-rose-700",
+      topBorder: "border-t-4 border-t-red-500",
+      iconTile: "bg-red-100 text-red-700",
     },
   ];
 
@@ -47,19 +57,20 @@ export default function SummaryCards({ summary }) {
         return (
           <div
             key={card.label}
-            className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
+            className={`rounded-xl border border-line bg-white p-5 shadow-[0_2px_8px_rgba(7,94,84,0.10)] transition duration-150 hover:-translate-y-0.5 hover:shadow-[0_6px_16px_rgba(7,94,84,0.16)] dark:bg-[#111B21] ${card.topBorder}`}
           >
             <div className="flex items-center justify-between">
-              <span className="text-sm font-medium text-slate-500">
+              <span className="text-sm font-medium text-muted">
                 {card.label}
               </span>
-              <span className={`rounded-lg p-2 ${card.color}`}>
+              <span
+                className={`flex h-11 w-11 items-center justify-center rounded-lg ${card.iconTile}`}
+              >
                 <Icon className="h-5 w-5" />
               </span>
             </div>
-            <p className="mt-3 text-3xl font-bold text-slate-900">
-              {card.value}
-            </p>
+            <p className="mt-3 text-4xl font-bold text-ink">{card.value}</p>
+            <p className="mt-1.5 text-xs text-muted">{card.trend}</p>
           </div>
         );
       })}
