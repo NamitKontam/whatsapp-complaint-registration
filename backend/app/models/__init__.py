@@ -1,3 +1,4 @@
+from app.models.admin import Admin, AdminRole
 from app.models.complaint import Complaint
 from app.models.complaint_message import ComplaintMessage
 from app.models.inbound_whatsapp_event import InboundWhatsAppEvent
@@ -14,4 +15,6 @@ __all__ = [
     "PendingWhatsAppStatus",
     "UnsupportedWhatsAppMessage",
     "User",
+    "Admin",
+    "AdminRole",
 ]
