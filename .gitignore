@@ -41,5 +41,9 @@ Thumbs.db
 *.dump
 *.sql
 
+# Frontend
+node_modules/
+frontend/dist/
+
 whatsapp_complaint_system_project_plan.md
 commit_log.csv

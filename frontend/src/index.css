@@ -1,0 +1,24 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-wa-green: #25D366;
+  --color-wa-teal: #128C7E;
+  --color-wa-teal-dark: #075E54;
+  --color-wa-tint: #E7F8EE;
+  --color-surface: #E8EEEB;
+  --color-line: #E5E7EB;
+  --color-ink: #111B21;
+  --color-body: #3B4A54;
+  --color-muted: #667781;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+.dark {
+  --color-surface: #0B141A;
+  --color-line: #222E35;
+  --color-ink: #E9EDEF;
+  --color-body: #D1D7DB;
+  --color-muted: #8696A0;
+}

@@ -23,8 +23,8 @@ def create_super_admin() -> None:
         print("Passwords do not match.")
         return
 
-    if len(password) < 12:
-        print("Password must contain at least 12 characters.")
+    if len(password) < 6:
+        print("Password must contain at least 6 characters.")
         return
 
     with SessionLocal() as db:

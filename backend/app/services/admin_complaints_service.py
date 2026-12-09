@@ -1,0 +1,194 @@
+import uuid
+from pathlib import Path
+
+from fastapi import HTTPException, status
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.models.complaint import Complaint, ComplaintStatus
+from app.models.complaint_message import ComplaintMessage
+from app.models.user import User
+from app.schemas.admin_complaints import (
+    ComplaintDetailResponse,
+    ComplaintListItem,
+    ComplaintListResponse,
+    ComplaintMessageItem,
+    ComplaintStatusUpdateResponse,
+)
+
+_VISIBLE_STATUSES = (
+    ComplaintStatus.SUBMITTED,
+    ComplaintStatus.UNDER_REVIEW,
+    ComplaintStatus.RESOLVED,
+    ComplaintStatus.REJECTED,
+)
+
+
+def list_complaints(
+    db: Session,
+    *,
+    q: str | None = None,
+    status_filter: ComplaintStatus | None = None,
+    page: int = 1,
+    page_size: int = 10,
+) -> ComplaintListResponse:
+    """List complaints with optional search, status filter, and pagination."""
+    filters = [Complaint.status.in_(_VISIBLE_STATUSES)]
+    if status_filter is not None:
+        filters.append(Complaint.status == status_filter)
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        filters.append(
+            or_(
+                Complaint.complaint_number.ilike(pattern),
+                User.name.ilike(pattern),
+                User.whatsapp_number.ilike(pattern),
+            )
+        )
+
+    total = (
+        db.scalar(
+            select(func.count(Complaint.id))
+            .join(User, Complaint.user_id == User.id)
+            .where(*filters)
+        )
+        or 0
+    )
+
+    offset = (page - 1) * page_size
+    rows = db.execute(
+        select(Complaint, User)
+        .join(User, Complaint.user_id == User.id)
+        .where(*filters)
+        .order_by(Complaint.created_at.desc())
+        .offset(offset)
+        .limit(page_size)
+    ).all()
+
+    items = [
+        ComplaintListItem(
+            id=complaint.id,
+            complaint_number=complaint.complaint_number or str(complaint.id),
+            customer_name=user.name or user.whatsapp_number,
+            whatsapp_number=user.whatsapp_number,
+            status=complaint.status,
+            created_at=complaint.created_at,
+        )
+        for complaint, user in rows
+    ]
+
+    return ComplaintListResponse(
+        items=items,
+        total=int(total),
+        page=page,
+        page_size=page_size,
+    )
+
+
+def get_complaint_detail(
+    db: Session,
+    *,
+    complaint_id: uuid.UUID,
+) -> ComplaintDetailResponse:
+    """Retrieve a single complaint with its customer info and messages."""
+    row = db.execute(
+        select(Complaint, User)
+        .join(User, Complaint.user_id == User.id)
+        .where(Complaint.id == complaint_id)
+    ).one_or_none()
+
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Complaint not found",
+        )
+
+    complaint, user = row
+    messages = db.scalars(
+        select(ComplaintMessage)
+        .where(ComplaintMessage.complaint_id == complaint.id)
+        .order_by(ComplaintMessage.created_at.asc())
+    ).all()
+
+    return ComplaintDetailResponse(
+        id=complaint.id,
+        complaint_number=complaint.complaint_number or str(complaint.id),
+        customer_name=user.name or user.whatsapp_number,
+        whatsapp_number=user.whatsapp_number,
+        status=complaint.status,
+        created_at=complaint.created_at,
+        messages=[
+            ComplaintMessageItem(
+                id=msg.id,
+                message_type=msg.message_type,
+                text_content=msg.text_content,
+                media_id=msg.media_id,
+                media_mime_type=msg.media_mime_type,
+                has_media=bool(msg.media_storage_key),
+                latitude=msg.latitude,
+                longitude=msg.longitude,
+                location_name=msg.location_name,
+                location_address=msg.location_address,
+                created_at=msg.created_at,
+            )
+            for msg in messages
+        ],
+    )
+
+
+def update_complaint_status(
+    db: Session,
+    *,
+    complaint_id: uuid.UUID,
+    new_status: ComplaintStatus,
+) -> ComplaintStatusUpdateResponse:
+    """Update a complaint's status."""
+    complaint = db.scalar(select(Complaint).where(Complaint.id == complaint_id))
+    if complaint is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Complaint not found",
+        )
+
+    if new_status not in _VISIBLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid admin status transition to {new_status.value}",
+        )
+
+    complaint.status = new_status
+    db.commit()
+    db.refresh(complaint)
+
+    return ComplaintStatusUpdateResponse(
+        id=complaint.id,
+        complaint_number=complaint.complaint_number or str(complaint.id),
+        status=complaint.status,
+    )
+
+
+def get_complaint_media_path(
+    db: Session,
+    *,
+    message_id: uuid.UUID,
+) -> tuple[Path, str | None]:
+    """Resolve and validate the local media file path for a complaint message."""
+    msg = db.scalar(
+        select(ComplaintMessage).where(ComplaintMessage.id == message_id)
+    )
+    if msg is None or not msg.media_storage_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attachment not found",
+        )
+
+    base_dir = get_settings().media_storage_dir.resolve()
+    target_path = (base_dir / msg.media_storage_key).resolve()
+    if not target_path.is_relative_to(base_dir) or not target_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attachment file not found",
+        )
+
+    return target_path, msg.media_mime_type
