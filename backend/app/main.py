@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.routes.admin_auth import router as admin_auth_router
 from app.api.routes.webhooks import router as webhook_router
 from app.services.whatsapp_inbox_worker import run_inbound_inbox_worker
 from app.services.whatsapp_outbox_worker import run_outbox_retry_worker
@@ -43,6 +44,12 @@ app = FastAPI(
 )
 
 app.include_router(webhook_router, prefix="/api/webhooks")
+
+app.include_router(
+    admin_auth_router,
+    prefix="/api/admin/auth",
+    tags=["Admin Authentication"],
+)
 
 
 @app.get("/")
