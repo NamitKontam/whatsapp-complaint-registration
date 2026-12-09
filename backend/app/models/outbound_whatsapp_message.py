@@ -7,6 +7,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -36,6 +37,11 @@ class OutboundWhatsAppMessage(Base):
             "(inbound_message_id IS NULL AND "
             "unsupported_inbound_message_id IS NOT NULL)",
             name="ck_outbox_one_inbound_source",
+        ),
+        Index(
+            "ix_outbound_whatsapp_messages_status_next_attempt_at",
+            "status",
+            "next_attempt_at",
         ),
     )
 
