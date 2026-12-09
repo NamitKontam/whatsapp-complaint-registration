@@ -10,6 +10,17 @@ class Settings(BaseSettings):
     app_name: str = "WhatsApp Complaint Registration System"
     app_env: str = "development"
 
+    # Admin authentication / JWT configuration
+    jwt_secret_key: str | None = None
+
+    jwt_algorithm: str = "HS256"
+
+    access_token_expire_minutes: int = Field(
+        default=30,
+        gt=0,
+        le=1440,
+    )
+
     # Database configuration
     database_url: str | None = None
     migration_database_url: str | None = None
