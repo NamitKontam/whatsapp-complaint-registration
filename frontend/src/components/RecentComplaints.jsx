@@ -20,7 +20,7 @@ function getInitials(name) {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-export default function RecentComplaints({ complaints }) {
+export default function RecentComplaints({ complaints, onViewAll }) {
   const [page, setPage] = useState(1);
   const totalPages = Math.max(1, Math.ceil(complaints.length / PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
@@ -36,12 +36,13 @@ export default function RecentComplaints({ complaints }) {
         <h2 className="border-l-4 border-wa-green pl-3 text-base font-semibold text-ink">
           Recent Complaints
         </h2>
-        <a
-          href="#complaints"
+        <button
+          type="button"
+          onClick={onViewAll}
           className="text-sm font-medium text-wa-teal transition duration-150 hover:text-wa-teal-dark dark:text-wa-green dark:hover:text-emerald-300"
         >
           View all
-        </a>
+        </button>
       </div>
 
       <div className="overflow-x-auto">

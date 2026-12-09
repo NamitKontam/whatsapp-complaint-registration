@@ -1,7 +1,6 @@
 import {
   LayoutDashboard,
   FileText,
-  Users,
   Menu,
   X,
   MessageSquareText,
@@ -9,12 +8,27 @@ import {
 } from "lucide-react";
 
 const NAV_ITEMS = [
-  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard, active: true },
-  { id: "complaints", label: "Complaints", icon: FileText, active: false },
-  { id: "admins", label: "Admins", icon: Users, active: false },
+  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { id: "complaints", label: "Complaints", icon: FileText },
 ];
 
-export default function Sidebar({ isOpen, onClose }) {
+export default function Sidebar({
+  isOpen,
+  onClose,
+  activePage = "dashboard",
+  onNavigate,
+  admin,
+  onLogout,
+}) {
+  const initials = admin?.name
+    ? admin.name
+        .split(/\s+/)
+        .map((p) => p[0])
+        .join("")
+        .slice(0, 2)
+        .toUpperCase()
+    : "AD";
+
   return (
     <>
       {isOpen && (
@@ -51,19 +65,24 @@ export default function Sidebar({ isOpen, onClose }) {
           <nav className="mt-6 space-y-1 px-3">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
+              const isActive = activePage === item.id;
               return (
-                <a
+                <button
                   key={item.id}
-                  href={`#${item.id}`}
-                  className={`flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition duration-150 ${
-                    item.active
+                  type="button"
+                  onClick={() => {
+                    onNavigate?.(item.id);
+                    onClose?.();
+                  }}
+                  className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition duration-150 ${
+                    isActive
                       ? "border-l-[3px] border-[#25D366] bg-white/20 text-white"
                       : "text-white/80 hover:bg-white/10 hover:text-white"
                   }`}
                 >
                   <Icon className="h-5 w-5" />
                   {item.label}
-                </a>
+                </button>
               );
             })}
           </nav>
@@ -73,15 +92,20 @@ export default function Sidebar({ isOpen, onClose }) {
           <div className="flex items-center justify-between gap-3 rounded-lg bg-white/10 px-3 py-2.5">
             <div className="flex items-center gap-2.5">
               <span className="flex h-8 w-8 items-center justify-center rounded-full bg-wa-green text-xs font-semibold text-wa-teal-dark">
-                AD
+                {initials}
               </span>
               <div className="leading-tight">
-                <p className="text-sm font-medium text-white">Admin User</p>
-                <p className="text-xs text-white/65">Administrator</p>
+                <p className="text-sm font-medium text-white">
+                  {admin?.name || "Admin User"}
+                </p>
+                <p className="text-xs text-white/65">
+                  {admin?.role || "Administrator"}
+                </p>
               </div>
             </div>
             <button
               type="button"
+              onClick={onLogout}
               className="rounded-lg p-1.5 text-white/70 transition duration-150 hover:bg-white/10 hover:text-white"
               aria-label="Logout"
               title="Logout"

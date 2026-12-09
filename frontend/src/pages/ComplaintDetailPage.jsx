@@ -1,0 +1,195 @@
+import { useEffect, useState } from "react";
+import { ArrowLeft, MapPin, Image as ImageIcon, Mic } from "lucide-react";
+import { useAuth } from "../context/AuthContext";
+import {
+  fetchComplaintDetail,
+  updateComplaintStatus,
+} from "../services/adminApi";
+
+export default function ComplaintDetailPage({ complaintId, onBack }) {
+  const { token, logout } = useAuth();
+  const [detail, setDetail] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [selectedStatus, setSelectedStatus] = useState("");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [toast, setToast] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    fetchComplaintDetail(token, complaintId)
+      .then((res) => {
+        if (active) {
+          setDetail(res);
+          setSelectedStatus(res.status);
+        }
+      })
+      .catch((err) => {
+        if (err.message === "UNAUTHORIZED") logout();
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, complaintId, logout]);
+
+  async function handleConfirmStatus() {
+    setSaving(true);
+    try {
+      const updated = await updateComplaintStatus(
+        token,
+        complaintId,
+        selectedStatus
+      );
+      setDetail((prev) => ({ ...prev, status: updated.status }));
+      setConfirmOpen(false);
+      setToast(`Status updated to ${updated.status.replace("_", " ")}`);
+      setTimeout(() => setToast(""), 3000);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (loading || !detail) {
+    return (
+      <div className="animate-pulse space-y-4">
+        <div className="h-16 rounded-xl bg-white dark:bg-[#111B21]" />
+        <div className="h-96 rounded-xl bg-white dark:bg-[#111B21]" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-50 rounded-lg bg-wa-teal-dark px-4 py-3 text-sm font-medium text-white shadow-[0_10px_30px_rgba(0,0,0,0.12)]">
+          {toast}
+        </div>
+      )}
+
+      {/* Header Card */}
+      <div className="flex flex-col gap-4 rounded-xl border border-line bg-white p-5 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#111B21] sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="rounded-lg border border-line bg-white p-2 text-body transition duration-150 hover:bg-gray-50 dark:bg-[#182229] dark:hover:bg-white/10"
+            aria-label="Back to complaints"
+          >
+            <ArrowLeft className="h-4 w-4" />
+          </button>
+          <div>
+            <h2 className="text-lg font-semibold text-ink">
+              {detail.complaint_number}
+            </h2>
+            <p className="text-sm text-muted">
+              {detail.customer_name} • {detail.whatsapp_number}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <select
+            value={selectedStatus}
+            onChange={(e) => setSelectedStatus(e.target.value)}
+            className="rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition duration-150 focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
+          >
+            <option value="SUBMITTED">Submitted</option>
+            <option value="UNDER_REVIEW">Under Review</option>
+            <option value="RESOLVED">Resolved</option>
+            <option value="REJECTED">Rejected</option>
+          </select>
+          <button
+            type="button"
+            disabled={selectedStatus === detail.status}
+            onClick={() => setConfirmOpen(true)}
+            className="rounded-lg bg-wa-teal px-4 py-2 text-sm font-semibold text-white transition duration-150 hover:bg-wa-teal-dark disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Update Status
+          </button>
+        </div>
+      </div>
+
+      {/* WhatsApp Chat View */}
+      <div className="rounded-xl border border-line bg-[#EFEAE2] p-5 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#0B141A]">
+        <div className="space-y-3">
+          {detail.messages.map((msg) => (
+            <div key={msg.id} className="flex justify-start">
+              <div className="max-w-lg rounded-xl border border-line bg-white px-4 py-3 text-sm text-ink shadow-sm dark:bg-[#202C33]">
+                {msg.text_content && (
+                  <p className="whitespace-pre-wrap">{msg.text_content}</p>
+                )}
+                {msg.message_type === "IMAGE" && (
+                  <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
+                    <ImageIcon className="h-4 w-4" />
+                    <span>Image attachment ({msg.media_mime_type || "image"})</span>
+                  </div>
+                )}
+                {msg.message_type === "AUDIO" && (
+                  <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
+                    <Mic className="h-4 w-4" />
+                    <span>Audio message ({msg.media_mime_type || "audio"})</span>
+                  </div>
+                )}
+                {msg.message_type === "LOCATION" && (
+                  <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
+                    <MapPin className="h-4 w-4" />
+                    <span>
+                      {msg.location_name || "Location"} ({msg.latitude},{" "}
+                      {msg.longitude})
+                    </span>
+                  </div>
+                )}
+                <p className="mt-1.5 text-right text-[11px] text-muted">
+                  {new Date(msg.created_at).toLocaleString()}
+                </p>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Confirmation Modal */}
+      {confirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-sm rounded-xl border border-line bg-white p-6 shadow-[0_10px_30px_rgba(0,0,0,0.12)] dark:bg-[#111B21]">
+            <h3 className="text-base font-semibold text-ink">
+              Confirm Status Update
+            </h3>
+            <p className="mt-2 text-sm text-muted">
+              Change status of{" "}
+              <span className="font-semibold text-ink">
+                {detail.complaint_number}
+              </span>{" "}
+              to{" "}
+              <span className="font-semibold text-ink">
+                {selectedStatus.replace("_", " ")}
+              </span>
+              ?
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmOpen(false)}
+                className="rounded-lg border border-line bg-white px-4 py-2 text-sm font-medium text-body transition duration-150 hover:bg-gray-50 dark:bg-[#182229] dark:hover:bg-white/10"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleConfirmStatus}
+                className="rounded-lg bg-wa-teal px-4 py-2 text-sm font-semibold text-white transition duration-150 hover:bg-wa-teal-dark disabled:opacity-50"
+              >
+                {saving ? "Updating..." : "Confirm"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
