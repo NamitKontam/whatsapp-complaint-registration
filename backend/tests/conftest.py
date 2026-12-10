@@ -1,9 +1,14 @@
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.jwt import create_access_token
+from app.db.session import get_db
+from app.main import app
+from app.models.admin import Admin, AdminRole
 
 
 @pytest.fixture(scope="session")
@@ -55,3 +60,31 @@ def db_session(test_engine):
         session.close()
         transaction.rollback()
         connection.close()
+
+@pytest.fixture
+def authenticated_admin_client(db_session):
+    """Provide an API client authenticated as an active admin."""
+
+    admin = Admin(
+        name="API Test Admin",
+        email="api-test-admin@example.com",
+        password_hash="test-password-hash",
+        role=AdminRole.ADMIN,
+        is_active=True,
+    )
+    db_session.add(admin)
+    db_session.flush()
+
+    app.dependency_overrides[get_db] = lambda: db_session
+
+    token = create_access_token(str(admin.id))
+
+    client = TestClient(app)
+    client.headers.update(
+        {"Authorization": f"Bearer {token}"}
+    )
+
+    try:
+        yield client, admin
+    finally:
+        app.dependency_overrides.pop(get_db, None)

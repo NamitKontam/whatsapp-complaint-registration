@@ -2162,6 +2162,19 @@ def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
             return result.greeting_suppressed
 
     try:
+        from sqlalchemy import select
+
+        with Session(test_engine) as session:
+            user = session.scalar(
+                select(User).where(
+                    User.whatsapp_number == "+919876540099"
+                )
+            )
+            print("Existing user:", user)
+            print(
+                "Existing last_greeted_at:",
+                user.last_greeted_at if user else None,
+            )
         with ThreadPoolExecutor(max_workers=5) as executor:
             suppressed_flags = list(executor.map(_send_hi, range(5)))
 
