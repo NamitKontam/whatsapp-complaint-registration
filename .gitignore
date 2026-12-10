@@ -44,6 +44,7 @@ Thumbs.db
 # Frontend
 node_modules/
 frontend/dist/
+frontend/.vite/
 
 whatsapp_complaint_system_project_plan.md
 commit_log.csv
