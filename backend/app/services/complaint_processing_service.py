@@ -365,6 +365,8 @@ def _enqueue_outbound_reply(
     db: Session,
     result: ComplaintProcessingResult,
     recipient: str,
+    *,
+    inbox_event_id: uuid.UUID | None = None,
 ) -> None:
     # Import locally to avoid a circular import:
     # whatsapp_reply_service imports ComplaintProcessingResult.
@@ -386,12 +388,25 @@ def _enqueue_outbound_reply(
         body = reply
         interactive_buttons = None
 
-    if result.message is None and result.unsupported_inbound_message_id is None:
-        raise RuntimeError("Outbound reply has no associated inbound message")
+    if result.message is not None:
+        inbound_message_id = result.message.id
+        unsupported_inbound_message_id = None
+        outbound_event_id = None
+    elif result.unsupported_inbound_message_id is not None:
+        inbound_message_id = None
+        unsupported_inbound_message_id = result.unsupported_inbound_message_id
+        outbound_event_id = None
+    elif inbox_event_id is not None:
+        inbound_message_id = None
+        unsupported_inbound_message_id = None
+        outbound_event_id = inbox_event_id
+    else:
+        raise RuntimeError("Outbound reply has no associated inbound source")
 
     outbound_message = OutboundWhatsAppMessage(
-        inbound_message_id=result.message.id if result.message is not None else None,
-        unsupported_inbound_message_id=result.unsupported_inbound_message_id,
+        inbound_message_id=inbound_message_id,
+        unsupported_inbound_message_id=unsupported_inbound_message_id,
+        inbound_event_id=outbound_event_id,
         complaint_id=result.complaint.id if result.complaint is not None else None,
         recipient=recipient,
         body=body,
@@ -663,6 +678,7 @@ async def process_incoming_message(
             db=db,
             result=result,
             recipient=message.whatsapp_number,
+            inbox_event_id=inbox_event_id,
         )
 
         # 12. Commit the complaint, inbound message, and outbox together.
