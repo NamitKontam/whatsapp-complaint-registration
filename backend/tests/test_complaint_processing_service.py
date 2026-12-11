@@ -1,11 +1,18 @@
 import asyncio
+import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 import pytest
 
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_message import ComplaintMessage, MessageType
+from app.models.inbound_whatsapp_event import (
+    InboundEventStatus,
+    InboundEventType,
+    InboundWhatsAppEvent,
+)
 from app.models.outbound_whatsapp_message import (
     OutboundMessageStatus,
     OutboundWhatsAppMessage,
@@ -19,6 +26,7 @@ from app.schemas.whatsapp_message import (
     MessageKind,
 )
 from app.services import complaint_processing_service as processing_service
+from app.services import whatsapp_inbox_worker
 from app.services.complaint_processing_service import (
     _build_duplicate_result,
     _classify_message_event,
@@ -37,10 +45,15 @@ from app.services.complaint_service import (
 )
 from app.services.conversation_service import ConversationEvent
 from app.services.user_service import get_or_create_user
+from app.services.whatsapp_inbox_service import persist_webhook_events
+from app.services.whatsapp_inbox_worker import (
+    process_one_inbound_event,
+)
 from app.services.whatsapp_media_service import (
     WhatsAppMediaDownload,
     WhatsAppMediaDownloadError,
 )
+from app.services.whatsapp_payload_service import ParsedWebhookPayload
 from app.services.whatsapp_reply_service import (
     InteractiveWhatsAppReply,
     get_whatsapp_reply,
@@ -50,6 +63,63 @@ from app.services.whatsapp_reply_service import (
 def process_incoming_message(**kwargs):
     return asyncio.run(async_process_incoming_message(**kwargs))
 
+
+def _create_inbound_event(db, message):
+    event = InboundWhatsAppEvent(
+        event_key=f"test:{uuid.uuid4().hex}",
+        event_type=InboundEventType.MESSAGE,
+        status=InboundEventStatus.PENDING,
+        whatsapp_message_id=message.whatsapp_message_id,
+        sender_identifier=message.whatsapp_number,
+        provider_timestamp=message.timestamp,
+        event_payload=message.model_dump(mode="json"),
+    )
+
+    db.add(event)
+    db.flush()
+    return event
+
+
+def _process_inbound_event_with_result(*, db, event, now=None):
+    worker_id = "test-worker"
+    results = []
+    original_process = whatsapp_inbox_worker.process_incoming_message
+
+    async def capture_result(**kwargs):
+        if now is not None:
+            kwargs["now"] = now
+        result = await original_process(**kwargs)
+        results.append(result)
+        return result
+
+    with patch.object(
+        whatsapp_inbox_worker,
+        "process_incoming_message",
+        capture_result,
+    ):
+        processed = asyncio.run(
+            process_one_inbound_event(
+                db,
+                worker_id=worker_id,
+            )
+        )
+
+    assert processed is True
+
+    db.refresh(event)
+    assert event.status == InboundEventStatus.COMPLETED
+    assert len(results) == 1
+
+    return results[0], event
+
+
+def process_incoming_message_with_inbox_event(*, db, message, now=None):
+    event = _create_inbound_event(db, message)
+    return _process_inbound_event_with_result(
+        db=db,
+        event=event,
+        now=now,
+    )
 
 @pytest.mark.parametrize(
     ("incoming_type", "expected_type"),
@@ -780,7 +850,7 @@ def test_process_incoming_message_creates_user_and_draft(
 def test_greeting_starts_new_conversation_without_complaint_details(
     db_session,
 ):
-    result = process_incoming_message(
+    result, event = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -791,16 +861,85 @@ def test_greeting_starts_new_conversation_without_complaint_details(
 
     assert result.event == ConversationEvent.MESSAGE_RECEIVED
     assert result.is_greeting is True
-    assert result.complaint.status == ComplaintStatus.DRAFT
-    assert result.complaint.conversation_state == ConversationState.AWAITING_COMPLAINT
-    assert result.message.text_content is None
-    greeting_reply = get_whatsapp_reply(result)
-    assert greeting_reply.startswith(
-        "Hello! Please describe the issue you want to report."
+
+    # A greeting must not create a complaint draft.
+    assert result.complaint is None
+    assert result.message is None
+
+    # The user should still be created or retrieved.
+    user = (
+        db_session.query(User)
+        .filter_by(whatsapp_number=result.user.whatsapp_number)
+        .one()
     )
-    assert "photo/image" in greeting_reply
-    assert "audio/voice message" in greeting_reply
-    assert "location" in greeting_reply
+    assert user is not None
+
+    # Verify that the reply was queued against the inbox event.
+    outbound_message = (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(inbound_event_id=event.id)
+        .one()
+    )
+
+    assert outbound_message.recipient == "919876543210"
+    assert outbound_message.status == OutboundMessageStatus.PENDING
+
+    # The first-time user should receive the welcome menu.
+    assert outbound_message.interactive_buttons == [
+        {
+            "id": "menu_register_complaint",
+            "title": "Register a Complaint",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "visible_status",
+    [ComplaintStatus.UNDER_REVIEW, ComplaintStatus.RESOLVED],
+)
+def test_visible_complaint_status_qualifies_for_returning_user_menu(
+    db_session,
+    visible_status,
+):
+    user = get_or_create_user(db_session, "919876543212")
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number=f"CMP-{visible_status.value}",
+        status=visible_status,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+
+    greeting_result, _ = process_incoming_message_with_inbox_event(
+        db=db_session,
+        message=create_incoming_message(
+            MessageKind.TEXT,
+            whatsapp_number="919876543212",
+            text_content="Hi",
+            whatsapp_message_id=f"wamid.visible-{visible_status.value}-hi",
+        ),
+    )
+
+    assert greeting_result.has_submitted_complaints is True
+    greeting_reply = get_whatsapp_reply(greeting_result)
+    assert isinstance(greeting_reply, InteractiveWhatsAppReply)
+    assert {
+        "id": "menu_view_status",
+        "title": "View Complaint Status",
+    } in greeting_reply.buttons
+
+    status_result, _ = process_incoming_message_with_inbox_event(
+        db=db_session,
+        message=create_interactive_button_message(
+            "menu_view_status",
+            f"wamid.visible-{visible_status.value}-status",
+        ).model_copy(update={"whatsapp_number": "919876543212"}),
+    )
+
+    assert status_result.complaint_statuses == (
+        (complaint.complaint_number, visible_status),
+    )
 
 
 def test_greeting_preserves_active_draft_and_conversation_state(
@@ -815,7 +954,7 @@ def test_greeting_preserves_active_draft_and_conversation_state(
         ),
     )
 
-    greeting_result = process_incoming_message(
+    greeting_result, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -831,13 +970,16 @@ def test_greeting_preserves_active_draft_and_conversation_state(
         greeting_result.complaint.conversation_state
         == ConversationState.ASKING_FOR_MORE_INFO
     )
-    assert greeting_result.message.text_content is None
+    assert greeting_result.message is None
     greeting_reply = get_whatsapp_reply(greeting_result)
     assert isinstance(greeting_reply, InteractiveWhatsAppReply)
-    assert greeting_reply.body == "🤔 Want to complete old complaint?"
+    assert greeting_reply.body == (
+        "You have an unfinished complaint. What would you like to do?"
+    )
     assert greeting_reply.buttons == (
-        {"id": "complaint_resume_old", "title": "Yes"},
-        {"id": "complaint_create_new", "title": "No. Create new"},
+        {"id": "complaint_resume_old", "title": "Continue Previous"},
+        {"id": "complaint_discard_old", "title": "Discard Previous"},
+        {"id": "complaint_create_new", "title": "Register New"},
     )
 
     yes_result = process_incoming_message(
@@ -848,7 +990,7 @@ def test_greeting_preserves_active_draft_and_conversation_state(
             whatsapp_message_id="wamid.greeting-active-yes",
         ),
     )
-    additional_info_greeting = process_incoming_message(
+    additional_info_greeting, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -867,17 +1009,20 @@ def test_greeting_preserves_active_draft_and_conversation_state(
         additional_info_greeting.complaint.conversation_state
         == ConversationState.AWAITING_ADDITIONAL_INFO
     )
-    assert additional_info_greeting.message.text_content is None
+    assert additional_info_greeting.message is None
     additional_info_reply = get_whatsapp_reply(additional_info_greeting)
     assert isinstance(additional_info_reply, InteractiveWhatsAppReply)
-    assert additional_info_reply.body == "🤔 Want to complete old complaint?"
+    assert additional_info_reply.body == (
+        "You have an unfinished complaint. What would you like to do?"
+    )
     assert additional_info_reply.buttons == (
-        {"id": "complaint_resume_old", "title": "Yes"},
-        {"id": "complaint_create_new", "title": "No. Create new"},
+        {"id": "complaint_resume_old", "title": "Continue Previous"},
+        {"id": "complaint_discard_old", "title": "Discard Previous"},
+        {"id": "complaint_create_new", "title": "Register New"},
     )
 
 
-def test_greeting_after_submission_starts_a_new_draft(
+def test_greeting_after_submission_does_not_create_a_new_draft(
     db_session,
 ):
     first_result = process_incoming_message(
@@ -898,7 +1043,7 @@ def test_greeting_after_submission_starts_a_new_draft(
         ),
     )
 
-    greeting_result = process_incoming_message(
+    greeting_result, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -910,16 +1055,20 @@ def test_greeting_after_submission_starts_a_new_draft(
     assert submission_result.submitted is True
     assert submission_result.complaint.status == ComplaintStatus.SUBMITTED
     assert greeting_result.is_greeting is True
-    assert greeting_result.complaint.id != first_result.complaint.id
-    assert greeting_result.complaint.status == ComplaintStatus.DRAFT
+    assert greeting_result.complaint is None
+    assert greeting_result.message is None
     assert (
-        greeting_result.complaint.conversation_state
-        == ConversationState.AWAITING_COMPLAINT
+        db_session.query(Complaint)
+        .filter(
+            Complaint.user_id == first_result.user.id,
+            Complaint.status == ComplaintStatus.DRAFT,
+        )
+        .count()
+        == 0
     )
-    assert greeting_result.message.text_content is None
-    assert get_whatsapp_reply(greeting_result).startswith(
-        "Hello! Please describe the issue you want to report."
-    )
+    greeting_reply = get_whatsapp_reply(greeting_result)
+    assert isinstance(greeting_reply, InteractiveWhatsAppReply)
+    assert greeting_reply.body == "👋 Welcome! How can I help you today?"
 
 
 def test_expired_draft_is_abandoned_and_history_is_retained(db_session):
@@ -975,7 +1124,7 @@ def test_greeting_does_not_refresh_active_draft_activity(db_session):
     first_result.complaint.last_activity_at = last_activity
     db_session.flush()
 
-    greeting_result = process_incoming_message(
+    greeting_result, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             MessageKind.TEXT,
@@ -988,10 +1137,10 @@ def test_greeting_does_not_refresh_active_draft_activity(db_session):
     assert greeting_result.complaint.id == first_result.complaint.id
     assert greeting_result.complaint.status == ComplaintStatus.DRAFT
     assert greeting_result.complaint.last_activity_at == last_activity
-    assert greeting_result.message.text_content is None
+    assert greeting_result.message is None
 
 
-def test_greeting_after_expiry_starts_a_fresh_draft(db_session):
+def test_greeting_after_expiry_does_not_create_a_fresh_draft(db_session):
     last_activity = datetime(2026, 1, 1, tzinfo=UTC)
     first_result = process_incoming_message(
         db=db_session,
@@ -1006,7 +1155,7 @@ def test_greeting_after_expiry_starts_a_fresh_draft(db_session):
     first_result.complaint.last_activity_at = last_activity
     db_session.flush()
 
-    greeting_result = process_incoming_message(
+    greeting_result, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             MessageKind.TEXT,
@@ -1017,16 +1166,20 @@ def test_greeting_after_expiry_starts_a_fresh_draft(db_session):
     )
 
     assert first_result.complaint.status == ComplaintStatus.ABANDONED
-    assert greeting_result.complaint.id != first_result.complaint.id
-    assert greeting_result.complaint.status == ComplaintStatus.DRAFT
-    assert greeting_result.complaint.conversation_state == (
-        ConversationState.AWAITING_COMPLAINT
+    assert greeting_result.complaint is None
+    assert greeting_result.message is None
+    assert (
+        db_session.query(Complaint)
+        .filter(
+            Complaint.user_id == first_result.user.id,
+            Complaint.status == ComplaintStatus.DRAFT,
+        )
+        .count()
+        == 0
     )
-    assert greeting_result.complaint.last_activity_at is None
-    assert greeting_result.message.text_content is None
-    assert get_whatsapp_reply(greeting_result).startswith(
-        "Hello! Please describe the issue you want to report."
-    )
+    greeting_reply = get_whatsapp_reply(greeting_result)
+    assert isinstance(greeting_reply, InteractiveWhatsAppReply)
+    assert greeting_reply.body == "👋 Hello! Welcome. How can I help you today?"
 
 
 def test_activity_timestamp_updates_only_for_meaningful_messages(db_session):
@@ -1053,7 +1206,7 @@ def test_activity_timestamp_updates_only_for_meaningful_messages(db_session):
         now=first_activity + timedelta(hours=1),
     )
     yes_activity = yes_result.complaint.last_activity_at
-    greeting_result = process_incoming_message(
+    greeting_result, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             MessageKind.TEXT,
@@ -1589,6 +1742,7 @@ def test_add_more_button_accepts_followup_details(
     )
 
     assert add_more_result.event == ConversationEvent.YES
+    assert add_more_result.stale_complaint_action is False
     assert add_more_result.complaint.id == first_result.complaint.id
     assert (
         add_more_result.complaint.conversation_state
@@ -1644,6 +1798,7 @@ def test_submit_button_submits_complaint_with_meaningful_details(
     )
 
     assert submit_result.event == ConversationEvent.NO
+    assert submit_result.stale_complaint_action is False
     assert submit_result.submitted is True
     assert submit_result.complaint.id == first_result.complaint.id
     assert submit_result.complaint.status == ComplaintStatus.SUBMITTED
@@ -1696,6 +1851,45 @@ def test_submit_button_without_meaningful_details_keeps_draft(
     assert result.message.text_content is None
     assert result.message.message_type == MessageType.OTHER
     assert "more information" in get_whatsapp_reply(result)
+
+
+@pytest.mark.parametrize(
+    ("reply_id", "message_id"),
+    [
+        ("complaint_add_more", "wamid.stale-add-more"),
+        ("complaint_submit", "wamid.stale-submit"),
+    ],
+)
+def test_stale_complaint_action_without_active_draft(
+    db_session,
+    reply_id,
+    message_id,
+):
+    result, event = process_incoming_message_with_inbox_event(
+        db=db_session,
+        message=create_interactive_button_message(reply_id, message_id),
+    )
+
+    assert event.status == InboundEventStatus.COMPLETED
+    assert result.stale_complaint_action is True
+    assert result.event is None
+    assert result.complaint is None
+    assert result.message is None
+    assert result.submitted is False
+    assert result.needs_more_information is False
+    assert result.created_new_complaint is False
+    assert (
+        db_session.query(Complaint)
+        .filter(Complaint.user_id == result.user.id)
+        .count()
+        == 0
+    )
+    assert (
+        db_session.query(ComplaintMessage)
+        .filter_by(whatsapp_message_id=message_id)
+        .count()
+        == 0
+    )
 
 
 def test_process_incoming_message_no_submits_complaint(
@@ -1974,7 +2168,7 @@ def test_greeting_on_active_draft_resume_old_complaint_asking_for_more_info(
         ),
     )
 
-    greeting_result = process_incoming_message(
+    greeting_result, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -1984,9 +2178,16 @@ def test_greeting_on_active_draft_resume_old_complaint_asking_for_more_info(
     )
     greeting_reply = get_whatsapp_reply(greeting_result)
     assert isinstance(greeting_reply, InteractiveWhatsAppReply)
-    assert greeting_reply.body == "🤔 Want to complete old complaint?"
+    assert greeting_reply.body == (
+        "You have an unfinished complaint. What would you like to do?"
+    )
+    assert greeting_reply.buttons == (
+        {"id": "complaint_resume_old", "title": "Continue Previous"},
+        {"id": "complaint_discard_old", "title": "Discard Previous"},
+        {"id": "complaint_create_new", "title": "Register New"},
+    )
 
-    resume_result = process_incoming_message(
+    resume_result, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.INTERACTIVE,
@@ -2039,7 +2240,7 @@ def test_greeting_on_active_draft_resume_old_complaint_awaiting_additional_info(
             whatsapp_message_id="wamid.resume-add-more",
         ),
     )
-    process_incoming_message(
+    process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -2048,7 +2249,7 @@ def test_greeting_on_active_draft_resume_old_complaint_awaiting_additional_info(
         ),
     )
 
-    resume_result = process_incoming_message(
+    resume_result, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.INTERACTIVE,
@@ -2082,7 +2283,7 @@ def test_greeting_on_active_draft_create_new_complaint(db_session):
         ),
     )
 
-    process_incoming_message(
+    process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -2091,7 +2292,7 @@ def test_greeting_on_active_draft_create_new_complaint(db_session):
         ),
     )
 
-    new_result = process_incoming_message(
+    new_result, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.INTERACTIVE,
@@ -2127,64 +2328,176 @@ def test_duplicate_greeting_webhook_delivery_sends_one_greeting(db_session):
         text_content="Hi",
         whatsapp_message_id="wamid.dup-hi-1",
     )
-    first = process_incoming_message(db=db_session, message=msg)
-    second = process_incoming_message(db=db_session, message=msg)
+    parsed_payload = ParsedWebhookPayload(messages=[msg])
+    assert persist_webhook_events(db_session, parsed_payload) == 1
+    assert persist_webhook_events(db_session, parsed_payload) == 0
+
+    event = (
+        db_session.query(InboundWhatsAppEvent)
+        .filter_by(whatsapp_message_id=msg.whatsapp_message_id)
+        .one()
+    )
+    first, event = _process_inbound_event_with_result(
+        db=db_session,
+        event=event,
+    )
 
     assert first.is_duplicate is False
     assert first.greeting_suppressed is False
     assert get_whatsapp_reply(first) is not None
+    assert event.status == InboundEventStatus.COMPLETED
 
-    assert second.is_duplicate is True
-    assert get_whatsapp_reply(second) is None
+    assert (
+        db_session.query(InboundWhatsAppEvent)
+        .filter_by(whatsapp_message_id=msg.whatsapp_message_id)
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(inbound_event_id=event.id)
+        .count()
+        == 1
+    )
 
 
 def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
     from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
 
     from sqlalchemy.orm import Session
 
+    phone = f"91{uuid.uuid4().int % 10_000_000_000:010d}"
+    messages = [
+        create_incoming_message(
+            message_type=MessageKind.TEXT,
+            text_content="Hi",
+            whatsapp_number=phone,
+            whatsapp_message_id=f"wamid.parallel-hi-{uuid.uuid4().hex}-{idx}",
+        )
+        for idx in range(5)
+    ]
 
-    phone = "919876540099"
-    base_time = datetime(2026, 2, 1, 12, 0, 0, tzinfo=UTC)
-
-    def _send_hi(idx: int):
-        with Session(test_engine) as session:
-            result = process_incoming_message(
-                db=session,
-                message=create_incoming_message(
-                    message_type=MessageKind.TEXT,
-                    text_content="Hi",
-                    whatsapp_number=phone,
-                    whatsapp_message_id=f"wamid.parallel-hi-{idx}",
-                ),
-                now=base_time,
+    with Session(test_engine) as session:
+        outstanding_event = (
+            session.query(InboundWhatsAppEvent.id)
+            .filter(
+                InboundWhatsAppEvent.status.in_(
+                    (
+                        InboundEventStatus.PENDING,
+                        InboundEventStatus.PROCESSING,
+                        InboundEventStatus.RETRY_SCHEDULED,
+                    )
+                )
             )
-            return result.greeting_suppressed
+            .first()
+        )
+        assert outstanding_event is None, (
+            "The parallel greeting test requires an empty pending inbox"
+        )
+
+        events = [_create_inbound_event(session, message) for message in messages]
+        event_ids = [event.id for event in events]
+        session.commit()
+
+    results = []
+    results_lock = Lock()
+    original_process = whatsapp_inbox_worker.process_incoming_message
+
+    async def capture_result(**kwargs):
+        result = await original_process(**kwargs)
+        with results_lock:
+            results.append(result)
+        return result
+
+    def _drain_inbox(worker_index: int):
+        async def drain():
+            deadline = asyncio.get_running_loop().time() + 10
+            while True:
+                with Session(test_engine) as session:
+                    await process_one_inbound_event(
+                        session,
+                        worker_id=f"parallel-greeting-worker-{worker_index}",
+                    )
+
+                with Session(test_engine) as session:
+                    pending_event = (
+                        session.query(InboundWhatsAppEvent.id)
+                        .filter(
+                            InboundWhatsAppEvent.id.in_(event_ids),
+                            InboundWhatsAppEvent.status.in_(
+                                (
+                                    InboundEventStatus.PENDING,
+                                    InboundEventStatus.PROCESSING,
+                                    InboundEventStatus.RETRY_SCHEDULED,
+                                )
+                            ),
+                        )
+                        .first()
+                    )
+
+                if pending_event is None:
+                    return
+
+                if asyncio.get_running_loop().time() >= deadline:
+                    pytest.fail("The inbox workers did not finish all greeting events")
+                await asyncio.sleep(0.01)
+
+        asyncio.run(drain())
 
     try:
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            suppressed_flags = list(executor.map(_send_hi, range(5)))
+        with (
+            patch.object(
+                whatsapp_inbox_worker,
+                "process_incoming_message",
+                capture_result,
+            ),
+            ThreadPoolExecutor(max_workers=5) as executor,
+        ):
+            list(executor.map(_drain_inbox, range(5)))
 
-        # Exactly 1 won the claim (greeting_suppressed=False), 4 were suppressed
-        assert suppressed_flags.count(False) == 1
-        assert suppressed_flags.count(True) == 4
-    finally:
-        from sqlalchemy import text
-
-        with Session(test_engine) as cleanup_session:
-            cleanup_session.execute(
-                text(
-                    "TRUNCATE TABLE outbound_whatsapp_messages, complaint_messages, "
-                    "unsupported_whatsapp_messages, complaints, users, "
-                    "inbound_whatsapp_events, pending_whatsapp_statuses CASCADE"
+        with Session(test_engine) as session:
+            completed_count = (
+                session.query(InboundWhatsAppEvent)
+                .filter(
+                    InboundWhatsAppEvent.id.in_(event_ids),
+                    InboundWhatsAppEvent.status == InboundEventStatus.COMPLETED,
                 )
+                .count()
+            )
+            outbox_count = (
+                session.query(OutboundWhatsAppMessage)
+                .filter(
+                    OutboundWhatsAppMessage.inbound_event_id.in_(event_ids)
+                )
+                .count()
+            )
+
+        assert completed_count == len(messages)
+        assert len(results) == len(messages)
+        assert all(result.is_greeting for result in results)
+        assert sum(result.greeting_suppressed for result in results) == 4
+        assert sum(not result.greeting_suppressed for result in results) == 1
+        assert outbox_count == 1
+    finally:
+        with Session(test_engine) as cleanup_session:
+            cleanup_session.query(OutboundWhatsAppMessage).filter(
+                OutboundWhatsAppMessage.inbound_event_id.in_(event_ids)
+            ).delete(synchronize_session=False)
+            cleanup_session.query(InboundWhatsAppEvent).filter(
+                InboundWhatsAppEvent.id.in_(event_ids)
+            ).delete(synchronize_session=False)
+            cleanup_session.query(User).filter_by(
+                whatsapp_number=phone
+            ).delete(
+                synchronize_session=False
             )
             cleanup_session.commit()
 
 
 def test_greeting_after_cooldown_expires_sends_again(db_session):
     t0 = datetime(2026, 2, 2, 10, 0, 0, tzinfo=UTC)
-    first = process_incoming_message(
+    first, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -2196,7 +2509,7 @@ def test_greeting_after_cooldown_expires_sends_again(db_session):
     assert first.greeting_suppressed is False
     assert get_whatsapp_reply(first) is not None
 
-    within_cooldown = process_incoming_message(
+    within_cooldown, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -2208,7 +2521,7 @@ def test_greeting_after_cooldown_expires_sends_again(db_session):
     assert within_cooldown.greeting_suppressed is True
     assert get_whatsapp_reply(within_cooldown) is None
 
-    after_cooldown = process_incoming_message(
+    after_cooldown, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -2226,7 +2539,7 @@ def test_failed_send_resets_greeting_claim(db_session):
 
     t0 = datetime(2026, 2, 3, 10, 0, 0, tzinfo=UTC)
     phone = "919876543210"
-    first = process_incoming_message(
+    first, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,
@@ -2242,7 +2555,7 @@ def test_failed_send_resets_greeting_claim(db_session):
     reset_greeting_claim(db_session, first.user.whatsapp_number)
     db_session.flush()
 
-    retry = process_incoming_message(
+    retry, _ = process_incoming_message_with_inbox_event(
         db=db_session,
         message=create_incoming_message(
             message_type=MessageKind.TEXT,

@@ -7,6 +7,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -31,11 +32,15 @@ class OutboundWhatsAppMessage(Base):
     __tablename__ = "outbound_whatsapp_messages"
     __table_args__ = (
         CheckConstraint(
-            "(inbound_message_id IS NOT NULL AND "
-            "unsupported_inbound_message_id IS NULL) OR "
-            "(inbound_message_id IS NULL AND "
-            "unsupported_inbound_message_id IS NOT NULL)",
+            "(CASE WHEN inbound_message_id IS NOT NULL THEN 1 ELSE 0 END + "
+            "CASE WHEN unsupported_inbound_message_id IS NOT NULL THEN 1 ELSE 0 END + "
+            "CASE WHEN inbound_event_id IS NOT NULL THEN 1 ELSE 0 END) = 1",
             name="ck_outbox_one_inbound_source",
+        ),
+        Index(
+            "ix_outbound_whatsapp_messages_status_next_attempt_at",
+            "status",
+            "next_attempt_at",
         ),
     )
 
@@ -54,6 +59,13 @@ class OutboundWhatsAppMessage(Base):
 
     unsupported_inbound_message_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("unsupported_whatsapp_messages.id"),
+        unique=True,
+        nullable=True,
+        index=True,
+    )
+
+    inbound_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("inbound_whatsapp_events.id"),
         unique=True,
         nullable=True,
         index=True,
@@ -140,3 +152,4 @@ class OutboundWhatsAppMessage(Base):
     inbound_message = relationship("ComplaintMessage")
     complaint = relationship("Complaint")
     unsupported_inbound_message = relationship("UnsupportedWhatsAppMessage")
+    inbound_event = relationship("InboundWhatsAppEvent")

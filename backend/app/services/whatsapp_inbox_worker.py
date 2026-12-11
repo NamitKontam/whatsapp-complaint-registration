@@ -13,6 +13,7 @@ from app.models.inbound_whatsapp_event import (
     InboundEventType,
     InboundWhatsAppEvent,
 )
+from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.schemas.whatsapp_message import IncomingWhatsAppMessage
 from app.services.complaint_processing_service import process_incoming_message
 from app.services.whatsapp_inbox_service import (
@@ -408,11 +409,24 @@ def cleanup_old_processed_events(
     retention_days: int = 7,
     now: datetime | None = None,
 ) -> int:
-    """Delete processed inbound webhook events older than retention_days."""
+    """Delete old events unless an outbox row still references the event.
+
+    Referenced events are retained so outbound-message foreign keys and audit
+    history remain valid.
+    """
     cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
+    referenced_by_outbox = exists(
+        select(1)
+        .select_from(OutboundWhatsAppMessage)
+        .where(
+            OutboundWhatsAppMessage.inbound_event_id == InboundWhatsAppEvent.id
+        )
+    )
     result = db.execute(
         delete(InboundWhatsAppEvent).where(
-            InboundWhatsAppEvent.created_at < cutoff
+            InboundWhatsAppEvent.status == InboundEventStatus.COMPLETED,
+            InboundWhatsAppEvent.processed_at < cutoff,
+            ~referenced_by_outbox,
         )
     )
     return result.rowcount or 0
