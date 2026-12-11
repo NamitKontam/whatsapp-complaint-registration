@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from app.models.complaint_message import MessageType
 from app.services import whatsapp_reply_service as reply_service
 from app.services.complaint_processing_service import (
@@ -22,6 +24,7 @@ def make_result(
     needs_more_information: bool = False,
     is_unsupported: bool = False,
     is_ambiguous_reply: bool = False,
+    stale_complaint_action: bool = False,
     complaint_number: str | None = "CMP-0001",
     message=None,
 ) -> ComplaintProcessingResult:
@@ -29,16 +32,23 @@ def make_result(
 
     return ComplaintProcessingResult(
         user=Mock(),
-        complaint=SimpleNamespace(
-            complaint_number=complaint_number,
+        complaint=(
+            None
+            if stale_complaint_action
+            else SimpleNamespace(complaint_number=complaint_number)
         ),
-        message=message or Mock(),
+        message=(
+            None
+            if stale_complaint_action
+            else message or Mock()
+        ),
         event=event,
         is_duplicate=is_duplicate,
         submitted=submitted,
         needs_more_information=needs_more_information,
         is_unsupported=is_unsupported,
         is_ambiguous_reply=is_ambiguous_reply,
+        stale_complaint_action=stale_complaint_action,
     )
 
 
@@ -131,6 +141,26 @@ def test_no_reply_requests_complaint_details():
     reply = get_whatsapp_reply(result)
 
     assert "provide more details" in reply
+
+
+@pytest.mark.parametrize(
+    "event",
+    [ConversationEvent.YES, ConversationEvent.NO],
+)
+def test_stale_complaint_action_explains_how_to_start_new_complaint(event):
+    result = make_result(
+        event=event,
+        stale_complaint_action=True,
+    )
+
+    reply = get_whatsapp_reply(result)
+
+    assert isinstance(reply, str)
+    assert "previous complaint is no longer active" in reply.lower()
+    assert "Register a Complaint" in reply
+    assert not isinstance(reply, InteractiveWhatsAppReply)
+    assert "complaint_add_more" not in reply
+    assert "complaint_submit" not in reply
 
 
 def test_ordinary_message_returns_acknowledgement():

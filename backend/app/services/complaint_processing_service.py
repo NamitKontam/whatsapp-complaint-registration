@@ -23,6 +23,7 @@ from app.services.complaint_message_service import save_complaint_message
 from app.services.complaint_service import (
     get_active_complaint,
     get_or_create_active_complaint,
+    has_meaningful_complaint_message,
     submit_complaint,
 )
 from app.services.conversation_service import (
@@ -58,8 +59,69 @@ class ComplaintProcessingResult:
     is_ambiguous_reply: bool = False
     resumed_old_complaint: bool = False
     created_new_complaint: bool = False
+    discarded_old_complaint: bool = False
+    stale_complaint_action: bool = False
     unsupported_inbound_message_id: uuid.UUID | None = None
+    has_submitted_complaints: bool = False
+    has_meaningful_active_draft: bool = False
+    requested_status_view: bool = False
+    complaint_statuses: tuple[tuple[str, ComplaintStatus], ...] = ()
 
+
+VISIBLE_COMPLAINT_STATUSES = (
+    ComplaintStatus.SUBMITTED,
+    ComplaintStatus.UNDER_REVIEW,
+    ComplaintStatus.RESOLVED,
+    ComplaintStatus.REJECTED,
+)
+
+STALE_COMPLAINT_ACTION_IDS = frozenset(
+    {
+        "complaint_add_more",
+        "complaint_submit",
+    }
+)
+
+MENU_ACTION_IDS = {
+    "menu_register_complaint",
+    "menu_view_status",
+    "complaint_resume_old",
+    "complaint_discard_old",
+    "complaint_create_new",
+}
+
+
+def _is_menu_action(message: IncomingWhatsAppMessage) -> bool:
+    return (
+        message.message_type == MessageKind.INTERACTIVE
+        and message.interactive_reply is not None
+        and message.interactive_reply.reply_id in MENU_ACTION_IDS
+    )
+
+def _get_user_complaint_statuses(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+) -> list[tuple[str, ComplaintStatus]]:
+    """Get the latest visible complaints belonging to a user."""
+
+    complaints = db.scalars(
+        select(Complaint)
+        .where(
+            Complaint.user_id == user_id,
+            Complaint.status.in_(VISIBLE_COMPLAINT_STATUSES),
+        )
+        .order_by(Complaint.created_at.desc())
+        .limit(5)
+    ).all()
+
+    return [
+        (
+            complaint.complaint_number or str(complaint.id),
+            complaint.status,
+        )
+        for complaint in complaints
+    ]
 
 def _map_message_type(message_type: MessageKind) -> MessageType:
     mapping = {
@@ -507,45 +569,137 @@ async def process_incoming_message(
 
         is_unsupported = message.message_type == MessageKind.UNSUPPORTED
 
-        # 4. Get or create the user's active complaint.
+        is_greeting = (
+            message.message_type == MessageKind.TEXT
+            and is_greeting_reply(message.text_content or "")
+        )
+
+        interactive_reply_id = (
+            message.interactive_reply.reply_id
+            if (
+                message.message_type == MessageKind.INTERACTIVE
+                and message.interactive_reply is not None
+            )
+            else None
+        )
+
+        is_menu_action = _is_menu_action(message)
+
+        is_unknown_interactive_reply = (
+            message.message_type == MessageKind.INTERACTIVE
+            and interactive_reply_id not in {
+                *STALE_COMPLAINT_ACTION_IDS,
+                *MENU_ACTION_IDS,
+            }
+        )
+
+        discarded_old_complaint = (
+            interactive_reply_id == "complaint_discard_old"
+        )
+
+        # Only ordinary complaint messages should implicitly create a draft.
+        should_create_complaint = (
+            not is_unsupported
+            and not is_greeting
+            and not is_menu_action
+            and not is_unknown_interactive_reply
+            and message.message_type != MessageKind.INTERACTIVE
+        )
+
         complaint = _get_active_complaint(
             db=db,
             user=user,
             now=processing_time,
-            create=not is_unsupported,
+            create=should_create_complaint,
         )
 
-        if complaint is None and not is_unsupported:
-            raise RuntimeError("Expected an active complaint for a supported message")
+        if complaint is None and should_create_complaint:
+            raise RuntimeError(
+                "Expected an active complaint for a supported message"
+            )
 
-        # 5. Classify the incoming message.
+        stale_complaint_action = (
+            complaint is None
+            and interactive_reply_id in STALE_COMPLAINT_ACTION_IDS
+        )
+
+        # Classify the message using the existing complaint state, if one exists.
         event = (
             None
-            if is_unsupported
+            if is_unsupported or stale_complaint_action
             else _classify_message_event(
                 message,
                 complaint.conversation_state if complaint is not None else None,
             )
         )
+
         is_greeting = message.message_type == MessageKind.TEXT and is_greeting_reply(
             message.text_content or ""
         )
-        interactive_reply_id = (
-            message.interactive_reply.reply_id
-            if message.message_type == MessageKind.INTERACTIVE
-            and message.interactive_reply is not None
-            else None
+        has_submitted_complaints = False
+        has_meaningful_active_draft = False
+        if (
+            is_greeting
+            or discarded_old_complaint
+            or interactive_reply_id == "complaint_resume_old"
+            or stale_complaint_action
+        ):
+            has_submitted_complaints = db.scalar(
+                select(Complaint.id)
+                .where(
+                    Complaint.user_id == user.id,
+                    Complaint.status.in_(VISIBLE_COMPLAINT_STATUSES),
+                )
+                .limit(1)
+            ) is not None
+            if (
+                is_greeting
+                and complaint is not None
+                and complaint.status == ComplaintStatus.DRAFT
+            ):
+                has_meaningful_active_draft = has_meaningful_complaint_message(
+                    db=db,
+                    complaint_id=complaint.id,
+                )
+
+        resumed_old_complaint = (
+            interactive_reply_id == "complaint_resume_old"
         )
-        resumed_old_complaint = interactive_reply_id == "complaint_resume_old"
-        created_new_complaint = interactive_reply_id == "complaint_create_new"
-        if created_new_complaint and complaint is not None:
-            complaint.status = ComplaintStatus.ABANDONED
-            db.flush()
+
+        created_new_complaint = interactive_reply_id in {
+            "menu_register_complaint",
+            "complaint_create_new",
+        }
+
+        requested_status_view = (
+            interactive_reply_id == "menu_view_status"
+        )
+
+        complaint_statuses = ()
+
+        if requested_status_view:
+            complaint_statuses = tuple(
+                _get_user_complaint_statuses(
+                    db=db,
+                    user_id=user.id,
+                )
+            )
+
+        if created_new_complaint:
+            if complaint is not None:
+                complaint.status = ComplaintStatus.ABANDONED
+                db.flush()
+
             complaint = get_or_create_active_complaint(
                 db,
                 user.id,
                 now=processing_time,
             )
+
+        if discarded_old_complaint and complaint is not None:
+            complaint.status = ComplaintStatus.ABANDONED
+            db.flush()
+            complaint = None
         is_ambiguous_reply = (
             complaint is not None
             and complaint.conversation_state == ConversationState.ASKING_FOR_MORE_INFO
@@ -561,7 +715,18 @@ async def process_incoming_message(
 
         # 7. Save the incoming message and its metadata.
         unsupported_inbound_message_id = None
-        if is_unsupported and complaint is None:
+
+        if (
+            is_greeting
+            or is_menu_action
+            or is_unknown_interactive_reply
+            or stale_complaint_action
+        ):
+            # These messages are not complaint content.
+            saved_message = None
+            is_new = True
+
+        elif is_unsupported and complaint is None:
             unsupported_message, is_new = _save_unlinked_unsupported_message(
                 db=db,
                 user=user,
@@ -569,14 +734,16 @@ async def process_incoming_message(
             )
             unsupported_inbound_message_id = unsupported_message.id
             saved_message = None
+
         else:
             if complaint is None:
                 raise RuntimeError("Complaint is required to save this message")
+
             saved_message, is_new = _save_incoming_message(
                 db=db,
                 complaint=complaint,
                 message=message,
-                is_greeting=is_greeting,
+                is_greeting=False,
                 media_storage_key=(
                     downloaded_media.storage_key
                     if downloaded_media is not None
@@ -638,6 +805,9 @@ async def process_incoming_message(
             and not is_ambiguous_reply
             and not resumed_old_complaint
             and not created_new_complaint
+            and not is_menu_action
+            and not is_unknown_interactive_reply
+            and not stale_complaint_action
         ):
             if event == ConversationEvent.NO:
                 if complaint is None:
@@ -670,7 +840,13 @@ async def process_incoming_message(
             is_ambiguous_reply=is_ambiguous_reply,
             resumed_old_complaint=resumed_old_complaint,
             created_new_complaint=created_new_complaint,
+            discarded_old_complaint=discarded_old_complaint,
+            stale_complaint_action=stale_complaint_action,
             unsupported_inbound_message_id=unsupported_inbound_message_id,
+            has_submitted_complaints=has_submitted_complaints,
+            has_meaningful_active_draft=has_meaningful_active_draft,
+            requested_status_view=requested_status_view,
+            complaint_statuses=complaint_statuses,
         )
 
         # 11. Queue the reply in the same transaction.
@@ -698,3 +874,4 @@ async def process_incoming_message(
                     [processing_error, cleanup_error],
                 ) from None
         raise
+    
