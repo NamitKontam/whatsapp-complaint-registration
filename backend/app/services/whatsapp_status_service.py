@@ -52,6 +52,8 @@ def _apply_provider_status(
     current_time = outbound_message.provider_status_timestamp
     current_status = outbound_message.provider_status
 
+    if current_status == "failed" and status != "failed":
+        return False
     if current_status == status and (
         incoming_time is None or incoming_time == current_time
     ):

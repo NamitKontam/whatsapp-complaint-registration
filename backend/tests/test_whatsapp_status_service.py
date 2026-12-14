@@ -284,6 +284,87 @@ def test_failed_status_retains_safe_provider_error_code(db_session):
     assert "Re-engagement" not in outbound_message.last_error
 
 
+def test_sent_status_can_advance_to_failed(db_session):
+    outbound_message = create_outbound_message(
+        db_session,
+        whatsapp_message_id="wamid.provider-id",
+    )
+    sent = make_status(
+        "sent",
+        recipient_id=outbound_message.recipient,
+        timestamp="1795694400",
+    )
+    failed = make_status(
+        "failed",
+        recipient_id=outbound_message.recipient,
+        timestamp="1795694401",
+        errors=[{"code": 131047}],
+    )
+
+    assert process_whatsapp_status_callback(db_session, sent) is True
+    assert process_whatsapp_status_callback(db_session, failed) is True
+    assert outbound_message.provider_status == "failed"
+    assert outbound_message.last_error == (
+        "WhatsApp reported delivery failure (error code 131047)."
+    )
+    assert outbound_message.status == OutboundMessageStatus.SENT
+
+
+@pytest.mark.parametrize("incoming_status", ["sent", "delivered", "read"])
+def test_failed_status_is_terminal(
+    db_session,
+    incoming_status,
+):
+    outbound_message = create_outbound_message(
+        db_session,
+        whatsapp_message_id="wamid.provider-id",
+    )
+    failed = make_status(
+        "failed",
+        recipient_id=outbound_message.recipient,
+        timestamp="1795694400",
+        errors=[{"code": 131047}],
+    )
+    assert process_whatsapp_status_callback(db_session, failed) is True
+    last_error = outbound_message.last_error
+
+    later_status = make_status(
+        incoming_status,
+        recipient_id=outbound_message.recipient,
+        timestamp="1795694401",
+    )
+    assert process_whatsapp_status_callback(db_session, later_status) is False
+    assert outbound_message.provider_status == "failed"
+    assert outbound_message.provider_status_timestamp == datetime.fromtimestamp(
+        1795694400,
+        tz=UTC,
+    )
+    assert outbound_message.last_error == last_error
+    assert outbound_message.status == OutboundMessageStatus.SENT
+
+
+def test_duplicate_failed_status_callback_is_idempotent(db_session):
+    outbound_message = create_outbound_message(
+        db_session,
+        whatsapp_message_id="wamid.provider-id",
+    )
+    failed = make_status(
+        "failed",
+        recipient_id=outbound_message.recipient,
+        timestamp="1795694400",
+        errors=[{"code": 131047}],
+    )
+
+    assert process_whatsapp_status_callback(db_session, failed) is True
+    last_error = outbound_message.last_error
+    first_timestamp = outbound_message.provider_status_timestamp
+    assert process_whatsapp_status_callback(db_session, failed) is False
+    assert outbound_message.provider_status == "failed"
+    assert outbound_message.last_error == last_error
+    assert outbound_message.provider_status_timestamp == first_timestamp
+    assert outbound_message.status == OutboundMessageStatus.SENT
+
+
 def test_status_callback_with_mismatched_recipient_does_not_update_outbox(
     db_session,
 ):

@@ -3,7 +3,11 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
+from app.api.dependencies import get_current_admin
+from app.db.session import get_db
+from app.main import app
 from app.models.admin import Admin, AdminRole
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_message import ComplaintMessage, MessageType
@@ -450,6 +454,48 @@ def test_invalid_whatsapp_recipient_rolls_back_status_history_and_notification(
             new_status=ComplaintStatus.UNDER_REVIEW,
             admin_id=admin.id,
         )
+
+    db_session.expire_all()
+    persisted_complaint = db_session.get(Complaint, complaint_id)
+    assert persisted_complaint.status == ComplaintStatus.SUBMITTED
+    assert (
+        db_session.query(ComplaintStatusHistory)
+        .filter_by(complaint_id=complaint_id)
+        .count()
+        == 0
+    )
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(complaint_id=complaint_id)
+        .count()
+        == 0
+    )
+
+
+def test_status_update_api_returns_422_and_rolls_back_for_invalid_recipient(
+    db_session,
+):
+    complaint, admin, _ = _create_status_history_subject(db_session)
+    complaint_id = complaint.id
+    complaint.user.whatsapp_number = "123"
+    db_session.commit()
+
+    original_overrides = app.dependency_overrides.copy()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_current_admin] = lambda: admin
+    try:
+        response = TestClient(app).patch(
+            f"/api/admin/complaints/{complaint_id}/status",
+            json={"status": ComplaintStatus.UNDER_REVIEW.value},
+        )
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(original_overrides)
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "Complaint owner has no usable WhatsApp recipient"
+    }
 
     db_session.expire_all()
     persisted_complaint = db_session.get(Complaint, complaint_id)

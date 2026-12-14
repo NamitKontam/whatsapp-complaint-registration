@@ -11,6 +11,10 @@ from app.models.outbound_whatsapp_message import (
 from app.services.user_service import normalize_whatsapp_number
 
 
+class UnusableWhatsAppRecipientError(ValueError):
+    """Raised when a complaint owner has no valid WhatsApp recipient."""
+
+
 def enqueue_complaint_status_notification(
     db: Session,
     complaint: Complaint,
@@ -20,12 +24,14 @@ def enqueue_complaint_status_notification(
     owner = complaint.user
     stored_number = owner.whatsapp_number if owner is not None else None
     if not isinstance(stored_number, str) or not stored_number.strip():
-        raise ValueError("Complaint owner has no usable WhatsApp recipient")
+        raise UnusableWhatsAppRecipientError(
+            "Complaint owner has no usable WhatsApp recipient"
+        )
 
     try:
         normalized_number = normalize_whatsapp_number(stored_number)
     except ValueError as exc:
-        raise ValueError(
+        raise UnusableWhatsAppRecipientError(
             "Complaint owner has no usable WhatsApp recipient"
         ) from exc
 
