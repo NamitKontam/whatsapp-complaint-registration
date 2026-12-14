@@ -1,10 +1,18 @@
 from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
+import pytest
+from fastapi import HTTPException
+
+from app.models.admin import Admin, AdminRole
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_message import ComplaintMessage, MessageType
+from app.models.complaint_status_history import ComplaintStatusHistory
+from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.user import User
 from app.services.admin_complaints_service import (
     get_complaint_detail,
+    get_complaint_status_history,
     list_complaints,
     update_complaint_status,
 )
@@ -47,7 +55,13 @@ def test_list_complaints_search_filter_and_pagination(db_session):
 
 def test_get_complaint_detail_and_update_status(db_session):
     user = User(whatsapp_number="919876543211", name="Bob")
-    db_session.add(user)
+    admin = Admin(
+        name="Status Admin",
+        email="status.admin@example.com",
+        password_hash="test-hash",
+        role=AdminRole.ADMIN,
+    )
+    db_session.add_all([user, admin])
     db_session.flush()
 
     complaint = Complaint(
@@ -77,5 +91,378 @@ def test_get_complaint_detail_and_update_status(db_session):
         db_session,
         complaint_id=complaint.id,
         new_status=ComplaintStatus.UNDER_REVIEW,
+        admin_id=admin.id,
     )
     assert updated.status == ComplaintStatus.UNDER_REVIEW
+
+
+def _create_status_history_subject(
+    db_session,
+    *,
+    status=ComplaintStatus.SUBMITTED,
+):
+    user = User(whatsapp_number="919876543212", name="Casey")
+    first_admin = Admin(
+        name="First Admin",
+        email="first.admin@example.com",
+        password_hash="test-hash",
+        role=AdminRole.ADMIN,
+    )
+    second_admin = Admin(
+        name="Second Admin",
+        email="second.admin@example.com",
+        password_hash="test-hash",
+        role=AdminRole.ADMIN,
+    )
+    db_session.add_all([user, first_admin, second_admin])
+    db_session.flush()
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number="CMP-2026-HISTORY",
+        status=status,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+    return complaint, first_admin, second_admin
+
+
+def test_get_complaint_status_history_orders_records_and_attributes_admins(
+    db_session,
+):
+    complaint, first_admin, second_admin = _create_status_history_subject(
+        db_session
+    )
+    first_time = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
+    later_time = datetime(2026, 12, 10, 11, 0, tzinfo=UTC)
+    later_id = UUID(int=3)
+    second_id = UUID(int=2)
+    first_id = UUID(int=1)
+
+    db_session.add_all(
+        [
+            ComplaintStatusHistory(
+                id=later_id,
+                complaint_id=complaint.id,
+                old_status=ComplaintStatus.UNDER_REVIEW.value,
+                new_status=ComplaintStatus.RESOLVED.value,
+                changed_by_admin_id=first_admin.id,
+                created_at=later_time,
+            ),
+            ComplaintStatusHistory(
+                id=second_id,
+                complaint_id=complaint.id,
+                old_status=ComplaintStatus.SUBMITTED.value,
+                new_status=ComplaintStatus.UNDER_REVIEW.value,
+                changed_by_admin_id=second_admin.id,
+                created_at=first_time,
+            ),
+            ComplaintStatusHistory(
+                id=first_id,
+                complaint_id=complaint.id,
+                old_status=ComplaintStatus.SUBMITTED.value,
+                new_status=ComplaintStatus.UNDER_REVIEW.value,
+                changed_by_admin_id=first_admin.id,
+                created_at=first_time,
+            ),
+        ]
+    )
+    db_session.flush()
+
+    result = get_complaint_status_history(
+        db_session,
+        complaint_id=complaint.id,
+    )
+
+    assert [item.id for item in result.items] == [first_id, second_id, later_id]
+    assert [item.changed_by_admin_name for item in result.items] == [
+        "First Admin",
+        "Second Admin",
+        "First Admin",
+    ]
+    assert result.items[0].old_status == ComplaintStatus.SUBMITTED
+    assert result.items[0].new_status == ComplaintStatus.UNDER_REVIEW
+    assert result.items[2].new_status == ComplaintStatus.RESOLVED
+
+
+def test_get_complaint_status_history_returns_empty_items(db_session):
+    complaint, _, _ = _create_status_history_subject(db_session)
+
+    result = get_complaint_status_history(
+        db_session,
+        complaint_id=complaint.id,
+    )
+
+    assert result.items == []
+
+
+def test_get_complaint_status_history_raises_404_for_missing_complaint(
+    db_session,
+):
+    with pytest.raises(HTTPException) as exc_info:
+        get_complaint_status_history(
+            db_session,
+            complaint_id=uuid4(),
+        )
+
+    assert exc_info.value.status_code == 404
+
+
+def test_submitted_to_under_review_records_admin_and_trimmed_remarks(db_session):
+    complaint, admin, _ = _create_status_history_subject(db_session)
+
+    updated = update_complaint_status(
+        db_session,
+        complaint_id=complaint.id,
+        new_status=ComplaintStatus.UNDER_REVIEW,
+        admin_id=admin.id,
+        remarks="  Reviewing the details  ",
+    )
+
+    history = (
+        db_session.query(ComplaintStatusHistory)
+        .filter_by(complaint_id=complaint.id)
+        .one()
+    )
+    assert updated.status == ComplaintStatus.UNDER_REVIEW
+    assert history.old_status == ComplaintStatus.SUBMITTED.value
+    assert history.new_status == ComplaintStatus.UNDER_REVIEW.value
+    assert history.changed_by_admin_id == admin.id
+    assert history.remarks == "Reviewing the details"
+
+    outbound = (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(complaint_id=complaint.id)
+        .one()
+    )
+    assert outbound.complaint_status_history_id == history.id
+    assert outbound.complaint_id == complaint.id
+    assert outbound.recipient == "919876543212"
+    assert outbound.body == (
+        "Complaint CMP-2026-HISTORY status updated to UNDER_REVIEW."
+    )
+    assert outbound.inbound_message_id is None
+    assert outbound.unsupported_inbound_message_id is None
+    assert outbound.inbound_event_id is None
+
+
+def test_under_review_to_resolved_records_history(db_session):
+    complaint, _, admin = _create_status_history_subject(
+        db_session,
+        status=ComplaintStatus.UNDER_REVIEW,
+    )
+
+    updated = update_complaint_status(
+        db_session,
+        complaint_id=complaint.id,
+        new_status=ComplaintStatus.RESOLVED,
+        admin_id=admin.id,
+    )
+
+    history = (
+        db_session.query(ComplaintStatusHistory)
+        .filter_by(complaint_id=complaint.id)
+        .one()
+    )
+    assert updated.status == ComplaintStatus.RESOLVED
+    assert history.old_status == ComplaintStatus.UNDER_REVIEW.value
+    assert history.new_status == ComplaintStatus.RESOLVED.value
+    assert history.changed_by_admin_id == admin.id
+
+
+def test_under_review_to_rejected_records_history_and_null_blank_remarks(
+    db_session,
+):
+    complaint, admin, _ = _create_status_history_subject(
+        db_session,
+        status=ComplaintStatus.UNDER_REVIEW,
+    )
+
+    updated = update_complaint_status(
+        db_session,
+        complaint_id=complaint.id,
+        new_status=ComplaintStatus.REJECTED,
+        admin_id=admin.id,
+        remarks=" \t\n ",
+    )
+
+    history = (
+        db_session.query(ComplaintStatusHistory)
+        .filter_by(complaint_id=complaint.id)
+        .one()
+    )
+    assert updated.status == ComplaintStatus.REJECTED
+    assert history.old_status == ComplaintStatus.UNDER_REVIEW.value
+    assert history.new_status == ComplaintStatus.REJECTED.value
+    assert history.changed_by_admin_id == admin.id
+    assert history.remarks is None
+
+
+@pytest.mark.parametrize(
+    ("old_status", "new_status"),
+    [
+        (ComplaintStatus.DRAFT, ComplaintStatus.SUBMITTED),
+        (ComplaintStatus.SUBMITTED, ComplaintStatus.RESOLVED),
+        (ComplaintStatus.RESOLVED, ComplaintStatus.REJECTED),
+        (ComplaintStatus.REJECTED, ComplaintStatus.UNDER_REVIEW),
+    ],
+)
+def test_invalid_status_transition_returns_409_without_history(
+    db_session,
+    old_status,
+    new_status,
+):
+    complaint, admin, _ = _create_status_history_subject(
+        db_session,
+        status=old_status,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        update_complaint_status(
+            db_session,
+            complaint_id=complaint.id,
+            new_status=new_status,
+            admin_id=admin.id,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert complaint.status == old_status
+    assert (
+        db_session.query(ComplaintStatusHistory)
+        .filter_by(complaint_id=complaint.id)
+        .count()
+        == 0
+    )
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(complaint_id=complaint.id)
+        .count()
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "current_status",
+    [
+        ComplaintStatus.SUBMITTED,
+        ComplaintStatus.UNDER_REVIEW,
+        ComplaintStatus.RESOLVED,
+        ComplaintStatus.REJECTED,
+    ],
+)
+def test_repeating_current_status_returns_409_without_history(
+    db_session,
+    current_status,
+):
+    complaint, admin, _ = _create_status_history_subject(
+        db_session,
+        status=current_status,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        update_complaint_status(
+            db_session,
+            complaint_id=complaint.id,
+            new_status=current_status,
+            admin_id=admin.id,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert (
+        db_session.query(ComplaintStatusHistory)
+        .filter_by(complaint_id=complaint.id)
+        .count()
+        == 0
+    )
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(complaint_id=complaint.id)
+        .count()
+        == 0
+    )
+
+
+def test_missing_complaint_status_update_returns_404(db_session):
+    with pytest.raises(HTTPException) as exc_info:
+        update_complaint_status(
+            db_session,
+            complaint_id=uuid4(),
+            new_status=ComplaintStatus.UNDER_REVIEW,
+            admin_id=uuid4(),
+        )
+
+    assert exc_info.value.status_code == 404
+
+
+def test_status_update_commit_failure_rolls_back_complaint_and_history(
+    db_session,
+    monkeypatch,
+):
+    complaint, admin, _ = _create_status_history_subject(db_session)
+    complaint_id = complaint.id
+    db_session.commit()
+
+    def fail_commit_after_flush():
+        db_session.flush()
+        raise RuntimeError("simulated commit failure")
+
+    monkeypatch.setattr(db_session, "commit", fail_commit_after_flush)
+
+    with pytest.raises(RuntimeError, match="simulated commit failure"):
+        update_complaint_status(
+            db_session,
+            complaint_id=complaint_id,
+            new_status=ComplaintStatus.UNDER_REVIEW,
+            admin_id=admin.id,
+        )
+
+    db_session.expire_all()
+    persisted_complaint = db_session.get(Complaint, complaint_id)
+    assert persisted_complaint.status == ComplaintStatus.SUBMITTED
+    assert (
+        db_session.query(ComplaintStatusHistory)
+        .filter_by(complaint_id=complaint_id)
+        .count()
+        == 0
+    )
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(complaint_id=complaint_id)
+        .count()
+        == 0
+    )
+
+
+@pytest.mark.parametrize("recipient", ["", "123"])
+def test_invalid_whatsapp_recipient_rolls_back_status_history_and_notification(
+    db_session,
+    recipient,
+):
+    complaint, admin, _ = _create_status_history_subject(db_session)
+    complaint_id = complaint.id
+    complaint.user.whatsapp_number = recipient
+    db_session.commit()
+
+    with pytest.raises(ValueError, match="no usable WhatsApp recipient"):
+        update_complaint_status(
+            db_session,
+            complaint_id=complaint_id,
+            new_status=ComplaintStatus.UNDER_REVIEW,
+            admin_id=admin.id,
+        )
+
+    db_session.expire_all()
+    persisted_complaint = db_session.get(Complaint, complaint_id)
+    assert persisted_complaint.status == ComplaintStatus.SUBMITTED
+    assert (
+        db_session.query(ComplaintStatusHistory)
+        .filter_by(complaint_id=complaint_id)
+        .count()
+        == 0
+    )
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(complaint_id=complaint_id)
+        .count()
+        == 0
+    )

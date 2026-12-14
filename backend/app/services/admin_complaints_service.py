@@ -6,15 +6,22 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.models.admin import Admin
 from app.models.complaint import Complaint, ComplaintStatus
 from app.models.complaint_message import ComplaintMessage
+from app.models.complaint_status_history import ComplaintStatusHistory
 from app.models.user import User
 from app.schemas.admin_complaints import (
     ComplaintDetailResponse,
     ComplaintListItem,
     ComplaintListResponse,
     ComplaintMessageItem,
+    ComplaintStatusHistoryItem,
+    ComplaintStatusHistoryResponse,
     ComplaintStatusUpdateResponse,
+)
+from app.services.complaint_status_notification_service import (
+    enqueue_complaint_status_notification,
 )
 
 _VISIBLE_STATUSES = (
@@ -23,6 +30,15 @@ _VISIBLE_STATUSES = (
     ComplaintStatus.RESOLVED,
     ComplaintStatus.REJECTED,
 )
+_ALLOWED_STATUS_TRANSITIONS = {
+    ComplaintStatus.SUBMITTED: {
+        ComplaintStatus.UNDER_REVIEW,
+    },
+    ComplaintStatus.UNDER_REVIEW: {
+        ComplaintStatus.RESOLVED,
+        ComplaintStatus.REJECTED,
+    },
+}
 
 
 def list_complaints(
@@ -142,29 +158,99 @@ def update_complaint_status(
     *,
     complaint_id: uuid.UUID,
     new_status: ComplaintStatus,
+    admin_id: uuid.UUID,
+    remarks: str | None = None,
 ) -> ComplaintStatusUpdateResponse:
-    """Update a complaint's status."""
-    complaint = db.scalar(select(Complaint).where(Complaint.id == complaint_id))
+    """Update a complaint's status and record its audit history."""
+    complaint = db.scalar(
+        select(Complaint)
+        .where(Complaint.id == complaint_id)
+        .with_for_update()
+    )
     if complaint is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Complaint not found",
         )
 
-    if new_status not in _VISIBLE_STATUSES:
+    old_status = complaint.status
+    allowed_statuses = _ALLOWED_STATUS_TRANSITIONS.get(old_status, set())
+    if new_status not in allowed_statuses:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid admin status transition to {new_status.value}",
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot change complaint status "
+                f"from {old_status.value} to {new_status.value}"
+            ),
         )
 
-    complaint.status = new_status
-    db.commit()
+    history = ComplaintStatusHistory(
+        complaint_id=complaint.id,
+        old_status=old_status.value,
+        new_status=new_status.value,
+        changed_by_admin_id=admin_id,
+        remarks=remarks.strip() if remarks and remarks.strip() else None,
+    )
+    try:
+        complaint.status = new_status
+        db.add(history)
+        enqueue_complaint_status_notification(db, complaint, history)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
     db.refresh(complaint)
+    db.refresh(history)
 
     return ComplaintStatusUpdateResponse(
         id=complaint.id,
         complaint_number=complaint.complaint_number or str(complaint.id),
         status=complaint.status,
+    )
+
+
+def get_complaint_status_history(
+    db: Session,
+    *,
+    complaint_id: uuid.UUID,
+) -> ComplaintStatusHistoryResponse:
+    """Retrieve the status change history for a complaint."""
+    complaint_exists = db.scalar(
+        select(Complaint.id).where(Complaint.id == complaint_id)
+    )
+    if complaint_exists is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Complaint not found",
+        )
+
+    rows = db.execute(
+        select(ComplaintStatusHistory, Admin.name)
+        .join(
+            Admin,
+            ComplaintStatusHistory.changed_by_admin_id == Admin.id,
+        )
+        .where(ComplaintStatusHistory.complaint_id == complaint_id)
+        .order_by(
+            ComplaintStatusHistory.created_at.asc(),
+            ComplaintStatusHistory.id.asc(),
+        )
+    ).all()
+
+    return ComplaintStatusHistoryResponse(
+        items=[
+            ComplaintStatusHistoryItem(
+                id=history.id,
+                old_status=ComplaintStatus(history.old_status),
+                new_status=ComplaintStatus(history.new_status),
+                changed_by_admin_id=history.changed_by_admin_id,
+                changed_by_admin_name=admin_name,
+                remarks=history.remarks,
+                created_at=history.created_at,
+            )
+            for history, admin_name in rows
+        ]
     )
 
 
