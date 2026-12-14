@@ -72,7 +72,7 @@ def _get_welcome_menu(
         buttons += (
             {
                 "id": "menu_view_status",
-                "title": "View Complaint Status",
+                "title": "View Status",
             },
         )
 

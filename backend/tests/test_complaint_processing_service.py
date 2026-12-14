@@ -926,7 +926,7 @@ def test_visible_complaint_status_qualifies_for_returning_user_menu(
     assert isinstance(greeting_reply, InteractiveWhatsAppReply)
     assert {
         "id": "menu_view_status",
-        "title": "View Complaint Status",
+        "title": "View Status",
     } in greeting_reply.buttons
 
     status_result, _ = process_incoming_message_with_inbox_event(
