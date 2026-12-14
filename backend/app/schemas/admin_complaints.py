@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.models.complaint import ComplaintStatus
 from app.models.complaint_message import MessageType
@@ -50,9 +50,24 @@ class ComplaintDetailResponse(BaseModel):
 
 class ComplaintStatusUpdateRequest(BaseModel):
     status: ComplaintStatus
+    remarks: str | None = Field(default=None, max_length=2000)
 
 
 class ComplaintStatusUpdateResponse(BaseModel):
     id: uuid.UUID
     complaint_number: str
     status: ComplaintStatus
+
+
+class ComplaintStatusHistoryItem(BaseModel):
+    id: uuid.UUID
+    old_status: ComplaintStatus
+    new_status: ComplaintStatus
+    changed_by_admin_id: uuid.UUID
+    changed_by_admin_name: str
+    remarks: str | None = None
+    created_at: datetime
+
+
+class ComplaintStatusHistoryResponse(BaseModel):
+    items: list[ComplaintStatusHistoryItem]

@@ -1,6 +1,7 @@
 from app.models.admin import Admin, AdminRole
 from app.models.complaint import Complaint
 from app.models.complaint_message import ComplaintMessage
+from app.models.complaint_status_history import ComplaintStatusHistory
 from app.models.inbound_whatsapp_event import InboundWhatsAppEvent
 from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.pending_whatsapp_status import PendingWhatsAppStatus
@@ -12,6 +13,7 @@ __all__ = [
     "AdminRole",
     "Complaint",
     "ComplaintMessage",
+    "ComplaintStatusHistory",
     "InboundWhatsAppEvent",
     "OutboundWhatsAppMessage",
     "PendingWhatsAppStatus",
