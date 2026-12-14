@@ -34,7 +34,8 @@ class OutboundWhatsAppMessage(Base):
         CheckConstraint(
             "(CASE WHEN inbound_message_id IS NOT NULL THEN 1 ELSE 0 END + "
             "CASE WHEN unsupported_inbound_message_id IS NOT NULL THEN 1 ELSE 0 END + "
-            "CASE WHEN inbound_event_id IS NOT NULL THEN 1 ELSE 0 END) = 1",
+            "CASE WHEN inbound_event_id IS NOT NULL THEN 1 ELSE 0 END + "
+            "CASE WHEN complaint_status_history_id IS NOT NULL THEN 1 ELSE 0 END) = 1",
             name="ck_outbox_one_inbound_source",
         ),
         Index(
@@ -66,6 +67,16 @@ class OutboundWhatsAppMessage(Base):
 
     inbound_event_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("inbound_whatsapp_events.id"),
+        unique=True,
+        nullable=True,
+        index=True,
+    )
+
+    complaint_status_history_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(
+            "complaint_status_history.id",
+            ondelete="RESTRICT",
+        ),
         unique=True,
         nullable=True,
         index=True,
@@ -151,5 +162,6 @@ class OutboundWhatsAppMessage(Base):
 
     inbound_message = relationship("ComplaintMessage")
     complaint = relationship("Complaint")
+    complaint_status_history = relationship("ComplaintStatusHistory")
     unsupported_inbound_message = relationship("UnsupportedWhatsAppMessage")
     inbound_event = relationship("InboundWhatsAppEvent")
