@@ -57,12 +57,12 @@ def admin_media_client(db_session, monkeypatch, tmp_path):
         app.dependency_overrides.update(original_overrides)
 
 
-def _create_media_admin(db_session):
+def _create_media_admin(db_session, *, role=AdminRole.ADMIN):
     admin = Admin(
         name="Media Admin",
         email=f"media-{uuid4()}@example.com",
         password_hash="test-hash",
-        role=AdminRole.ADMIN,
+        role=role,
         is_active=True,
     )
     db_session.add(admin)
@@ -295,6 +295,92 @@ def test_complaint_media_endpoint_requires_admin_authentication(
     response = client.get(f"/api/admin/complaints/media/{message.id}")
 
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "role",
+    [AdminRole.ADMIN, AdminRole.SUPER_ADMIN],
+    ids=["admin", "super-admin"],
+)
+def test_both_admin_roles_can_access_operational_complaint_endpoints(
+    admin_media_client,
+    db_session,
+    role,
+):
+    client, media_dir = admin_media_client
+    admin = _create_media_admin(db_session, role=role)
+    user = User(whatsapp_number="919876543212", name="Operational Customer")
+    db_session.add(user)
+    db_session.flush()
+
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number=f"CMP-OPS-{uuid4().hex[:12]}",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+
+    storage_key = f"{uuid4().hex}.jpg"
+    media_bytes = b"operational-image"
+    message = ComplaintMessage(
+        complaint_id=complaint.id,
+        whatsapp_message_id=f"wamid.ops-{uuid4()}",
+        message_type=MessageType.IMAGE,
+        media_id=f"meta-{uuid4()}",
+        media_mime_type="image/jpeg",
+        media_storage_key=storage_key,
+    )
+    db_session.add(message)
+    db_session.flush()
+    (media_dir / storage_key).write_bytes(media_bytes)
+    headers = _media_auth_headers(admin)
+
+    dashboard = client.get(
+        "/api/admin/dashboard/summary",
+        headers=headers,
+    )
+    complaint_list = client.get(
+        "/api/admin/complaints",
+        headers=headers,
+    )
+    detail = client.get(
+        f"/api/admin/complaints/{complaint.id}",
+        headers=headers,
+    )
+
+    assert dashboard.status_code == 200
+    assert complaint_list.status_code == 200
+    assert any(
+        item["id"] == str(complaint.id)
+        for item in complaint_list.json()["items"]
+    )
+    assert detail.status_code == 200
+
+    status_update = client.patch(
+        f"/api/admin/complaints/{complaint.id}/status",
+        headers=headers,
+        json={"status": ComplaintStatus.UNDER_REVIEW.value},
+    )
+    assert status_update.status_code == 200
+    assert status_update.json()["status"] == ComplaintStatus.UNDER_REVIEW.value
+
+    history = client.get(
+        f"/api/admin/complaints/{complaint.id}/history",
+        headers=headers,
+    )
+    assert history.status_code == 200
+    assert len(history.json()["items"]) == 1
+    assert history.json()["items"][0]["changed_by_admin_id"] == str(admin.id)
+
+    media = client.get(
+        f"/api/admin/complaints/media/{message.id}",
+        headers=headers,
+    )
+    assert media.status_code == 200
+    assert media.content == media_bytes
+    assert media.headers["content-type"] == "image/jpeg"
 
 
 @pytest.mark.parametrize(
