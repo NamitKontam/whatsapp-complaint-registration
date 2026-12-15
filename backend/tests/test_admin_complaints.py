@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -6,6 +7,8 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.api.dependencies import get_current_admin
+from app.core import jwt as jwt_module
+from app.core.jwt import create_access_token
 from app.db.session import get_db
 from app.main import app
 from app.models.admin import Admin, AdminRole
@@ -23,12 +26,86 @@ from app.models.outbound_whatsapp_message import (
 )
 from app.models.unsupported_whatsapp_message import UnsupportedWhatsAppMessage
 from app.models.user import User
+from app.services import admin_complaints_service
 from app.services.admin_complaints_service import (
     get_complaint_detail,
     get_complaint_status_history,
     list_complaints,
     update_complaint_status,
 )
+
+
+@pytest.fixture
+def admin_media_client(db_session, monkeypatch, tmp_path):
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    settings = SimpleNamespace(
+        jwt_secret_key="test-media-endpoint-secret-value-32-bytes",
+        jwt_algorithm="HS256",
+        access_token_expire_minutes=30,
+        media_storage_dir=media_dir,
+    )
+    monkeypatch.setattr(jwt_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(admin_complaints_service, "get_settings", lambda: settings)
+
+    original_overrides = app.dependency_overrides.copy()
+    app.dependency_overrides[get_db] = lambda: db_session
+    try:
+        yield TestClient(app), media_dir
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(original_overrides)
+
+
+def _create_media_admin(db_session):
+    admin = Admin(
+        name="Media Admin",
+        email=f"media-{uuid4()}@example.com",
+        password_hash="test-hash",
+        role=AdminRole.ADMIN,
+        is_active=True,
+    )
+    db_session.add(admin)
+    db_session.flush()
+    return admin
+
+
+def _create_media_message(db_session, *, storage_key, mime_type):
+    user = User(
+        whatsapp_number=f"91{uuid4().int % 10**10:010d}",
+        name="Media Customer",
+    )
+    db_session.add(user)
+    db_session.flush()
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number=f"CMP-MEDIA-{uuid4().hex[:12]}",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+    message = ComplaintMessage(
+        complaint_id=complaint.id,
+        whatsapp_message_id=f"wamid.media-{uuid4()}",
+        message_type=(
+            MessageType.IMAGE
+            if mime_type.startswith("image/")
+            else MessageType.AUDIO
+        ),
+        media_id=f"meta-{uuid4()}",
+        media_mime_type=mime_type,
+        media_storage_key=storage_key,
+    )
+    db_session.add(message)
+    db_session.flush()
+    return message
+
+
+def _media_auth_headers(admin):
+    return {
+        "Authorization": f"Bearer {create_access_token(str(admin.id))}",
+    }
 
 
 def test_list_complaints_search_filter_and_pagination(db_session):
@@ -202,6 +279,161 @@ def test_complaint_detail_api_serializes_existing_and_interactive_message_fields
     assert no_reply["interactive_reply_type"] == "BUTTON"
     assert no_reply["interactive_reply_id"] == "complaint_submit"
     assert unsupported_message["text_content"] is None
+
+
+def test_complaint_media_endpoint_requires_admin_authentication(
+    admin_media_client,
+    db_session,
+):
+    client, _ = admin_media_client
+    message = _create_media_message(
+        db_session,
+        storage_key="image.jpg",
+        mime_type="image/jpeg",
+    )
+
+    response = client.get(f"/api/admin/complaints/media/{message.id}")
+
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("mime_type", "storage_key", "content"),
+    [
+        ("image/jpeg", "image.jpg", b"\xff\xd8image-bytes\xff\xd9"),
+        ("audio/ogg", "audio.ogg", b"OggS-audio-bytes"),
+    ],
+)
+def test_authenticated_admin_can_retrieve_media_bytes_with_stored_mime_type(
+    admin_media_client,
+    db_session,
+    mime_type,
+    storage_key,
+    content,
+):
+    client, media_dir = admin_media_client
+    admin = _create_media_admin(db_session)
+    message = _create_media_message(
+        db_session,
+        storage_key=storage_key,
+        mime_type=mime_type,
+    )
+    (media_dir / storage_key).write_bytes(content)
+
+    response = client.get(
+        f"/api/admin/complaints/media/{message.id}",
+        headers=_media_auth_headers(admin),
+    )
+
+    assert response.status_code == 200
+    assert response.content == content
+    assert response.headers["content-type"] == mime_type
+
+
+def test_complaint_media_endpoint_supports_byte_range_requests(
+    admin_media_client,
+    db_session,
+):
+    client, media_dir = admin_media_client
+    admin = _create_media_admin(db_session)
+    content = b"0123456789"
+    message = _create_media_message(
+        db_session,
+        storage_key="range-image.jpg",
+        mime_type="image/jpeg",
+    )
+    (media_dir / "range-image.jpg").write_bytes(content)
+
+    response = client.get(
+        f"/api/admin/complaints/media/{message.id}",
+        headers={
+            **_media_auth_headers(admin),
+            "Range": "bytes=2-5",
+        },
+    )
+
+    assert response.status_code == 206
+    assert response.content == content[2:6]
+    assert response.headers["content-range"] == "bytes 2-5/10"
+    assert response.headers["accept-ranges"] == "bytes"
+
+
+def test_complaint_media_endpoint_returns_404_for_unknown_message(
+    admin_media_client,
+    db_session,
+):
+    client, _ = admin_media_client
+    admin = _create_media_admin(db_session)
+
+    response = client.get(
+        f"/api/admin/complaints/media/{uuid4()}",
+        headers=_media_auth_headers(admin),
+    )
+
+    assert response.status_code == 404
+
+
+def test_complaint_media_endpoint_returns_404_without_storage_key(
+    admin_media_client,
+    db_session,
+):
+    client, _ = admin_media_client
+    admin = _create_media_admin(db_session)
+    message = _create_media_message(
+        db_session,
+        storage_key=None,
+        mime_type="image/jpeg",
+    )
+
+    response = client.get(
+        f"/api/admin/complaints/media/{message.id}",
+        headers=_media_auth_headers(admin),
+    )
+
+    assert response.status_code == 404
+
+
+def test_complaint_media_endpoint_returns_404_when_file_is_missing(
+    admin_media_client,
+    db_session,
+):
+    client, _ = admin_media_client
+    admin = _create_media_admin(db_session)
+    message = _create_media_message(
+        db_session,
+        storage_key="missing-image.jpg",
+        mime_type="image/jpeg",
+    )
+
+    response = client.get(
+        f"/api/admin/complaints/media/{message.id}",
+        headers=_media_auth_headers(admin),
+    )
+
+    assert response.status_code == 404
+
+
+def test_complaint_media_endpoint_rejects_traversal_storage_key(
+    admin_media_client,
+    db_session,
+):
+    client, media_dir = admin_media_client
+    admin = _create_media_admin(db_session)
+    outside_file = media_dir.parent / "outside-image.jpg"
+    outside_file.write_bytes(b"private-outside-bytes")
+    message = _create_media_message(
+        db_session,
+        storage_key="../outside-image.jpg",
+        mime_type="image/jpeg",
+    )
+
+    response = client.get(
+        f"/api/admin/complaints/media/{message.id}",
+        headers=_media_auth_headers(admin),
+    )
+
+    assert response.status_code == 404
+    assert outside_file.read_bytes() == b"private-outside-bytes"
 
 
 def _create_timeline_event(
