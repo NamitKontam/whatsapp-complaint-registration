@@ -1,7 +1,280 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { fetchComplaintMedia } from "./adminApi.js";
+import {
+  createAdminAccount,
+  fetchAdminAccount,
+  fetchAdminAccounts,
+  fetchAdminActivity,
+  fetchComplaintMedia,
+  updateAdminActivation,
+  updateAdminProfile,
+  updateAdminRole,
+} from "./adminApi.js";
+
+async function withMockedFetch(mockFetch, callback) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = mockFetch;
+  try {
+    return await callback();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+function jsonResponse(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    json: async () => body,
+  };
+}
+
+test("Admin listing serializes filters and preserves false and zero", async () => {
+  const token = "admin-token";
+  const responseBody = {
+    items: [],
+    total: 0,
+    page: 0,
+    page_size: 20,
+  };
+  let requestUrl;
+  let requestOptions;
+
+  await withMockedFetch(
+    async (url, options) => {
+      requestUrl = url;
+      requestOptions = options;
+      return jsonResponse(200, responseBody);
+    },
+    async () => {
+      const result = await fetchAdminAccounts(token, {
+        page: 0,
+        pageSize: null,
+        search: null,
+        role: "ADMIN",
+        isActive: false,
+        sortBy: undefined,
+        sortOrder: "asc",
+      });
+
+      assert.deepEqual(result, responseBody);
+    }
+  );
+
+  assert.equal(
+    requestUrl,
+    "/api/admin/management?page=0&role=ADMIN&is_active=false&sort_order=asc"
+  );
+  assert.equal(requestOptions.headers.Authorization, `Bearer ${token}`);
+  assert.equal(requestOptions.headers["Content-Type"], "application/json");
+});
+
+test("Admin detail and mutations encode path IDs safely", async () => {
+  const token = "admin-token";
+  const adminId = "admin/one?value#fragment";
+  const encodedId = encodeURIComponent(adminId);
+  const requests = [
+    {
+      invoke: () => fetchAdminAccount(token, adminId),
+      method: "GET",
+      path: `/api/admin/management/${encodedId}`,
+    },
+    {
+      invoke: () => updateAdminProfile(token, adminId, { name: "Updated" }),
+      method: "PATCH",
+      path: `/api/admin/management/${encodedId}`,
+    },
+    {
+      invoke: () => updateAdminRole(token, adminId, "SUPER_ADMIN"),
+      method: "PATCH",
+      path: `/api/admin/management/${encodedId}/role`,
+    },
+    {
+      invoke: () => updateAdminActivation(token, adminId, false),
+      method: "PATCH",
+      path: `/api/admin/management/${encodedId}/activation`,
+    },
+  ];
+
+  for (const request of requests) {
+    let requestUrl;
+    let requestOptions;
+    await withMockedFetch(
+      async (url, options) => {
+        requestUrl = url;
+        requestOptions = options;
+        return jsonResponse(200, { id: adminId });
+      },
+      async () => {
+        const result = await request.invoke();
+        assert.deepEqual(result, { id: adminId });
+      }
+    );
+
+    assert.equal(requestUrl, request.path);
+    assert.equal(requestOptions.method || "GET", request.method);
+    assert.equal(requestOptions.headers.Authorization, `Bearer ${token}`);
+  }
+});
+
+test("Admin creation and update methods send the expected JSON bodies", async () => {
+  const token = "admin-token";
+  const requests = [
+    {
+      invoke: () =>
+        createAdminAccount(token, {
+          name: "New Admin",
+          email: "new@example.com",
+          initial_password: "LongInitialPassword123",
+          role: "ADMIN",
+        }),
+      method: "POST",
+      path: "/api/admin/management",
+      body: {
+        name: "New Admin",
+        email: "new@example.com",
+        initial_password: "LongInitialPassword123",
+        role: "ADMIN",
+      },
+    },
+    {
+      invoke: () =>
+        updateAdminProfile(token, "admin-id", {
+          name: "Updated Admin",
+          email: "updated@example.com",
+        }),
+      method: "PATCH",
+      path: "/api/admin/management/admin-id",
+      body: {
+        name: "Updated Admin",
+        email: "updated@example.com",
+      },
+    },
+    {
+      invoke: () => updateAdminRole(token, "admin-id", "SUPER_ADMIN"),
+      method: "PATCH",
+      path: "/api/admin/management/admin-id/role",
+      body: { role: "SUPER_ADMIN" },
+    },
+    {
+      invoke: () => updateAdminActivation(token, "admin-id", false),
+      method: "PATCH",
+      path: "/api/admin/management/admin-id/activation",
+      body: { is_active: false },
+    },
+  ];
+
+  for (const request of requests) {
+    let requestUrl;
+    let requestOptions;
+    await withMockedFetch(
+      async (url, options) => {
+        requestUrl = url;
+        requestOptions = options;
+        return jsonResponse(200, { success: true });
+      },
+      async () => {
+        assert.deepEqual(await request.invoke(), { success: true });
+      }
+    );
+
+    assert.equal(requestUrl, request.path);
+    assert.equal(requestOptions.method, request.method);
+    assert.equal(requestOptions.headers.Authorization, `Bearer ${token}`);
+    assert.deepEqual(JSON.parse(requestOptions.body), request.body);
+  }
+});
+
+test("Admin activity serializes all supported query filters", async () => {
+  const token = "admin-token";
+  const startDate = new Date("2025-06-01T10:00:00.000Z");
+  let requestUrl;
+  let requestOptions;
+
+  await withMockedFetch(
+    async (url, options) => {
+      requestUrl = url;
+      requestOptions = options;
+      return jsonResponse(200, {
+        items: [],
+        total: 0,
+        page: 2,
+        page_size: 5,
+      });
+    },
+    async () => {
+      await fetchAdminActivity(token, {
+        page: 2,
+        pageSize: 5,
+        action: "ROLE_CHANGED",
+        actorAdminId: null,
+        targetAdminId: "target-id",
+        startDate,
+        endDate: "2025-06-02T10:00:00+05:30",
+        sortOrder: "asc",
+      });
+    }
+  );
+
+  const url = new URL(requestUrl, "http://localhost");
+  assert.equal(url.pathname, "/api/admin/management/activity");
+  assert.deepEqual([...url.searchParams.entries()], [
+    ["page", "2"],
+    ["page_size", "5"],
+    ["action", "ROLE_CHANGED"],
+    ["target_admin_id", "target-id"],
+    ["start_date", startDate.toISOString()],
+    ["end_date", "2025-06-02T10:00:00+05:30"],
+    ["sort_order", "asc"],
+  ]);
+  assert.equal(requestOptions.headers.Authorization, `Bearer ${token}`);
+});
+
+test("Admin API errors preserve HTTP status and backend detail", async () => {
+  const cases = [
+    [401, "Authentication required", "UNAUTHORIZED"],
+    [403, "Superadmin access required", "Superadmin access required"],
+    [404, "Admin not found", "Admin not found"],
+    [409, "At least one active Superadmin must remain", "At least one active Superadmin must remain"],
+    [
+      422,
+      [{ loc: ["query", "page"], msg: "Input should be greater than 0" }],
+      "Request failed (422)",
+    ],
+  ];
+
+  for (const [status, detail, expectedMessage] of cases) {
+    await withMockedFetch(
+      async () => jsonResponse(status, { detail }),
+      async () => {
+        await assert.rejects(
+          fetchAdminAccounts("admin-token"),
+          (error) => {
+            assert.equal(error.message, expectedMessage);
+            assert.equal(error.status, status);
+            assert.deepEqual(error.detail, detail);
+            return true;
+          }
+        );
+      }
+    );
+  }
+});
+
+test("network failures propagate without being converted or swallowed", async () => {
+  await withMockedFetch(
+    async () => {
+      throw new TypeError("Network unavailable");
+    },
+    async () => {
+      await assert.rejects(fetchAdminActivity("admin-token"), {
+        name: "TypeError",
+        message: "Network unavailable",
+      });
+    }
+  );
+});
 
 test("authenticated media requests return the binary response as a Blob", async () => {
   const originalFetch = globalThis.fetch;
