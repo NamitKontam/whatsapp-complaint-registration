@@ -3,7 +3,7 @@ from typing import Literal
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.admin_validation import normalize_admin_email
@@ -16,9 +16,11 @@ from app.models.admin_activity_log import (
 )
 from app.schemas.admin_management import (
     AdminAccountResponse,
+    AdminActivationUpdateRequest,
     AdminCreateRequest,
     AdminListResponse,
     AdminProfileUpdateRequest,
+    AdminRoleUpdateRequest,
 )
 
 AdminSortField = Literal["created_at", "name", "email"]
@@ -34,6 +36,8 @@ _ADMIN_RESPONSE_COLUMNS = (
     Admin.updated_at,
 )
 _ADMIN_EMAIL_UNIQUE_INDEX = "ix_admins_email"
+_ADMIN_INVARIANT_LOCK_NAMESPACE = 0x57414353
+_ADMIN_INVARIANT_LOCK_KEY = 0x53555052
 
 
 def _is_admin_email_conflict(error: IntegrityError) -> bool:
@@ -76,6 +80,96 @@ def _commit_admin_changes(db: Session, *objects: object) -> None:
     except Exception:
         db.rollback()
         raise
+
+
+def _is_serialization_failure(error: DBAPIError) -> bool:
+    return (
+        getattr(error.orig, "sqlstate", None) == "40001"
+        or getattr(error.orig, "pgcode", None) == "40001"
+    )
+
+
+def _acquire_admin_invariant_lock(db: Session) -> None:
+    db.execute(
+        select(
+            func.pg_advisory_xact_lock(
+                _ADMIN_INVARIANT_LOCK_NAMESPACE,
+                _ADMIN_INVARIANT_LOCK_KEY,
+            )
+        )
+    )
+
+
+def _abort_admin_change(
+    db: Session,
+    *,
+    status_code: int,
+    detail: str,
+) -> None:
+    db.rollback()
+    raise HTTPException(status_code=status_code, detail=detail)
+
+
+def _load_admin_for_change(
+    db: Session,
+    admin_id: uuid.UUID,
+) -> Admin:
+    admin = db.scalar(
+        select(Admin)
+        .where(Admin.id == admin_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if admin is None:
+        _abort_admin_change(
+            db,
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Admin not found",
+        )
+    return admin
+
+
+def _lock_active_superadmin_ids(db: Session) -> set[uuid.UUID]:
+    return set(
+        db.scalars(
+            select(Admin.id)
+            .where(
+                Admin.role == AdminRole.SUPER_ADMIN,
+                Admin.is_active.is_(True),
+            )
+            .order_by(Admin.id)
+            .with_for_update()
+        ).all()
+    )
+
+
+def _ensure_active_superadmin_remains(
+    db: Session,
+    *,
+    admin: Admin,
+    active_superadmin_ids: set[uuid.UUID],
+) -> None:
+    if (
+        admin.role is AdminRole.SUPER_ADMIN
+        and admin.is_active
+        and admin.id in active_superadmin_ids
+        and len(active_superadmin_ids) <= 1
+    ):
+        _abort_admin_change(
+            db,
+            status_code=status.HTTP_409_CONFLICT,
+            detail="At least one active Superadmin must remain",
+        )
+
+
+def _raise_if_serialization_failure(db: Session, error: DBAPIError) -> None:
+    db.rollback()
+    if _is_serialization_failure(error):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Admin account state changed concurrently; retry the request",
+        ) from error
+    raise error
 
 
 def _admin_account_response(row) -> AdminAccountResponse:
@@ -186,6 +280,113 @@ def update_admin_profile(
 
     _commit_admin_changes(db, activity)
     return get_admin_account(db, admin_id=admin.id)
+
+
+def update_admin_role(
+    db: Session,
+    *,
+    actor_admin_id: uuid.UUID,
+    admin_id: uuid.UUID,
+    payload: AdminRoleUpdateRequest,
+) -> AdminAccountResponse:
+    """Change an Admin role while preserving an active Superadmin."""
+    try:
+        _acquire_admin_invariant_lock(db)
+        admin = _load_admin_for_change(db, admin_id)
+
+        if (
+            admin.id == actor_admin_id
+            and payload.role is AdminRole.ADMIN
+        ):
+            _abort_admin_change(
+                db,
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Superadmins cannot demote their own account",
+            )
+
+        active_superadmin_ids = _lock_active_superadmin_ids(db)
+
+        if admin.role is payload.role:
+            _commit_admin_changes(db)
+            return get_admin_account(db, admin_id=admin.id)
+
+        if payload.role is AdminRole.ADMIN:
+            _ensure_active_superadmin_remains(
+                db,
+                admin=admin,
+                active_superadmin_ids=active_superadmin_ids,
+            )
+
+        before_values = {"role": admin.role.value}
+        after_values = {"role": payload.role.value}
+        admin.role = payload.role
+        activity = AdminActivityLog(
+            actor_admin_id=actor_admin_id,
+            target_admin_id=admin.id,
+            action=AdminActivityAction.ROLE_CHANGED,
+            source=AdminActivitySource.API,
+            before_values=before_values,
+            after_values=after_values,
+        )
+
+        _commit_admin_changes(db, activity)
+        return get_admin_account(db, admin_id=admin.id)
+    except DBAPIError as exc:
+        _raise_if_serialization_failure(db, exc)
+
+
+def update_admin_activation(
+    db: Session,
+    *,
+    actor_admin_id: uuid.UUID,
+    admin_id: uuid.UUID,
+    payload: AdminActivationUpdateRequest,
+) -> AdminAccountResponse:
+    """Change account activation while preserving an active Superadmin."""
+    try:
+        _acquire_admin_invariant_lock(db)
+        admin = _load_admin_for_change(db, admin_id)
+
+        if admin.id == actor_admin_id and not payload.is_active:
+            _abort_admin_change(
+                db,
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Superadmins cannot deactivate their own account",
+            )
+
+        active_superadmin_ids = _lock_active_superadmin_ids(db)
+
+        if admin.is_active is payload.is_active:
+            _commit_admin_changes(db)
+            return get_admin_account(db, admin_id=admin.id)
+
+        if not payload.is_active:
+            _ensure_active_superadmin_remains(
+                db,
+                admin=admin,
+                active_superadmin_ids=active_superadmin_ids,
+            )
+
+        before_values = {"is_active": admin.is_active}
+        after_values = {"is_active": payload.is_active}
+        admin.is_active = payload.is_active
+        activity = AdminActivityLog(
+            actor_admin_id=actor_admin_id,
+            target_admin_id=admin.id,
+            action=(
+                AdminActivityAction.ACTIVATED
+                if payload.is_active
+                else AdminActivityAction.DEACTIVATED
+            ),
+            source=AdminActivitySource.API,
+            before_values=before_values,
+            after_values=after_values,
+        )
+
+        _commit_admin_changes(db, activity)
+        return get_admin_account(db, admin_id=admin.id)
+    except DBAPIError as exc:
+        _raise_if_serialization_failure(db, exc)
 
 
 def list_admin_accounts(

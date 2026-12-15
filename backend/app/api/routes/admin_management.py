@@ -8,9 +8,11 @@ from app.db.session import get_db
 from app.models.admin import Admin, AdminRole
 from app.schemas.admin_management import (
     AdminAccountResponse,
+    AdminActivationUpdateRequest,
     AdminCreateRequest,
     AdminListResponse,
     AdminProfileUpdateRequest,
+    AdminRoleUpdateRequest,
 )
 from app.services.admin_management_service import (
     AdminSortField,
@@ -22,7 +24,13 @@ from app.services.admin_management_service import (
     create_admin_account as create_admin_account_service,
 )
 from app.services.admin_management_service import (
+    update_admin_activation as update_admin_activation_service,
+)
+from app.services.admin_management_service import (
     update_admin_profile as update_admin_profile_service,
+)
+from app.services.admin_management_service import (
+    update_admin_role as update_admin_role_service,
 )
 
 router = APIRouter(
@@ -93,6 +101,43 @@ def patch_admin_profile(
     db: Session = Depends(get_db),
 ) -> AdminAccountResponse:
     return update_admin_profile_service(
+        db,
+        actor_admin_id=current_admin.id,
+        admin_id=admin_id,
+        payload=payload,
+    )
+
+
+@router.patch("/{admin_id}/role", response_model=AdminAccountResponse)
+def patch_admin_role(
+    admin_id: uuid.UUID,
+    payload: AdminRoleUpdateRequest,
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.SUPER_ADMIN)
+    ),
+    db: Session = Depends(get_db),
+) -> AdminAccountResponse:
+    return update_admin_role_service(
+        db,
+        actor_admin_id=current_admin.id,
+        admin_id=admin_id,
+        payload=payload,
+    )
+
+
+@router.patch(
+    "/{admin_id}/activation",
+    response_model=AdminAccountResponse,
+)
+def patch_admin_activation(
+    admin_id: uuid.UUID,
+    payload: AdminActivationUpdateRequest,
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.SUPER_ADMIN)
+    ),
+    db: Session = Depends(get_db),
+) -> AdminAccountResponse:
+    return update_admin_activation_service(
         db,
         actor_admin_id=current_admin.id,
         admin_id=admin_id,

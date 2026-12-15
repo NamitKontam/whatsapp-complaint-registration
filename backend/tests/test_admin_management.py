@@ -1,11 +1,18 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from queue import Queue
+from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from app.core import jwt as jwt_module
 from app.core.jwt import create_access_token
@@ -19,14 +26,22 @@ from app.models.admin_activity_log import (
     AdminActivitySource,
 )
 from app.schemas.admin_management import (
+    AdminActivationUpdateRequest,
     AdminCreateRequest,
     AdminProfileUpdateRequest,
+    AdminRoleUpdateRequest,
 )
 from app.services.admin_management_service import (
     create_admin_account as create_admin_account_service,
 )
 from app.services.admin_management_service import (
+    update_admin_activation as update_admin_activation_service,
+)
+from app.services.admin_management_service import (
     update_admin_profile as update_admin_profile_service,
+)
+from app.services.admin_management_service import (
+    update_admin_role as update_admin_role_service,
 )
 
 
@@ -106,6 +121,12 @@ def _mutation_request(
     if kind == "create":
         return client.post(
             "/api/admin/management",
+            json=payload,
+            headers=headers,
+        )
+    if kind in {"role", "activation"}:
+        return client.patch(
+            f"/api/admin/management/{admin_id or uuid4()}/{kind}",
             json=payload,
             headers=headers,
         )
@@ -885,7 +906,7 @@ def test_admin_profile_update_rolls_back_when_audit_insert_fails(db_session):
     ) == 0
 
 
-@pytest.mark.parametrize("kind", ["create", "update"])
+@pytest.mark.parametrize("kind", ["create", "update", "role", "activation"])
 def test_admin_role_cannot_mutate_admin_management_accounts(
     admin_management_client,
     db_session,
@@ -900,6 +921,10 @@ def test_admin_role_cannot_mutate_admin_management_accounts(
             "initial_password": "StrongInitialPassword123",
         }
         if kind == "create"
+        else {"role": AdminRole.ADMIN.value}
+        if kind == "role"
+        else {"is_active": False}
+        if kind == "activation"
         else {"name": "Updated"}
     )
 
@@ -914,7 +939,7 @@ def test_admin_role_cannot_mutate_admin_management_accounts(
     assert response.status_code == 403
 
 
-@pytest.mark.parametrize("kind", ["create", "update"])
+@pytest.mark.parametrize("kind", ["create", "update", "role", "activation"])
 def test_unauthenticated_requests_cannot_mutate_admin_accounts(
     admin_management_client,
     db_session,
@@ -928,6 +953,10 @@ def test_unauthenticated_requests_cannot_mutate_admin_accounts(
             "initial_password": "StrongInitialPassword123",
         }
         if kind == "create"
+        else {"role": AdminRole.ADMIN.value}
+        if kind == "role"
+        else {"is_active": False}
+        if kind == "activation"
         else {"name": "Updated"}
     )
 
@@ -941,7 +970,7 @@ def test_unauthenticated_requests_cannot_mutate_admin_accounts(
     assert response.status_code == 401
 
 
-@pytest.mark.parametrize("kind", ["create", "update"])
+@pytest.mark.parametrize("kind", ["create", "update", "role", "activation"])
 def test_inactive_superadmin_cannot_mutate_admin_accounts(
     admin_management_client,
     db_session,
@@ -960,6 +989,10 @@ def test_inactive_superadmin_cannot_mutate_admin_accounts(
             "initial_password": "StrongInitialPassword123",
         }
         if kind == "create"
+        else {"role": AdminRole.ADMIN.value}
+        if kind == "role"
+        else {"is_active": False}
+        if kind == "activation"
         else {"name": "Updated"}
     )
 
@@ -992,3 +1025,599 @@ def test_inactive_superadmin_is_rejected_from_management_endpoints(
     )
 
     assert response.status_code == 401
+
+
+def test_admin_role_can_be_promoted_with_safe_audit(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(db_session, role=AdminRole.ADMIN)
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}/role",
+        headers=_auth_headers(actor),
+        json={"role": AdminRole.SUPER_ADMIN.value},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["role"] == AdminRole.SUPER_ADMIN.value
+    activity = _activity_for_target(db_session, target.id)
+    assert activity.actor_admin_id == actor.id
+    assert activity.action is AdminActivityAction.ROLE_CHANGED
+    assert activity.source is AdminActivitySource.API
+    assert activity.before_values == {"role": AdminRole.ADMIN.value}
+    assert activity.after_values == {"role": AdminRole.SUPER_ADMIN.value}
+
+
+def test_superadmin_can_demote_another_superadmin_with_safe_audit(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}/role",
+        headers=_auth_headers(actor),
+        json={"role": AdminRole.ADMIN.value},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["role"] == AdminRole.ADMIN.value
+    activity = _activity_for_target(db_session, target.id)
+    assert activity.actor_admin_id == actor.id
+    assert activity.action is AdminActivityAction.ROLE_CHANGED
+    assert activity.before_values == {"role": AdminRole.SUPER_ADMIN.value}
+    assert activity.after_values == {"role": AdminRole.ADMIN.value}
+
+
+def test_superadmin_cannot_demote_themselves(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{actor.id}/role",
+        headers=_auth_headers(actor),
+        json={"role": AdminRole.ADMIN.value},
+    )
+
+    assert response.status_code == 403
+    assert db_session.scalar(
+        select(func.count(AdminActivityLog.id)).where(
+            AdminActivityLog.target_admin_id == actor.id
+        )
+    ) == 0
+
+
+def test_superadmin_cannot_deactivate_themselves(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{actor.id}/activation",
+        headers=_auth_headers(actor),
+        json={"is_active": False},
+    )
+
+    assert response.status_code == 403
+    assert actor.is_active is True
+    assert db_session.scalar(
+        select(func.count(AdminActivityLog.id)).where(
+            AdminActivityLog.target_admin_id == actor.id
+        )
+    ) == 0
+
+
+@pytest.mark.parametrize(
+    ("current_value", "requested_value", "expected_action"),
+    [
+        (False, True, AdminActivityAction.ACTIVATED),
+        (True, False, AdminActivityAction.DEACTIVATED),
+    ],
+)
+def test_admin_activation_changes_record_safe_audit(
+    admin_management_client,
+    db_session,
+    current_value,
+    requested_value,
+    expected_action,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(
+        db_session,
+        role=AdminRole.ADMIN,
+        is_active=current_value,
+    )
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}/activation",
+        headers=_auth_headers(actor),
+        json={"is_active": requested_value},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["is_active"] is requested_value
+    activity = _activity_for_target(db_session, target.id)
+    assert activity.actor_admin_id == actor.id
+    assert activity.action is expected_action
+    assert activity.source is AdminActivitySource.API
+    assert activity.before_values == {"is_active": current_value}
+    assert activity.after_values == {"is_active": requested_value}
+
+
+def test_superadmin_can_deactivate_another_superadmin_when_one_remains(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}/activation",
+        headers=_auth_headers(actor),
+        json={"is_active": False},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["is_active"] is False
+    activity = _activity_for_target(db_session, target.id)
+    assert activity.action is AdminActivityAction.DEACTIVATED
+    assert activity.before_values == {"is_active": True}
+    assert activity.after_values == {"is_active": False}
+
+
+@pytest.mark.parametrize(
+    ("kind", "role", "is_active", "payload"),
+    [
+        (
+            "role",
+            AdminRole.SUPER_ADMIN,
+            True,
+            {"role": AdminRole.ADMIN.value},
+        ),
+        (
+            "activation",
+            AdminRole.SUPER_ADMIN,
+            True,
+            {"is_active": False},
+        ),
+    ],
+)
+def test_last_active_superadmin_cannot_be_demoted_or_deactivated(
+    db_session,
+    kind,
+    role,
+    is_active,
+    payload,
+):
+    target = _create_admin(
+        db_session,
+        role=role,
+        is_active=is_active,
+    )
+    db_session.commit()
+
+    with pytest.raises(HTTPException) as exc_info:
+        if kind == "role":
+            update_admin_role_service(
+                db_session,
+                actor_admin_id=uuid4(),
+                admin_id=target.id,
+                payload=AdminRoleUpdateRequest(**payload),
+            )
+        else:
+            update_admin_activation_service(
+                db_session,
+                actor_admin_id=uuid4(),
+                admin_id=target.id,
+                payload=AdminActivationUpdateRequest(**payload),
+            )
+
+    assert exc_info.value.status_code == 409
+    unchanged = db_session.scalar(
+        select(Admin).where(Admin.id == target.id)
+    )
+    assert unchanged.role is AdminRole.SUPER_ADMIN
+    assert unchanged.is_active is True
+    assert db_session.scalar(
+        select(func.count(AdminActivityLog.id)).where(
+            AdminActivityLog.target_admin_id == target.id
+        )
+    ) == 0
+
+
+@pytest.mark.parametrize(
+    ("kind", "target_role", "target_active", "payload"),
+    [
+        (
+            "role",
+            AdminRole.ADMIN,
+            True,
+            {"role": AdminRole.ADMIN.value},
+        ),
+        (
+            "activation",
+            AdminRole.ADMIN,
+            True,
+            {"is_active": True},
+        ),
+    ],
+)
+def test_role_and_activation_noops_do_not_create_audit_records(
+    admin_management_client,
+    db_session,
+    kind,
+    target_role,
+    target_active,
+    payload,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(
+        db_session,
+        role=target_role,
+        is_active=target_active,
+    )
+
+    response = _mutation_request(
+        admin_management_client,
+        kind,
+        payload=payload,
+        headers=_auth_headers(actor),
+        admin_id=target.id,
+    )
+
+    assert response.status_code == 200
+    assert db_session.scalar(
+        select(func.count(AdminActivityLog.id)).where(
+            AdminActivityLog.target_admin_id == target.id
+        )
+    ) == 0
+
+
+@pytest.mark.parametrize("kind", ["role", "activation"])
+def test_role_and_activation_return_404_for_missing_targets(
+    admin_management_client,
+    db_session,
+    kind,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    payload = (
+        {"role": AdminRole.SUPER_ADMIN.value}
+        if kind == "role"
+        else {"is_active": True}
+    )
+
+    response = _mutation_request(
+        admin_management_client,
+        kind,
+        payload=payload,
+        headers=_auth_headers(actor),
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("kind", "target_role", "target_active", "payload"),
+    [
+        (
+            "role",
+            AdminRole.ADMIN,
+            True,
+            {"role": AdminRole.SUPER_ADMIN.value},
+        ),
+        (
+            "activation",
+            AdminRole.ADMIN,
+            True,
+            {"is_active": False},
+        ),
+    ],
+)
+def test_role_and_activation_changes_roll_back_when_audit_insert_fails(
+    db_session,
+    kind,
+    target_role,
+    target_active,
+    payload,
+):
+    target = _create_admin(
+        db_session,
+        role=target_role,
+        is_active=target_active,
+    )
+    db_session.commit()
+
+    with pytest.raises(IntegrityError):
+        if kind == "role":
+            update_admin_role_service(
+                db_session,
+                actor_admin_id=uuid4(),
+                admin_id=target.id,
+                payload=AdminRoleUpdateRequest(**payload),
+            )
+        else:
+            update_admin_activation_service(
+                db_session,
+                actor_admin_id=uuid4(),
+                admin_id=target.id,
+                payload=AdminActivationUpdateRequest(**payload),
+            )
+
+    unchanged = db_session.scalar(
+        select(Admin).where(Admin.id == target.id)
+    )
+    assert unchanged.role is target_role
+    assert unchanged.is_active is target_active
+    assert db_session.scalar(
+        select(func.count(AdminActivityLog.id)).where(
+            AdminActivityLog.target_admin_id == target.id
+        )
+    ) == 0
+
+
+@pytest.mark.parametrize(
+    ("kind", "target_role", "target_active", "payload"),
+    [
+        (
+            "role",
+            AdminRole.ADMIN,
+            True,
+            {"role": AdminRole.SUPER_ADMIN.value},
+        ),
+        (
+            "activation",
+            AdminRole.ADMIN,
+            True,
+            {"is_active": False},
+        ),
+    ],
+)
+def test_role_and_activation_changes_roll_back_when_commit_fails(
+    db_session,
+    monkeypatch,
+    kind,
+    target_role,
+    target_active,
+    payload,
+):
+    target = _create_admin(
+        db_session,
+        role=target_role,
+        is_active=target_active,
+    )
+    db_session.commit()
+
+    def fail_commit():
+        raise RuntimeError("simulated commit failure")
+
+    monkeypatch.setattr(db_session, "commit", fail_commit)
+    with pytest.raises(RuntimeError, match="simulated commit failure"):
+        if kind == "role":
+            update_admin_role_service(
+                db_session,
+                actor_admin_id=uuid4(),
+                admin_id=target.id,
+                payload=AdminRoleUpdateRequest(**payload),
+            )
+        else:
+            update_admin_activation_service(
+                db_session,
+                actor_admin_id=uuid4(),
+                admin_id=target.id,
+                payload=AdminActivationUpdateRequest(**payload),
+            )
+
+    unchanged = db_session.scalar(
+        select(Admin).where(Admin.id == target.id)
+    )
+    assert unchanged.role is target_role
+    assert unchanged.is_active is target_active
+    assert db_session.scalar(
+        select(func.count(AdminActivityLog.id)).where(
+            AdminActivityLog.target_admin_id == target.id
+        )
+    ) == 0
+
+
+def test_concurrent_superadmin_deactivations_preserve_one_active_account(
+    test_engine,
+):
+    if test_engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL advisory locks are required")
+
+    actor_id = uuid4()
+    target_id = uuid4()
+    first_before_commit = Event()
+    release_first_commit = Event()
+    second_backend_pid = Queue()
+    first_session = Session(test_engine)
+
+    with Session(test_engine) as setup_session:
+        setup_session.add_all(
+            [
+                Admin(
+                    id=actor_id,
+                    name="Concurrent Actor",
+                    email=f"{actor_id}@example.com",
+                    password_hash="test-hash",
+                    role=AdminRole.SUPER_ADMIN,
+                    is_active=True,
+                ),
+                Admin(
+                    id=target_id,
+                    name="Concurrent Target",
+                    email=f"{target_id}@example.com",
+                    password_hash="test-hash",
+                    role=AdminRole.SUPER_ADMIN,
+                    is_active=True,
+                ),
+            ]
+        )
+        setup_session.commit()
+
+    def pause_first_commit(_session):
+        first_before_commit.set()
+        if not release_first_commit.wait(timeout=10):
+            raise TimeoutError("Timed out waiting to release the first commit")
+
+    sqlalchemy_event.listen(
+        first_session,
+        "before_commit",
+        pause_first_commit,
+        once=True,
+    )
+
+    def deactivate(session, actor, target):
+        try:
+            return update_admin_activation_service(
+                session,
+                actor_admin_id=actor,
+                admin_id=target,
+                payload=AdminActivationUpdateRequest(is_active=False),
+            )
+        except HTTPException as error:
+            return error
+        finally:
+            session.close()
+
+    def second_operation():
+        with Session(test_engine) as session:
+            second_backend_pid.put(session.scalar(select(func.pg_backend_pid())))
+            return deactivate(session, target_id, actor_id)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first_future = executor.submit(
+                deactivate,
+                first_session,
+                actor_id,
+                target_id,
+            )
+            assert first_before_commit.wait(timeout=5)
+
+            second_future = executor.submit(second_operation)
+            backend_pid = second_backend_pid.get(timeout=5)
+
+            deadline = monotonic() + 5
+            advisory_wait_seen = False
+            while monotonic() < deadline:
+                with Session(test_engine) as observer:
+                    wait_state = observer.execute(
+                        text(
+                            "SELECT wait_event_type, wait_event "
+                            "FROM pg_stat_activity WHERE pid = :pid"
+                        ),
+                        {"pid": backend_pid},
+                    ).one_or_none()
+                if wait_state == ("Lock", "advisory"):
+                    advisory_wait_seen = True
+                    break
+                sleep(0.01)
+
+            assert advisory_wait_seen
+            release_first_commit.set()
+            first_result = first_future.result(timeout=5)
+            second_result = second_future.result(timeout=5)
+
+        assert not isinstance(first_result, HTTPException)
+        assert isinstance(second_result, HTTPException)
+        assert second_result.status_code == 409
+
+        with Session(test_engine) as check_session:
+            active_superadmins = check_session.scalar(
+                select(func.count(Admin.id)).where(
+                    Admin.role == AdminRole.SUPER_ADMIN,
+                    Admin.is_active.is_(True),
+                )
+            )
+            assert active_superadmins == 1
+            assert check_session.scalar(
+                select(func.count(AdminActivityLog.id)).where(
+                    AdminActivityLog.target_admin_id == target_id,
+                    AdminActivityLog.action
+                    == AdminActivityAction.DEACTIVATED,
+                )
+            ) == 1
+    finally:
+        release_first_commit.set()
+        first_session.close()
+        with Session(test_engine) as cleanup_session:
+            cleanup_session.execute(
+                delete(AdminActivityLog).where(
+                    or_(
+                        AdminActivityLog.actor_admin_id.in_(
+                            [actor_id, target_id]
+                        ),
+                        AdminActivityLog.target_admin_id.in_(
+                            [actor_id, target_id]
+                        ),
+                    )
+                )
+            )
+            cleanup_session.execute(
+                delete(Admin).where(Admin.id.in_([actor_id, target_id]))
+            )
+            cleanup_session.commit()
+
+
+def test_activation_refreshes_target_state_after_concurrent_update(test_engine):
+    target_id = uuid4()
+    with Session(test_engine) as setup_session:
+        setup_session.add(
+            Admin(
+                id=target_id,
+                name="Stale State Target",
+                email=f"{target_id}@example.com",
+                password_hash="test-hash",
+                role=AdminRole.SUPER_ADMIN,
+                is_active=True,
+            )
+        )
+        setup_session.commit()
+
+    try:
+        with Session(test_engine) as session:
+            cached_target = session.get(Admin, target_id)
+            assert cached_target.is_active is True
+
+            with Session(test_engine) as concurrent_session:
+                concurrent_target = concurrent_session.get(Admin, target_id)
+                concurrent_target.is_active = False
+                concurrent_session.commit()
+
+            response = update_admin_activation_service(
+                session,
+                actor_admin_id=target_id,
+                admin_id=target_id,
+                payload=AdminActivationUpdateRequest(is_active=True),
+            )
+
+            assert response.is_active is True
+            activity = session.scalar(
+                select(AdminActivityLog).where(
+                    AdminActivityLog.target_admin_id == target_id
+                )
+            )
+            assert activity.action is AdminActivityAction.ACTIVATED
+            assert activity.before_values == {"is_active": False}
+            assert activity.after_values == {"is_active": True}
+    finally:
+        with Session(test_engine) as cleanup_session:
+            cleanup_session.execute(
+                delete(AdminActivityLog).where(
+                    or_(
+                        AdminActivityLog.actor_admin_id == target_id,
+                        AdminActivityLog.target_admin_id == target_id,
+                    )
+                )
+            )
+            cleanup_session.execute(
+                delete(Admin).where(Admin.id == target_id)
+            )
+            cleanup_session.commit()
