@@ -1,4 +1,5 @@
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import HTTPException, status
@@ -10,6 +11,11 @@ from app.models.admin import Admin
 from app.models.complaint import Complaint, ComplaintStatus
 from app.models.complaint_message import ComplaintMessage
 from app.models.complaint_status_history import ComplaintStatusHistory
+from app.models.inbound_whatsapp_event import (
+    InboundEventType,
+    InboundWhatsAppEvent,
+)
+from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.user import User
 from app.schemas.admin_complaints import (
     ComplaintDetailResponse,
@@ -19,6 +25,8 @@ from app.schemas.admin_complaints import (
     ComplaintStatusHistoryItem,
     ComplaintStatusHistoryResponse,
     ComplaintStatusUpdateResponse,
+    ConversationDirection,
+    ConversationTimelineItem,
 )
 from app.services.complaint_status_notification_service import (
     enqueue_complaint_status_notification,
@@ -39,6 +47,19 @@ _ALLOWED_STATUS_TRANSITIONS = {
         ComplaintStatus.REJECTED,
     },
 }
+
+
+def _timeline_sort_key(
+    item: ConversationTimelineItem,
+) -> tuple[datetime, int, str]:
+    timestamp = item.effective_timestamp
+    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    return (
+        timestamp.astimezone(UTC),
+        0 if item.direction == ConversationDirection.INBOUND else 1,
+        str(item.id),
+    )
 
 
 def list_complaints(
@@ -127,6 +148,103 @@ def get_complaint_detail(
         .order_by(ComplaintMessage.created_at.asc())
     ).all()
 
+    message_ids = [msg.whatsapp_message_id for msg in messages]
+    provider_timestamps: dict[str, datetime] = {}
+    if message_ids:
+        inbound_events = db.scalars(
+            select(InboundWhatsAppEvent).where(
+                InboundWhatsAppEvent.event_type == InboundEventType.MESSAGE,
+                InboundWhatsAppEvent.whatsapp_message_id.in_(message_ids),
+            )
+        ).all()
+        provider_timestamps = {
+            event.whatsapp_message_id: event.provider_timestamp
+            for event in inbound_events
+            if event.whatsapp_message_id and event.provider_timestamp is not None
+        }
+
+    complaint_message_ids = select(ComplaintMessage.id).where(
+        ComplaintMessage.complaint_id == complaint.id
+    )
+    matching_event_ids = (
+        select(InboundWhatsAppEvent.id)
+        .join(
+            ComplaintMessage,
+            ComplaintMessage.whatsapp_message_id
+            == InboundWhatsAppEvent.whatsapp_message_id,
+        )
+        .where(
+            ComplaintMessage.complaint_id == complaint.id,
+            InboundWhatsAppEvent.event_type == InboundEventType.MESSAGE,
+        )
+    )
+    outbound_messages = db.scalars(
+        select(OutboundWhatsAppMessage).where(
+            or_(
+                OutboundWhatsAppMessage.complaint_id == complaint.id,
+                OutboundWhatsAppMessage.inbound_message_id.in_(
+                    complaint_message_ids
+                ),
+                OutboundWhatsAppMessage.inbound_event_id.in_(matching_event_ids),
+            )
+        )
+    ).all()
+
+    timeline = [
+        ConversationTimelineItem(
+            id=msg.id,
+            direction=ConversationDirection.INBOUND,
+            sender_label="Customer",
+            message_type=msg.message_type.value,
+            text=msg.text_content,
+            caption=msg.caption,
+            raw_type=msg.raw_type,
+            media_id=msg.media_id,
+            media_mime_type=msg.media_mime_type,
+            has_media=bool(msg.media_storage_key),
+            latitude=msg.latitude,
+            longitude=msg.longitude,
+            location_name=msg.location_name,
+            location_address=msg.location_address,
+            interactive_reply_type=msg.interactive_reply_type,
+            interactive_reply_id=msg.interactive_reply_id,
+            interactive_reply_title=msg.interactive_reply_title,
+            effective_timestamp=provider_timestamps.get(
+                msg.whatsapp_message_id,
+                msg.created_at,
+            ),
+            created_at=msg.created_at,
+        )
+        for msg in messages
+    ]
+    timeline.extend(
+        ConversationTimelineItem(
+            id=outbound.id,
+            direction=ConversationDirection.OUTBOUND,
+            sender_label=(
+                "System"
+                if outbound.complaint_status_history_id is not None
+                else "Bot"
+            ),
+            message_type=(
+                "STATUS_NOTIFICATION"
+                if outbound.complaint_status_history_id is not None
+                else "INTERACTIVE"
+                if outbound.interactive_buttons is not None
+                else "TEXT"
+            ),
+            text=outbound.body,
+            interactive_buttons=outbound.interactive_buttons,
+            outbound_status=outbound.status,
+            provider_status=outbound.provider_status,
+            provider_status_timestamp=outbound.provider_status_timestamp,
+            effective_timestamp=outbound.sent_at or outbound.created_at,
+            created_at=outbound.created_at,
+        )
+        for outbound in outbound_messages
+    )
+    timeline.sort(key=_timeline_sort_key)
+
     return ComplaintDetailResponse(
         id=complaint.id,
         complaint_number=complaint.complaint_number or str(complaint.id),
@@ -154,6 +272,7 @@ def get_complaint_detail(
             )
             for msg in messages
         ],
+        timeline=timeline,
     )
 
 

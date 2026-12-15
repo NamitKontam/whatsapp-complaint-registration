@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,7 +12,16 @@ from app.models.admin import Admin, AdminRole
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_message import ComplaintMessage, MessageType
 from app.models.complaint_status_history import ComplaintStatusHistory
-from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
+from app.models.inbound_whatsapp_event import (
+    InboundEventStatus,
+    InboundEventType,
+    InboundWhatsAppEvent,
+)
+from app.models.outbound_whatsapp_message import (
+    OutboundMessageStatus,
+    OutboundWhatsAppMessage,
+)
+from app.models.unsupported_whatsapp_message import UnsupportedWhatsAppMessage
 from app.models.user import User
 from app.services.admin_complaints_service import (
     get_complaint_detail,
@@ -90,6 +99,9 @@ def test_get_complaint_detail_and_update_status(db_session):
     assert detail.complaint_number == "CMP-2026-103"
     assert len(detail.messages) == 1
     assert detail.messages[0].text_content == "Streetlight is broken"
+    assert len(detail.timeline) == 1
+    assert detail.timeline[0].direction.value == "INBOUND"
+    assert detail.timeline[0].text == "Streetlight is broken"
 
     updated = update_complaint_status(
         db_session,
@@ -190,6 +202,284 @@ def test_complaint_detail_api_serializes_existing_and_interactive_message_fields
     assert no_reply["interactive_reply_type"] == "BUTTON"
     assert no_reply["interactive_reply_id"] == "complaint_submit"
     assert unsupported_message["text_content"] is None
+
+
+def _create_timeline_event(
+    db_session,
+    *,
+    message_id,
+    event_type=InboundEventType.MESSAGE,
+    provider_timestamp=None,
+):
+    event = InboundWhatsAppEvent(
+        event_key=f"timeline:{uuid4()}",
+        event_type=event_type,
+        status=InboundEventStatus.COMPLETED,
+        whatsapp_message_id=message_id,
+        sender_identifier="919876543219",
+        provider_timestamp=provider_timestamp,
+        event_payload={},
+    )
+    db_session.add(event)
+    db_session.flush()
+    return event
+
+
+def _create_timeline_subject(db_session):
+    user = User(whatsapp_number="919876543220", name="Timeline Customer")
+    db_session.add(user)
+    db_session.flush()
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number="CMP-TIMELINE",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+    return user, complaint
+
+
+def test_timeline_builds_inbound_and_all_supported_outbound_associations(
+    db_session,
+):
+    user, complaint = _create_timeline_subject(db_session)
+    base_time = datetime(2026, 12, 12, 10, 0, tzinfo=UTC)
+    inbound_direct = ComplaintMessage(
+        complaint_id=complaint.id,
+        whatsapp_message_id="wamid.timeline-direct",
+        message_type=MessageType.IMAGE,
+        text_content=None,
+        caption="Road damage",
+        media_id="meta-media-id",
+        media_mime_type="image/jpeg",
+        media_storage_key="internal-private-key.jpg",
+        latitude=None,
+        longitude=None,
+        created_at=base_time + timedelta(minutes=2),
+    )
+    inbound_event_linked = ComplaintMessage(
+        complaint_id=complaint.id,
+        whatsapp_message_id="wamid.timeline-event",
+        message_type=MessageType.TEXT,
+        text_content="Streetlight is out",
+        raw_type="text",
+        created_at=base_time + timedelta(minutes=4),
+    )
+    db_session.add_all([inbound_direct, inbound_event_linked])
+    db_session.flush()
+    inbound_event = _create_timeline_event(
+        db_session,
+        message_id=inbound_event_linked.whatsapp_message_id,
+        provider_timestamp=base_time + timedelta(minutes=1),
+    )
+
+    linked_message_outbound = OutboundWhatsAppMessage(
+        inbound_message_id=inbound_direct.id,
+        complaint_id=None,
+        recipient=user.whatsapp_number,
+        body="I received your photo.",
+        status=OutboundMessageStatus.SENT,
+        sent_at=base_time + timedelta(minutes=3),
+        created_at=base_time + timedelta(minutes=2),
+        provider_status="delivered",
+        provider_status_timestamp=base_time + timedelta(minutes=4),
+        whatsapp_message_id="wamid.outbound-linked-message",
+    )
+    linked_event_outbound = OutboundWhatsAppMessage(
+        inbound_event_id=inbound_event.id,
+        complaint_id=None,
+        recipient=user.whatsapp_number,
+        body="We have received the report.",
+        status=OutboundMessageStatus.PENDING,
+        created_at=base_time + timedelta(minutes=5),
+    )
+    multiply_linked_outbound = OutboundWhatsAppMessage(
+        inbound_message_id=inbound_event_linked.id,
+        complaint_id=complaint.id,
+        recipient=user.whatsapp_number,
+        body="Please provide more details.",
+        interactive_buttons=[{"id": "yes", "title": "Yes"}],
+        status=OutboundMessageStatus.UNCERTAIN,
+        created_at=base_time + timedelta(minutes=6),
+    )
+    unsupported = UnsupportedWhatsAppMessage(
+        user_id=user.id,
+        whatsapp_message_id="wamid.timeline-unsupported",
+        raw_type="sticker",
+    )
+    db_session.add(unsupported)
+    db_session.flush()
+    unlinked_unsupported_outbound = OutboundWhatsAppMessage(
+        unsupported_inbound_message_id=unsupported.id,
+        complaint_id=None,
+        recipient=user.whatsapp_number,
+        body="Please send a supported message.",
+        status=OutboundMessageStatus.SENT,
+        created_at=base_time + timedelta(minutes=7),
+    )
+
+    db_session.add_all(
+        [
+            linked_message_outbound,
+            linked_event_outbound,
+            multiply_linked_outbound,
+            unlinked_unsupported_outbound,
+        ]
+    )
+    db_session.flush()
+
+    detail = get_complaint_detail(db_session, complaint_id=complaint.id)
+    inbound_items = [
+        item for item in detail.timeline if item.direction.value == "INBOUND"
+    ]
+    outbound_items = [
+        item for item in detail.timeline if item.direction.value == "OUTBOUND"
+    ]
+
+    assert len(detail.messages) == 2
+    assert len(inbound_items) == 2
+    assert len(outbound_items) == 3
+    assert all(
+        item.id != unlinked_unsupported_outbound.id for item in detail.timeline
+    )
+
+    direct_item = next(item for item in inbound_items if item.id == inbound_direct.id)
+    assert direct_item.sender_label == "Customer"
+    assert direct_item.caption == "Road damage"
+    assert direct_item.media_id == "meta-media-id"
+    assert direct_item.media_mime_type == "image/jpeg"
+    assert direct_item.has_media is True
+    assert "media_storage_key" not in direct_item.model_dump()
+
+    event_item = next(
+        item for item in inbound_items if item.id == inbound_event_linked.id
+    )
+    assert event_item.effective_timestamp == base_time + timedelta(minutes=1)
+
+    linked_message_item = next(
+        item for item in outbound_items if item.id == linked_message_outbound.id
+    )
+    assert linked_message_item.text == "I received your photo."
+    assert linked_message_item.effective_timestamp == linked_message_outbound.sent_at
+    assert linked_message_item.outbound_status == OutboundMessageStatus.SENT
+    assert linked_message_item.provider_status == "delivered"
+    assert (
+        linked_message_item.provider_status_timestamp
+        == linked_message_outbound.provider_status_timestamp
+    )
+
+    linked_event_item = next(
+        item for item in outbound_items if item.id == linked_event_outbound.id
+    )
+    assert linked_event_item.text == "We have received the report."
+    assert linked_event_item.effective_timestamp == linked_event_outbound.created_at
+
+    multi_link_item = next(
+        item for item in outbound_items if item.id == multiply_linked_outbound.id
+    )
+    assert multi_link_item.message_type == "INTERACTIVE"
+    assert multi_link_item.interactive_buttons == [{"id": "yes", "title": "Yes"}]
+    assert sum(item.id == multiply_linked_outbound.id for item in detail.timeline) == 1
+
+
+def test_timeline_includes_status_notifications_and_outbound_statuses(db_session):
+    user, complaint = _create_timeline_subject(db_session)
+    admin = Admin(
+        name="Timeline Admin",
+        email="timeline.admin@example.com",
+        password_hash="test-hash",
+        role=AdminRole.ADMIN,
+    )
+    db_session.add(admin)
+    db_session.flush()
+
+    history = ComplaintStatusHistory(
+        complaint_id=complaint.id,
+        old_status=ComplaintStatus.SUBMITTED.value,
+        new_status=ComplaintStatus.UNDER_REVIEW.value,
+        changed_by_admin_id=admin.id,
+    )
+    db_session.add(history)
+    db_session.flush()
+
+    status_notification = OutboundWhatsAppMessage(
+        complaint_status_history_id=history.id,
+        complaint_id=complaint.id,
+        recipient=user.whatsapp_number,
+        body="Complaint status updated.",
+        status=OutboundMessageStatus.SENT,
+        created_at=datetime(2026, 12, 12, 10, 0, tzinfo=UTC),
+    )
+    states = [
+        OutboundMessageStatus.PENDING,
+        OutboundMessageStatus.SENT,
+        OutboundMessageStatus.FAILED,
+        OutboundMessageStatus.UNCERTAIN,
+    ]
+    state_messages = []
+    for index, outbound_status in enumerate(states):
+        source_event = _create_timeline_event(
+            db_session,
+            message_id=f"wamid.timeline-state-{index}",
+            event_type=InboundEventType.STATUS_CALLBACK,
+        )
+        state_messages.append(
+            OutboundWhatsAppMessage(
+                inbound_event_id=source_event.id,
+                complaint_id=complaint.id,
+                recipient=user.whatsapp_number,
+                body=f"Outbound {outbound_status.value}",
+                status=outbound_status,
+                created_at=datetime(2026, 12, 12, 10, index + 1, tzinfo=UTC),
+            )
+        )
+
+    db_session.add_all([status_notification, *state_messages])
+    db_session.flush()
+
+    detail = get_complaint_detail(db_session, complaint_id=complaint.id)
+    notification = next(
+        item for item in detail.timeline if item.id == status_notification.id
+    )
+    assert notification.sender_label == "System"
+    assert notification.message_type == "STATUS_NOTIFICATION"
+    assert notification.text == "Complaint status updated."
+    assert {
+        item.outbound_status for item in detail.timeline if item.direction.value == "OUTBOUND"
+    } == set(states) | {OutboundMessageStatus.SENT}
+
+
+def test_timeline_falls_back_to_created_at_and_sorts_deterministically(db_session):
+    _, complaint = _create_timeline_subject(db_session)
+    first_time = datetime(2026, 12, 12, 10, 0, tzinfo=UTC)
+    later_time = datetime(2026, 12, 12, 10, 1, tzinfo=UTC)
+    later_message = ComplaintMessage(
+        complaint_id=complaint.id,
+        whatsapp_message_id="wamid.timeline-later",
+        message_type=MessageType.TEXT,
+        text_content="Later",
+        created_at=later_time,
+    )
+    earlier_message = ComplaintMessage(
+        complaint_id=complaint.id,
+        whatsapp_message_id="wamid.timeline-earlier",
+        message_type=MessageType.TEXT,
+        text_content="Earlier",
+        created_at=first_time,
+    )
+    db_session.add_all([later_message, earlier_message])
+    db_session.flush()
+
+    first = get_complaint_detail(db_session, complaint_id=complaint.id)
+    second = get_complaint_detail(db_session, complaint_id=complaint.id)
+
+    assert [item.id for item in first.timeline] == [
+        item.id for item in second.timeline
+    ]
+    assert [item.text for item in first.timeline] == ["Earlier", "Later"]
+    assert first.timeline[0].effective_timestamp == first_time
+    assert first.timeline[0].created_at == first_time
 
 
 def _create_status_history_subject(

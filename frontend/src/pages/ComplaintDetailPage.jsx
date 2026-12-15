@@ -5,7 +5,12 @@ import {
   fetchComplaintDetail,
   updateComplaintStatus,
 } from "../services/adminApi";
-import { getComplaintMessageFallback } from "../utils/complaintMessageDisplay";
+import {
+  getTimelineFallback,
+  getTimelineItemLayout,
+  getTimelineStatuses,
+  sortConversationTimeline,
+} from "../utils/conversationTimeline";
 
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout } = useAuth();
@@ -117,13 +122,23 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
       {/* WhatsApp Chat View */}
       <div className="rounded-xl border border-line bg-[#EFEAE2] p-5 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#0B141A]">
         <div className="space-y-3">
-          {detail.messages.map((msg) => {
-            const fallback = getComplaintMessageFallback(msg);
+          {sortConversationTimeline(detail.timeline || []).map((msg) => {
+            const fallback = getTimelineFallback(msg);
+            const layout = getTimelineItemLayout(msg);
+            const statuses = getTimelineStatuses(msg);
             return (
-              <div key={msg.id} className="flex justify-start">
-                <div className="max-w-lg rounded-xl border border-line bg-white px-4 py-3 text-sm text-ink shadow-sm dark:bg-[#202C33]">
-                  {msg.text_content && (
-                    <p className="whitespace-pre-wrap">{msg.text_content}</p>
+              <div
+                key={`${msg.direction}:${msg.id}`}
+                className={`flex ${layout.alignment}`}
+              >
+                <div
+                  className={`max-w-lg rounded-xl px-4 py-3 text-sm shadow-sm ${layout.bubble}`}
+                >
+                  <p className="mb-1 text-xs font-semibold opacity-75">
+                    {msg.sender_label}
+                  </p>
+                  {msg.text && (
+                    <p className="whitespace-pre-wrap">{msg.text}</p>
                   )}
                   {msg.message_type === "IMAGE" && (
                     <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
@@ -141,6 +156,9 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
                       </span>
                     </div>
                   )}
+                  {msg.caption && (
+                    <p className="mt-1 whitespace-pre-wrap">{msg.caption}</p>
+                  )}
                   {msg.message_type === "LOCATION" && (
                     <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
                       <MapPin className="h-4 w-4" />
@@ -150,16 +168,45 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
                       </span>
                     </div>
                   )}
+                  {msg.location_address && (
+                    <p className="mt-1 text-xs text-muted">
+                      {msg.location_address}
+                    </p>
+                  )}
+                  {msg.interactive_buttons?.length > 0 && (
+                    <div className="mt-2 space-y-1">
+                      {msg.interactive_buttons.map((button, index) => (
+                        <p
+                          key={`${button.id || button.title || "button"}-${index}`}
+                          className="rounded-md border border-current/20 px-2 py-1 text-xs"
+                        >
+                          {button.title || button.id}
+                        </p>
+                      ))}
+                    </div>
+                  )}
                   {fallback && (
                     <p className="text-sm text-muted">{fallback}</p>
                   )}
-                  <p className="mt-1.5 text-right text-[11px] text-muted">
-                    {new Date(msg.created_at).toLocaleString()}
+                  {statuses.length > 0 && (
+                    <div className="mt-2 space-y-0.5 text-xs opacity-75">
+                      {statuses.map((messageStatus) => (
+                        <p key={messageStatus}>{messageStatus}</p>
+                      ))}
+                    </div>
+                  )}
+                  <p className="mt-1.5 text-right text-[11px] opacity-70">
+                    {new Date(msg.effective_timestamp).toLocaleString()}
                   </p>
                 </div>
               </div>
             );
           })}
+          {(!detail.timeline || detail.timeline.length === 0) && (
+            <p className="py-8 text-center text-sm text-muted">
+              No conversation messages yet.
+            </p>
+          )}
         </div>
       </div>
 

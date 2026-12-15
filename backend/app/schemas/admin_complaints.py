@@ -1,11 +1,13 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from enum import Enum
 
 from pydantic import BaseModel, Field
 
 from app.models.complaint import ComplaintStatus
 from app.models.complaint_message import MessageType
+from app.models.outbound_whatsapp_message import OutboundMessageStatus
 
 
 class ComplaintListItem(BaseModel):
@@ -42,6 +44,37 @@ class ComplaintMessageItem(BaseModel):
     created_at: datetime
 
 
+class ConversationDirection(str, Enum):
+    INBOUND = "INBOUND"
+    OUTBOUND = "OUTBOUND"
+
+
+class ConversationTimelineItem(BaseModel):
+    id: uuid.UUID
+    direction: ConversationDirection
+    sender_label: str
+    message_type: str
+    text: str | None = None
+    caption: str | None = None
+    raw_type: str | None = None
+    media_id: str | None = None
+    media_mime_type: str | None = None
+    has_media: bool = False
+    latitude: Decimal | None = None
+    longitude: Decimal | None = None
+    location_name: str | None = None
+    location_address: str | None = None
+    interactive_reply_type: str | None = None
+    interactive_reply_id: str | None = None
+    interactive_reply_title: str | None = None
+    interactive_buttons: list[dict[str, str]] | None = None
+    outbound_status: OutboundMessageStatus | None = None
+    provider_status: str | None = None
+    provider_status_timestamp: datetime | None = None
+    effective_timestamp: datetime
+    created_at: datetime
+
+
 class ComplaintDetailResponse(BaseModel):
     id: uuid.UUID
     complaint_number: str
@@ -50,6 +83,7 @@ class ComplaintDetailResponse(BaseModel):
     status: ComplaintStatus
     created_at: datetime
     messages: list[ComplaintMessageItem]
+    timeline: list[ConversationTimelineItem] = Field(default_factory=list)
 
 
 class ComplaintStatusUpdateRequest(BaseModel):
