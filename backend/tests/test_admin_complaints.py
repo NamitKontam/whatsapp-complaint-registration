@@ -100,6 +100,98 @@ def test_get_complaint_detail_and_update_status(db_session):
     assert updated.status == ComplaintStatus.UNDER_REVIEW
 
 
+def test_complaint_detail_api_serializes_existing_and_interactive_message_fields(
+    db_session,
+):
+    user = User(whatsapp_number="919876543219", name="Taylor")
+    admin = Admin(
+        name="Detail Admin",
+        email="detail.admin@example.com",
+        password_hash="test-hash",
+        role=AdminRole.ADMIN,
+    )
+    db_session.add_all([user, admin])
+    db_session.flush()
+
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number="CMP-DETAIL-MESSAGES",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+
+    db_session.add_all(
+        [
+            ComplaintMessage(
+                complaint_id=complaint.id,
+                whatsapp_message_id="wamid.detail-text",
+                message_type=MessageType.TEXT,
+                text_content="Water is leaking.",
+                raw_type="text",
+            ),
+            ComplaintMessage(
+                complaint_id=complaint.id,
+                whatsapp_message_id="wamid.detail-yes",
+                message_type=MessageType.OTHER,
+                interactive_reply_type="BUTTON",
+                interactive_reply_id="complaint_add_more",
+                interactive_reply_title="Yes",
+                raw_type="interactive",
+            ),
+            ComplaintMessage(
+                complaint_id=complaint.id,
+                whatsapp_message_id="wamid.detail-no",
+                message_type=MessageType.OTHER,
+                interactive_reply_type="BUTTON",
+                interactive_reply_id="complaint_submit",
+                interactive_reply_title="No",
+                raw_type="interactive",
+            ),
+            ComplaintMessage(
+                complaint_id=complaint.id,
+                whatsapp_message_id="wamid.detail-unsupported",
+                message_type=MessageType.OTHER,
+                raw_type="sticker",
+            ),
+        ]
+    )
+    db_session.flush()
+
+    original_overrides = app.dependency_overrides.copy()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_current_admin] = lambda: admin
+    try:
+        response = TestClient(app).get(
+            f"/api/admin/complaints/{complaint.id}"
+        )
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(original_overrides)
+
+    assert response.status_code == 200
+    messages = response.json()["messages"]
+    text_message = next(item for item in messages if item["text_content"])
+    yes_reply = next(
+        item for item in messages if item["interactive_reply_title"] == "Yes"
+    )
+    no_reply = next(
+        item for item in messages if item["interactive_reply_title"] == "No"
+    )
+    unsupported_message = next(
+        item for item in messages if item["raw_type"] == "sticker"
+    )
+    assert text_message["text_content"] == "Water is leaking."
+    assert text_message["message_type"] == "TEXT"
+    assert text_message["raw_type"] == "text"
+    assert yes_reply["interactive_reply_type"] == "BUTTON"
+    assert yes_reply["interactive_reply_id"] == "complaint_add_more"
+    assert no_reply["interactive_reply_type"] == "BUTTON"
+    assert no_reply["interactive_reply_id"] == "complaint_submit"
+    assert unsupported_message["text_content"] is None
+
+
 def _create_status_history_subject(
     db_session,
     *,

@@ -35,6 +35,10 @@ class ComplaintMessageItem(BaseModel):
     longitude: Decimal | None = None
     location_name: str | None = None
     location_address: str | None = None
+    interactive_reply_type: str | None = None
+    interactive_reply_id: str | None = None
+    interactive_reply_title: str | None = None
+    raw_type: str | None = None
     created_at: datetime
 
 

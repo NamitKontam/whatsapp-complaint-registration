@@ -283,7 +283,6 @@ def _save_incoming_message(
     db: Session,
     complaint: Complaint,
     message: IncomingWhatsAppMessage,
-    is_greeting: bool = False,
     media_storage_key: str | None = None,
     message_type_override: MessageType | None = None,
 ) -> tuple[ComplaintMessage, bool]:
@@ -294,7 +293,7 @@ def _save_incoming_message(
         complaint_id=complaint.id,
         whatsapp_message_id=message.whatsapp_message_id,
         message_type=message_type_override or _map_message_type(message.message_type),
-        text_content=(None if is_greeting else message.text_content),
+        text_content=message.text_content,
         media_id=message.media_id,
         media_mime_type=message.media_mime_type,
         media_storage_key=media_storage_key,
@@ -717,7 +716,7 @@ async def process_incoming_message(
         unsupported_inbound_message_id = None
 
         if (
-            is_greeting
+            (is_greeting and complaint is None)
             or is_menu_action
             or is_unknown_interactive_reply
             or stale_complaint_action
@@ -743,7 +742,6 @@ async def process_incoming_message(
                 db=db,
                 complaint=complaint,
                 message=message,
-                is_greeting=False,
                 media_storage_key=(
                     downloaded_media.storage_key
                     if downloaded_media is not None

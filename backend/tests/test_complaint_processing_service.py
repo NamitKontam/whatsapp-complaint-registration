@@ -865,6 +865,7 @@ def test_greeting_starts_new_conversation_without_complaint_details(
     # A greeting must not create a complaint draft.
     assert result.complaint is None
     assert result.message is None
+    assert db_session.query(ComplaintMessage).count() == 0
 
     # The user should still be created or retrieved.
     user = (
@@ -970,7 +971,14 @@ def test_greeting_preserves_active_draft_and_conversation_state(
         greeting_result.complaint.conversation_state
         == ConversationState.ASKING_FOR_MORE_INFO
     )
-    assert greeting_result.message is None
+    assert greeting_result.message.text_content == "Hey!"
+    assert greeting_result.message.complaint_id == first_result.complaint.id
+    assert (
+        db_session.query(ComplaintMessage)
+        .filter_by(whatsapp_message_id="wamid.greeting-active")
+        .count()
+        == 1
+    )
     greeting_reply = get_whatsapp_reply(greeting_result)
     assert isinstance(greeting_reply, InteractiveWhatsAppReply)
     assert greeting_reply.body == (
@@ -1009,7 +1017,7 @@ def test_greeting_preserves_active_draft_and_conversation_state(
         additional_info_greeting.complaint.conversation_state
         == ConversationState.AWAITING_ADDITIONAL_INFO
     )
-    assert additional_info_greeting.message is None
+    assert additional_info_greeting.message.text_content == "Hi"
     additional_info_reply = get_whatsapp_reply(additional_info_greeting)
     assert isinstance(additional_info_reply, InteractiveWhatsAppReply)
     assert additional_info_reply.body == (
@@ -1020,6 +1028,45 @@ def test_greeting_preserves_active_draft_and_conversation_state(
         {"id": "complaint_discard_old", "title": "Discard Previous"},
         {"id": "complaint_create_new", "title": "Register New"},
     )
+
+
+def test_greeting_is_persisted_once_with_original_text_for_active_complaint(
+    db_session,
+):
+    user = get_or_create_user(db_session, "919876543210")
+    complaint = get_or_create_active_complaint(db_session, user.id)
+    message = create_incoming_message(
+        MessageKind.TEXT,
+        text_content="Hi",
+        whatsapp_message_id="wamid.greeting-persisted",
+    )
+
+    first_result = process_incoming_message(db=db_session, message=message)
+    duplicate_result = process_incoming_message(db=db_session, message=message)
+
+    assert first_result.is_greeting is True
+    assert first_result.message.text_content == "Hi"
+    assert first_result.message.complaint_id == complaint.id
+    assert duplicate_result.is_duplicate is True
+    assert (
+        db_session.query(ComplaintMessage)
+        .filter_by(whatsapp_message_id=message.whatsapp_message_id)
+        .count()
+        == 1
+    )
+
+
+def test_normal_text_message_persists_original_text(db_session):
+    result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            MessageKind.TEXT,
+            text_content="Water is leaking on the street.",
+            whatsapp_message_id="wamid.normal-text-persisted",
+        ),
+    )
+
+    assert result.message.text_content == "Water is leaking on the street."
 
 
 def test_greeting_after_submission_does_not_create_a_new_draft(
@@ -1137,7 +1184,7 @@ def test_greeting_does_not_refresh_active_draft_activity(db_session):
     assert greeting_result.complaint.id == first_result.complaint.id
     assert greeting_result.complaint.status == ComplaintStatus.DRAFT
     assert greeting_result.complaint.last_activity_at == last_activity
-    assert greeting_result.message is None
+    assert greeting_result.message.text_content == "Hi"
 
 
 def test_greeting_after_expiry_does_not_create_a_fresh_draft(db_session):

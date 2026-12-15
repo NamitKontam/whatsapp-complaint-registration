@@ -146,6 +146,10 @@ def get_complaint_detail(
                 longitude=msg.longitude,
                 location_name=msg.location_name,
                 location_address=msg.location_address,
+                interactive_reply_type=msg.interactive_reply_type,
+                interactive_reply_id=msg.interactive_reply_id,
+                interactive_reply_title=msg.interactive_reply_title,
+                raw_type=msg.raw_type,
                 created_at=msg.created_at,
             )
             for msg in messages

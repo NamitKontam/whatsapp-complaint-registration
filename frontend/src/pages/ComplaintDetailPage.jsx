@@ -5,6 +5,7 @@ import {
   fetchComplaintDetail,
   updateComplaintStatus,
 } from "../services/adminApi";
+import { getComplaintMessageFallback } from "../utils/complaintMessageDisplay";
 
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout } = useAuth();
@@ -116,39 +117,49 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
       {/* WhatsApp Chat View */}
       <div className="rounded-xl border border-line bg-[#EFEAE2] p-5 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#0B141A]">
         <div className="space-y-3">
-          {detail.messages.map((msg) => (
-            <div key={msg.id} className="flex justify-start">
-              <div className="max-w-lg rounded-xl border border-line bg-white px-4 py-3 text-sm text-ink shadow-sm dark:bg-[#202C33]">
-                {msg.text_content && (
-                  <p className="whitespace-pre-wrap">{msg.text_content}</p>
-                )}
-                {msg.message_type === "IMAGE" && (
-                  <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
-                    <ImageIcon className="h-4 w-4" />
-                    <span>Image attachment ({msg.media_mime_type || "image"})</span>
-                  </div>
-                )}
-                {msg.message_type === "AUDIO" && (
-                  <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
-                    <Mic className="h-4 w-4" />
-                    <span>Audio message ({msg.media_mime_type || "audio"})</span>
-                  </div>
-                )}
-                {msg.message_type === "LOCATION" && (
-                  <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
-                    <MapPin className="h-4 w-4" />
-                    <span>
-                      {msg.location_name || "Location"} ({msg.latitude},{" "}
-                      {msg.longitude})
-                    </span>
-                  </div>
-                )}
-                <p className="mt-1.5 text-right text-[11px] text-muted">
-                  {new Date(msg.created_at).toLocaleString()}
-                </p>
+          {detail.messages.map((msg) => {
+            const fallback = getComplaintMessageFallback(msg);
+            return (
+              <div key={msg.id} className="flex justify-start">
+                <div className="max-w-lg rounded-xl border border-line bg-white px-4 py-3 text-sm text-ink shadow-sm dark:bg-[#202C33]">
+                  {msg.text_content && (
+                    <p className="whitespace-pre-wrap">{msg.text_content}</p>
+                  )}
+                  {msg.message_type === "IMAGE" && (
+                    <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
+                      <ImageIcon className="h-4 w-4" />
+                      <span>
+                        Image attachment ({msg.media_mime_type || "image"})
+                      </span>
+                    </div>
+                  )}
+                  {msg.message_type === "AUDIO" && (
+                    <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
+                      <Mic className="h-4 w-4" />
+                      <span>
+                        Audio message ({msg.media_mime_type || "audio"})
+                      </span>
+                    </div>
+                  )}
+                  {msg.message_type === "LOCATION" && (
+                    <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
+                      <MapPin className="h-4 w-4" />
+                      <span>
+                        {msg.location_name || "Location"} ({msg.latitude},{" "}
+                        {msg.longitude})
+                      </span>
+                    </div>
+                  )}
+                  {fallback && (
+                    <p className="text-sm text-muted">{fallback}</p>
+                  )}
+                  <p className="mt-1.5 text-right text-[11px] text-muted">
+                    {new Date(msg.created_at).toLocaleString()}
+                  </p>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
