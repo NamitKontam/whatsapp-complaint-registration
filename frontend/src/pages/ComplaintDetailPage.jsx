@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ArrowLeft, MapPin, Image as ImageIcon, Mic } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import ComplaintMediaPreview from "../components/ComplaintMediaPreview";
+import ComplaintAudioPlayer from "../components/ComplaintAudioPlayer";
 import {
   fetchComplaintDetail,
   updateComplaintStatus,
@@ -11,7 +12,9 @@ import {
   getTimelineItemLayout,
   getTimelineStatuses,
   sortConversationTimeline,
+  shouldRenderTimelineCaption,
 } from "../utils/conversationTimeline";
+import { isAvailableInboundAudio } from "../utils/complaintAudio.js";
 
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout } = useAuth();
@@ -155,22 +158,20 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
                     </>
                   )}
                   {msg.message_type === "AUDIO" && (
-                    <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
-                      <Mic className="h-4 w-4" />
-                      <span>
-                        Audio message ({msg.media_mime_type || "audio"})
-                      </span>
-                    </div>
+                    isAvailableInboundAudio(msg) ? (
+                      <ComplaintAudioPlayer message={msg} token={token} />
+                    ) : (
+                      <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
+                        <Mic className="h-4 w-4" />
+                        <span>
+                          Audio message ({msg.media_mime_type || "audio"})
+                        </span>
+                      </div>
+                    )
                   )}
-                  {msg.caption &&
-                    !(
-                      msg.message_type === "IMAGE" &&
-                      msg.direction === "INBOUND"
-                    ) && (
-                      <p className="mt-1 whitespace-pre-wrap">
-                        {msg.caption}
-                      </p>
-                    )}
+                  {shouldRenderTimelineCaption(msg) && (
+                    <p className="mt-1 whitespace-pre-wrap">{msg.caption}</p>
+                  )}
                   {msg.message_type === "LOCATION" && (
                     <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
                       <MapPin className="h-4 w-4" />

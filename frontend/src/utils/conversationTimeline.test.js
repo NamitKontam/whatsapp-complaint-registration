@@ -6,6 +6,7 @@ import {
   getTimelineItemLayout,
   getTimelineStatuses,
   sortConversationTimeline,
+  shouldRenderTimelineCaption,
 } from "./conversationTimeline.js";
 
 test("customer messages use the left-side layout", () => {
@@ -77,6 +78,33 @@ test("outbound send and provider delivery statuses are displayed separately", ()
 test("empty timelines are represented by an empty array", () => {
   assert.deepEqual(sortConversationTimeline(), []);
   assert.deepEqual(sortConversationTimeline([]), []);
+});
+
+test("audio captions remain visible while inbound image captions stay with the preview", () => {
+  assert.equal(
+    shouldRenderTimelineCaption({
+      message_type: "AUDIO",
+      direction: "INBOUND",
+      caption: "Voice note",
+    }),
+    true
+  );
+  assert.equal(
+    shouldRenderTimelineCaption({
+      message_type: "IMAGE",
+      direction: "INBOUND",
+      caption: "Attached image",
+    }),
+    false
+  );
+  assert.equal(
+    shouldRenderTimelineCaption({
+      message_type: "IMAGE",
+      direction: "OUTBOUND",
+      caption: "Bot image",
+    }),
+    true
+  );
 });
 
 test("unsupported items fall back to their raw message type", () => {

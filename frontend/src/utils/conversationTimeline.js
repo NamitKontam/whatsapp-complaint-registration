@@ -56,6 +56,16 @@ export function getTimelineFallback(item) {
   });
 }
 
+export function shouldRenderTimelineCaption(item) {
+  return Boolean(
+    item.caption &&
+      !(
+        item.message_type === "IMAGE" &&
+        item.direction === "INBOUND"
+      )
+  );
+}
+
 export function getTimelineStatuses(item) {
   const statuses = [];
   if (item.outbound_status) {
