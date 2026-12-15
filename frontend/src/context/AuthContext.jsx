@@ -1,4 +1,13 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { requestAdminProfile } from "../services/adminProfile";
 
 const AuthContext = createContext(null);
 
@@ -6,6 +15,46 @@ export function AuthProvider({ children }) {
   const [token, setToken] = useState(() => localStorage.getItem("admin_token"));
   const [admin, setAdmin] = useState(null);
   const [loading, setLoading] = useState(Boolean(token));
+  const tokenRef = useRef(token);
+  const sessionVersionRef = useRef(0);
+  const profileRequestIdRef = useRef(0);
+
+  const logout = useCallback(() => {
+    sessionVersionRef.current += 1;
+    profileRequestIdRef.current += 1;
+    tokenRef.current = null;
+    localStorage.removeItem("admin_token");
+    setToken(null);
+    setAdmin(null);
+    setLoading(false);
+  }, []);
+
+  const refreshAdmin = useCallback(async () => {
+    const requestToken = tokenRef.current;
+    if (!requestToken) {
+      throw new Error("No active admin session");
+    }
+
+    const sessionVersion = sessionVersionRef.current;
+    const requestId = ++profileRequestIdRef.current;
+    const isCurrent = () =>
+      sessionVersionRef.current === sessionVersion &&
+      profileRequestIdRef.current === requestId &&
+      tokenRef.current === requestToken;
+
+    return requestAdminProfile(requestToken, {
+      isCurrent,
+      onProfile: setAdmin,
+      onUnauthorized: () => {
+        if (
+          sessionVersionRef.current === sessionVersion &&
+          tokenRef.current === requestToken
+        ) {
+          logout();
+        }
+      },
+    });
+  }, [logout]);
 
   useEffect(() => {
     if (!token) {
@@ -16,22 +65,9 @@ export function AuthProvider({ children }) {
 
     let active = true;
     setLoading(true);
-    fetch("/api/admin/auth/me", {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((res) => {
-        if (!res.ok) throw new Error("Unauthorized");
-        return res.json();
-      })
-      .then((data) => {
-        if (active) setAdmin(data);
-      })
+    refreshAdmin()
       .catch(() => {
-        if (active) {
-          localStorage.removeItem("admin_token");
-          setToken(null);
-          setAdmin(null);
-        }
+        // A failed profile refresh only invalidates the session on confirmed 401.
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -40,9 +76,9 @@ export function AuthProvider({ children }) {
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [token, refreshAdmin]);
 
-  async function login(email, password) {
+  const login = useCallback(async (email, password) => {
     const res = await fetch("/api/admin/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -54,17 +90,21 @@ export function AuthProvider({ children }) {
     }
     const data = await res.json();
     localStorage.setItem("admin_token", data.access_token);
-    setToken(data.access_token);
-  }
-
-  function logout() {
-    localStorage.removeItem("admin_token");
-    setToken(null);
+    tokenRef.current = data.access_token;
+    sessionVersionRef.current += 1;
+    profileRequestIdRef.current += 1;
     setAdmin(null);
-  }
+    setLoading(true);
+    setToken(data.access_token);
+  }, []);
+
+  const contextValue = useMemo(
+    () => ({ token, admin, loading, login, logout, refreshAdmin }),
+    [token, admin, loading, login, logout, refreshAdmin]
+  );
 
   return (
-    <AuthContext.Provider value={{ token, admin, loading, login, logout }}>
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

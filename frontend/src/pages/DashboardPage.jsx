@@ -8,6 +8,10 @@ import ComplaintsPage from "./ComplaintsPage";
 import ComplaintDetailPage from "./ComplaintDetailPage";
 import { useAuth } from "../context/AuthContext";
 import { fetchDashboardSummary } from "../services/adminApi";
+import {
+  getDashboardPageTitle,
+  resolveDashboardView,
+} from "../utils/dashboardNavigation";
 
 const EMPTY_SUMMARY = {
   total_complaints: 0,
@@ -29,6 +33,7 @@ export default function DashboardPage() {
   const [summary, setSummary] = useState(EMPTY_SUMMARY);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [accessDenied, setAccessDenied] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
@@ -40,6 +45,7 @@ export default function DashboardPage() {
     let active = true;
     setLoading(true);
     setError("");
+    setAccessDenied(false);
     fetchDashboardSummary(token)
       .then((data) => {
         if (active) setSummary(data);
@@ -48,7 +54,12 @@ export default function DashboardPage() {
         if (err.message === "UNAUTHORIZED") {
           logout();
         } else if (active) {
-          setError(err.message);
+          setAccessDenied(err.status === 403);
+          setError(
+            err.status === 403
+              ? "You do not have permission to access this resource."
+              : err.message
+          );
         }
       })
       .finally(() => {
@@ -59,12 +70,10 @@ export default function DashboardPage() {
     };
   }, [token, activePage, logout]);
 
-  const pageTitle =
-    selectedComplaintId !== null
-      ? "Complaint Detail"
-      : activePage === "complaints"
-        ? "Complaints"
-        : "Dashboard Overview";
+  const currentView = resolveDashboardView(activePage, selectedComplaintId);
+  const pageTitle = getDashboardPageTitle(currentView);
+  const isSuperadminPage =
+    currentView === "admin-management" || currentView === "admin-activity";
 
   const initials = admin?.name
     ? admin.name
@@ -84,6 +93,8 @@ export default function DashboardPage() {
         onNavigate={(page) => {
           setActivePage(page);
           setSelectedComplaintId(null);
+          setAccessDenied(false);
+          setError("");
         }}
         admin={admin}
         onLogout={logout}
@@ -123,14 +134,28 @@ export default function DashboardPage() {
         </header>
 
         <main className="flex-1 space-y-6 p-4 sm:p-6 lg:p-8">
-          {selectedComplaintId !== null ? (
+          {accessDenied && currentView === "dashboard" ? (
+            <AccessDeniedPage message={error} />
+          ) : isSuperadminPage && admin?.role !== "SUPER_ADMIN" ? (
+            <AccessDeniedPage message="This page is available to Superadmins only." />
+          ) : currentView === "complaint-detail" ? (
             <ComplaintDetailPage
               complaintId={selectedComplaintId}
               onBack={() => setSelectedComplaintId(null)}
             />
-          ) : activePage === "complaints" ? (
+          ) : currentView === "complaints" ? (
             <ComplaintsPage
               onSelectComplaint={(id) => setSelectedComplaintId(id)}
+            />
+          ) : currentView === "admin-management" ? (
+            <ComingSoonPage
+              title="Admin Management"
+              description="Admin management tools are coming in a subsequent update."
+            />
+          ) : currentView === "admin-activity" ? (
+            <ComingSoonPage
+              title="Activity Log"
+              description="Admin activity history is coming in a subsequent update."
             />
           ) : (
             <>
@@ -166,5 +191,34 @@ export default function DashboardPage() {
         </main>
       </div>
     </div>
+  );
+}
+
+function ComingSoonPage({ title, description }) {
+  return (
+    <section
+      aria-labelledby="coming-soon-title"
+      className="rounded-2xl border border-line bg-white p-6 shadow-sm dark:bg-[#111B21] sm:p-8"
+    >
+      <h2 id="coming-soon-title" className="text-lg font-semibold text-ink">
+        {title}
+      </h2>
+      <p className="mt-2 text-sm text-muted">{description}</p>
+    </section>
+  );
+}
+
+function AccessDeniedPage({ message }) {
+  return (
+    <section
+      aria-labelledby="access-denied-title"
+      role="alert"
+      className="rounded-2xl border border-amber-200 bg-amber-50 p-6 text-amber-900 shadow-sm dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100 sm:p-8"
+    >
+      <h2 id="access-denied-title" className="text-lg font-semibold">
+        Access denied
+      </h2>
+      <p className="mt-2 text-sm">{message}</p>
+    </section>
   );
 }

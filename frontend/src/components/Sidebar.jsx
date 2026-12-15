@@ -5,12 +5,17 @@ import {
   X,
   MessageSquareText,
   LogOut,
+  UsersRound,
+  History,
 } from "lucide-react";
+import { getNavigationItems } from "../utils/dashboardNavigation";
 
-const NAV_ITEMS = [
-  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { id: "complaints", label: "Complaints", icon: FileText },
-];
+const NAV_ICONS = {
+  dashboard: LayoutDashboard,
+  complaints: FileText,
+  "admin-management": UsersRound,
+  "admin-activity": History,
+};
 
 export default function Sidebar({
   isOpen,
@@ -20,6 +25,7 @@ export default function Sidebar({
   admin,
   onLogout,
 }) {
+  const navItems = getNavigationItems(admin?.role);
   const initials = admin?.name
     ? admin.name
         .split(/\s+/)
@@ -55,21 +61,22 @@ export default function Sidebar({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg p-1 text-white/70 transition duration-150 hover:bg-white/10 hover:text-white lg:hidden"
+              className="rounded-lg p-1 text-white/70 transition duration-150 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25D366] lg:hidden"
               aria-label="Close sidebar"
             >
               <X className="h-5 w-5" />
             </button>
           </div>
 
-          <nav className="mt-6 space-y-1 px-3">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
+          <nav aria-label="Main navigation" className="mt-6 space-y-1 px-3">
+            {navItems.map((item) => {
+              const Icon = NAV_ICONS[item.id];
               const isActive = activePage === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
+                  aria-current={isActive ? "page" : undefined}
                   onClick={() => {
                     onNavigate?.(item.id);
                     onClose?.();
@@ -78,7 +85,7 @@ export default function Sidebar({
                     isActive
                       ? "border-l-[3px] border-[#25D366] bg-white/20 text-white"
                       : "text-white/80 hover:bg-white/10 hover:text-white"
-                  }`}
+                  } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25D366] focus-visible:ring-offset-2 focus-visible:ring-offset-[#075E54]`}
                 >
                   <Icon className="h-5 w-5" />
                   {item.label}
@@ -106,7 +113,7 @@ export default function Sidebar({
             <button
               type="button"
               onClick={onLogout}
-              className="rounded-lg p-1.5 text-white/70 transition duration-150 hover:bg-white/10 hover:text-white"
+              className="rounded-lg p-1.5 text-white/70 transition duration-150 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25D366]"
               aria-label="Logout"
               title="Logout"
             >
@@ -124,7 +131,7 @@ export function MobileMenuButton({ onClick }) {
     <button
       type="button"
       onClick={onClick}
-      className="rounded-lg p-2 text-body transition duration-150 hover:bg-wa-tint lg:hidden"
+      className="rounded-lg p-2 text-body transition duration-150 hover:bg-wa-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal lg:hidden"
       aria-label="Open sidebar"
     >
       <Menu className="h-5 w-5" />

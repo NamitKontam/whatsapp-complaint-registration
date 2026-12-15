@@ -1,0 +1,32 @@
+const COMMON_NAVIGATION_ITEMS = [
+  { id: "dashboard", label: "Dashboard" },
+  { id: "complaints", label: "Complaints" },
+];
+
+const SUPERADMIN_NAVIGATION_ITEMS = [
+  { id: "admin-management", label: "Admin Management" },
+  { id: "admin-activity", label: "Activity Log" },
+];
+
+const PAGE_TITLES = {
+  "complaint-detail": "Complaint Detail",
+  complaints: "Complaints",
+  "admin-management": "Admin Management",
+  "admin-activity": "Activity Log",
+  dashboard: "Dashboard Overview",
+};
+
+export function getNavigationItems(role) {
+  return role === "SUPER_ADMIN"
+    ? [...COMMON_NAVIGATION_ITEMS, ...SUPERADMIN_NAVIGATION_ITEMS]
+    : COMMON_NAVIGATION_ITEMS;
+}
+
+export function resolveDashboardView(activePage, selectedComplaintId) {
+  if (selectedComplaintId !== null) return "complaint-detail";
+  return PAGE_TITLES[activePage] ? activePage : "dashboard";
+}
+
+export function getDashboardPageTitle(view) {
+  return PAGE_TITLES[view] ?? PAGE_TITLES.dashboard;
+}
