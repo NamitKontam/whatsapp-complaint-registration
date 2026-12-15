@@ -15,6 +15,11 @@ import {
   shouldRenderTimelineCaption,
 } from "../utils/conversationTimeline";
 import { isAvailableInboundAudio } from "../utils/complaintAudio.js";
+import {
+  buildGoogleMapsUrl,
+  formatLocationCoordinate,
+  getLocationDisplayLabel,
+} from "../utils/locationDisplay.js";
 
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout } = useAuth();
@@ -130,6 +135,26 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
             const fallback = getTimelineFallback(msg);
             const layout = getTimelineItemLayout(msg);
             const statuses = getTimelineStatuses(msg);
+            const locationAddress =
+              typeof msg.location_address === "string"
+                ? msg.location_address.trim()
+                : "";
+            const locationLabel = getLocationDisplayLabel(
+              msg.location_name,
+              locationAddress
+            );
+            const latitude = formatLocationCoordinate(
+              msg.latitude,
+              "latitude"
+            );
+            const longitude = formatLocationCoordinate(
+              msg.longitude,
+              "longitude"
+            );
+            const mapsUrl = buildGoogleMapsUrl(
+              msg.latitude,
+              msg.longitude
+            );
             return (
               <div
                 key={`${msg.direction}:${msg.id}`}
@@ -173,18 +198,39 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
                     <p className="mt-1 whitespace-pre-wrap">{msg.caption}</p>
                   )}
                   {msg.message_type === "LOCATION" && (
-                    <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
-                      <MapPin className="h-4 w-4" />
-                      <span>
-                        {msg.location_name || "Location"} ({msg.latitude},{" "}
-                        {msg.longitude})
-                      </span>
+                    <div className="mt-1 flex min-w-0 items-start gap-2 text-sm text-wa-teal dark:text-wa-green">
+                      <MapPin
+                        className="mt-0.5 h-4 w-4 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 space-y-1">
+                        <p className="break-words font-medium">
+                          {locationLabel}
+                        </p>
+                        {locationAddress &&
+                          locationAddress !== locationLabel && (
+                            <p className="break-words text-xs text-muted">
+                              {locationAddress}
+                            </p>
+                          )}
+                        {(latitude || longitude) && (
+                          <div className="flex flex-wrap gap-x-3 text-xs text-muted">
+                            {latitude && <span>Latitude: {latitude}</span>}
+                            {longitude && <span>Longitude: {longitude}</span>}
+                          </div>
+                        )}
+                        {mapsUrl && (
+                          <a
+                            href={mapsUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-block text-xs font-medium underline"
+                          >
+                            Open in Google Maps
+                          </a>
+                        )}
+                      </div>
                     </div>
-                  )}
-                  {msg.location_address && (
-                    <p className="mt-1 text-xs text-muted">
-                      {msg.location_address}
-                    </p>
                   )}
                   {msg.interactive_buttons?.length > 0 && (
                     <div className="mt-2 space-y-1">
