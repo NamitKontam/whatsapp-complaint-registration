@@ -1,17 +1,28 @@
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import require_admin_role
 from app.db.session import get_db
 from app.models.admin import Admin, AdminRole
-from app.schemas.admin_management import AdminAccountResponse, AdminListResponse
+from app.schemas.admin_management import (
+    AdminAccountResponse,
+    AdminCreateRequest,
+    AdminListResponse,
+    AdminProfileUpdateRequest,
+)
 from app.services.admin_management_service import (
     AdminSortField,
     AdminSortOrder,
     get_admin_account,
     list_admin_accounts,
+)
+from app.services.admin_management_service import (
+    create_admin_account as create_admin_account_service,
+)
+from app.services.admin_management_service import (
+    update_admin_profile as update_admin_profile_service,
 )
 
 router = APIRouter(
@@ -44,6 +55,25 @@ def read_admin_accounts(
     )
 
 
+@router.post(
+    "",
+    response_model=AdminAccountResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_admin_account(
+    payload: AdminCreateRequest,
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.SUPER_ADMIN)
+    ),
+    db: Session = Depends(get_db),
+) -> AdminAccountResponse:
+    return create_admin_account_service(
+        db,
+        actor_admin_id=current_admin.id,
+        payload=payload,
+    )
+
+
 @router.get("/{admin_id}", response_model=AdminAccountResponse)
 def read_admin_account(
     admin_id: uuid.UUID,
@@ -51,3 +81,20 @@ def read_admin_account(
     db: Session = Depends(get_db),
 ) -> AdminAccountResponse:
     return get_admin_account(db, admin_id=admin_id)
+
+
+@router.patch("/{admin_id}", response_model=AdminAccountResponse)
+def patch_admin_profile(
+    admin_id: uuid.UUID,
+    payload: AdminProfileUpdateRequest,
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.SUPER_ADMIN)
+    ),
+    db: Session = Depends(get_db),
+) -> AdminAccountResponse:
+    return update_admin_profile_service(
+        db,
+        actor_admin_id=current_admin.id,
+        admin_id=admin_id,
+        payload=payload,
+    )

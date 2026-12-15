@@ -4,12 +4,30 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.core import jwt as jwt_module
 from app.core.jwt import create_access_token
+from app.core.security import verify_password
 from app.db.session import get_db
 from app.main import app
 from app.models.admin import Admin, AdminRole
+from app.models.admin_activity_log import (
+    AdminActivityAction,
+    AdminActivityLog,
+    AdminActivitySource,
+)
+from app.schemas.admin_management import (
+    AdminCreateRequest,
+    AdminProfileUpdateRequest,
+)
+from app.services.admin_management_service import (
+    create_admin_account as create_admin_account_service,
+)
+from app.services.admin_management_service import (
+    update_admin_profile as update_admin_profile_service,
+)
 
 
 @pytest.fixture
@@ -67,6 +85,35 @@ def _endpoint_for(kind, admin_id=None):
     if kind == "list":
         return "/api/admin/management"
     return f"/api/admin/management/{admin_id or uuid4()}"
+
+
+def _activity_for_target(db_session, target_id):
+    return db_session.scalar(
+        select(AdminActivityLog).where(
+            AdminActivityLog.target_admin_id == target_id
+        )
+    )
+
+
+def _mutation_request(
+    client,
+    kind,
+    *,
+    payload,
+    headers=None,
+    admin_id=None,
+):
+    if kind == "create":
+        return client.post(
+            "/api/admin/management",
+            json=payload,
+            headers=headers,
+        )
+    return client.patch(
+        f"/api/admin/management/{admin_id or uuid4()}",
+        json=payload,
+        headers=headers,
+    )
 
 
 def test_superadmin_lists_admin_and_superadmin_accounts_without_credentials(
@@ -489,6 +536,440 @@ def test_unauthenticated_requests_are_rejected_from_management_endpoints(
     endpoint_kind,
 ):
     response = admin_management_client.get(_endpoint_for(endpoint_kind))
+
+    assert response.status_code == 401
+
+
+def test_superadmin_creates_admin_with_default_role_and_safe_audit(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    password = "StrongInitialPassword123"
+
+    response = admin_management_client.post(
+        "/api/admin/management",
+        headers=_auth_headers(actor),
+        json={
+            "name": "  Created Admin ",
+            "email": " New.Admin@Example.COM ",
+            "initial_password": password,
+        },
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["name"] == "Created Admin"
+    assert body["email"] == "new.admin@example.com"
+    assert body["role"] == AdminRole.ADMIN.value
+    assert "password_hash" not in body
+    assert password not in response.text
+
+    created = db_session.scalar(
+        select(Admin).where(Admin.email == "new.admin@example.com")
+    )
+    assert created is not None
+    assert created.password_hash != password
+    assert verify_password(password, created.password_hash)
+
+    activity = _activity_for_target(db_session, created.id)
+    assert activity is not None
+    assert activity.actor_admin_id == actor.id
+    assert activity.action is AdminActivityAction.ADMIN_CREATED
+    assert activity.source is AdminActivitySource.API
+    assert activity.before_values is None
+    assert activity.after_values == {
+        "name": "Created Admin",
+        "email": "new.admin@example.com",
+        "role": AdminRole.ADMIN.value,
+        "is_active": True,
+    }
+
+
+def test_superadmin_can_create_another_superadmin(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = admin_management_client.post(
+        "/api/admin/management",
+        headers=_auth_headers(actor),
+        json={
+            "name": "Second Superadmin",
+            "email": "second.superadmin@example.com",
+            "initial_password": "StrongInitialPassword123",
+            "role": AdminRole.SUPER_ADMIN.value,
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["role"] == AdminRole.SUPER_ADMIN.value
+
+
+def test_create_admin_rejects_duplicate_email(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    _create_admin(db_session, email="duplicate@example.com")
+
+    response = admin_management_client.post(
+        "/api/admin/management",
+        headers=_auth_headers(actor),
+        json={
+            "name": "Duplicate",
+            "email": " DUPLICATE@example.com ",
+            "initial_password": "StrongInitialPassword123",
+        },
+    )
+
+    assert response.status_code == 409
+    assert "duplicate@example.com" not in response.text
+
+
+def test_create_admin_maps_email_uniqueness_race_to_conflict(
+    admin_management_client,
+    db_session,
+    monkeypatch,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    class UniqueIndexViolation(Exception):
+        diag = SimpleNamespace(constraint_name="ix_admins_email")
+
+    def fail_commit():
+        raise IntegrityError("INSERT INTO admins", {}, UniqueIndexViolation())
+
+    monkeypatch.setattr(db_session, "commit", fail_commit)
+    response = admin_management_client.post(
+        "/api/admin/management",
+        headers=_auth_headers(actor),
+        json={
+            "name": "Raced Admin",
+            "email": "raced@example.com",
+            "initial_password": "StrongInitialPassword123",
+        },
+    )
+
+    assert response.status_code == 409
+    assert db_session.scalar(
+        select(Admin.id).where(Admin.email == "raced@example.com")
+    ) is None
+
+
+def test_admin_creation_rolls_back_when_audit_insert_fails(db_session):
+    email = "audit-failure-create@example.com"
+    activity_count_before = db_session.scalar(
+        select(func.count(AdminActivityLog.id))
+    ) or 0
+    payload = AdminCreateRequest(
+        name="Should Roll Back",
+        email=email,
+        initial_password="StrongInitialPassword123",
+    )
+
+    with pytest.raises(IntegrityError):
+        create_admin_account_service(
+            db_session,
+            actor_admin_id=uuid4(),
+            payload=payload,
+        )
+
+    assert db_session.scalar(
+        select(Admin.id).where(Admin.email == email)
+    ) is None
+    assert db_session.scalar(
+        select(func.count(AdminActivityLog.id))
+    ) == activity_count_before
+
+
+def test_admin_profile_update_changes_name_only_and_audits_changed_fields(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(
+        db_session,
+        name="Before Name",
+        email="before.name@example.com",
+    )
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}",
+        headers=_auth_headers(actor),
+        json={"name": "After Name"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["name"] == "After Name"
+    assert response.json()["email"] == "before.name@example.com"
+    activity = _activity_for_target(db_session, target.id)
+    assert activity.actor_admin_id == actor.id
+    assert activity.action is AdminActivityAction.PROFILE_UPDATED
+    assert activity.source is AdminActivitySource.API
+    assert activity.before_values == {"name": "Before Name"}
+    assert activity.after_values == {"name": "After Name"}
+
+
+def test_admin_profile_update_changes_email_only_and_normalizes_it(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(
+        db_session,
+        name="Unchanged Name",
+        email="before.email@example.com",
+    )
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}",
+        headers=_auth_headers(actor),
+        json={"email": " New.Email@Example.COM "},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["name"] == "Unchanged Name"
+    assert response.json()["email"] == "new.email@example.com"
+    activity = _activity_for_target(db_session, target.id)
+    assert activity.before_values == {"email": "before.email@example.com"}
+    assert activity.after_values == {"email": "new.email@example.com"}
+
+
+def test_admin_profile_update_changes_both_fields(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(
+        db_session,
+        name="Before Both",
+        email="before.both@example.com",
+    )
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}",
+        headers=_auth_headers(actor),
+        json={
+            "name": "After Both",
+            "email": "after.both@example.com",
+        },
+    )
+
+    assert response.status_code == 200
+    activity = _activity_for_target(db_session, target.id)
+    assert activity.before_values == {
+        "name": "Before Both",
+        "email": "before.both@example.com",
+    }
+    assert activity.after_values == {
+        "name": "After Both",
+        "email": "after.both@example.com",
+    }
+
+
+def test_admin_profile_update_returns_404_for_missing_target(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{uuid4()}",
+        headers=_auth_headers(actor),
+        json={"name": "Updated"},
+    )
+
+    assert response.status_code == 404
+
+
+def test_admin_profile_update_rejects_duplicate_email(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(db_session, email="target@example.com")
+    _create_admin(db_session, email="already-used@example.com")
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}",
+        headers=_auth_headers(actor),
+        json={"email": "already-used@example.com"},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "An Admin with this email already exists"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("role", AdminRole.SUPER_ADMIN.value),
+        ("is_active", False),
+        ("password", "StrongInitialPassword123"),
+        ("password_hash", "not-allowed"),
+    ],
+)
+def test_admin_profile_update_rejects_protected_fields(
+    admin_management_client,
+    db_session,
+    field,
+    value,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(db_session)
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}",
+        headers=_auth_headers(actor),
+        json={"name": "Allowed Name", field: value},
+    )
+
+    assert response.status_code == 422
+
+
+def test_admin_profile_noop_does_not_create_an_audit_record(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(
+        db_session,
+        name="No Change",
+        email="no.change@example.com",
+    )
+
+    response = admin_management_client.patch(
+        f"/api/admin/management/{target.id}",
+        headers=_auth_headers(actor),
+        json={
+            "name": "No Change",
+            "email": " NO.CHANGE@example.com ",
+        },
+    )
+
+    assert response.status_code == 200
+    assert db_session.scalar(
+        select(func.count(AdminActivityLog.id)).where(
+            AdminActivityLog.target_admin_id == target.id
+        )
+    ) == 0
+
+
+def test_admin_profile_update_rolls_back_when_audit_insert_fails(db_session):
+    target = _create_admin(
+        db_session,
+        name="Original Name",
+        email="rollback-profile@example.com",
+    )
+    db_session.commit()
+    payload = AdminProfileUpdateRequest(name="Changed Name")
+
+    with pytest.raises(IntegrityError):
+        update_admin_profile_service(
+            db_session,
+            actor_admin_id=uuid4(),
+            admin_id=target.id,
+            payload=payload,
+        )
+
+    updated_target = db_session.scalar(
+        select(Admin).where(Admin.id == target.id)
+    )
+    assert updated_target.name == "Original Name"
+    assert db_session.scalar(
+        select(func.count(AdminActivityLog.id)).where(
+            AdminActivityLog.target_admin_id == target.id
+        )
+    ) == 0
+
+
+@pytest.mark.parametrize("kind", ["create", "update"])
+def test_admin_role_cannot_mutate_admin_management_accounts(
+    admin_management_client,
+    db_session,
+    kind,
+):
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
+    target = _create_admin(db_session)
+    payload = (
+        {
+            "name": "Created",
+            "email": f"created-{uuid4()}@example.com",
+            "initial_password": "StrongInitialPassword123",
+        }
+        if kind == "create"
+        else {"name": "Updated"}
+    )
+
+    response = _mutation_request(
+        admin_management_client,
+        kind,
+        payload=payload,
+        headers=_auth_headers(admin),
+        admin_id=target.id,
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize("kind", ["create", "update"])
+def test_unauthenticated_requests_cannot_mutate_admin_accounts(
+    admin_management_client,
+    db_session,
+    kind,
+):
+    target = _create_admin(db_session)
+    payload = (
+        {
+            "name": "Created",
+            "email": f"created-{uuid4()}@example.com",
+            "initial_password": "StrongInitialPassword123",
+        }
+        if kind == "create"
+        else {"name": "Updated"}
+    )
+
+    response = _mutation_request(
+        admin_management_client,
+        kind,
+        payload=payload,
+        admin_id=target.id,
+    )
+
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("kind", ["create", "update"])
+def test_inactive_superadmin_cannot_mutate_admin_accounts(
+    admin_management_client,
+    db_session,
+    kind,
+):
+    superadmin = _create_admin(
+        db_session,
+        role=AdminRole.SUPER_ADMIN,
+        is_active=False,
+    )
+    target = _create_admin(db_session)
+    payload = (
+        {
+            "name": "Created",
+            "email": f"created-{uuid4()}@example.com",
+            "initial_password": "StrongInitialPassword123",
+        }
+        if kind == "create"
+        else {"name": "Updated"}
+    )
+
+    response = _mutation_request(
+        admin_management_client,
+        kind,
+        payload=payload,
+        headers=_auth_headers(superadmin),
+        admin_id=target.id,
+    )
 
     assert response.status_code == 401
 
