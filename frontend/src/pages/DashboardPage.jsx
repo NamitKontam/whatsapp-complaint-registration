@@ -6,6 +6,7 @@ import StatusChart from "../components/StatusChart";
 import RecentComplaints from "../components/RecentComplaints";
 import ComplaintsPage from "./ComplaintsPage";
 import ComplaintDetailPage from "./ComplaintDetailPage";
+import AdminManagementPage from "./AdminManagementPage";
 import { useAuth } from "../context/AuthContext";
 import { fetchDashboardSummary } from "../services/adminApi";
 import {
@@ -100,7 +101,7 @@ export default function DashboardPage() {
         onLogout={logout}
       />
 
-      <div className="flex flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-16 items-center justify-between border-b border-line bg-white px-4 shadow-sm dark:bg-[#111B21] sm:px-6 lg:px-8">
           <div className="flex items-center gap-3">
             <MobileMenuButton onClick={() => setSidebarOpen(true)} />
@@ -133,7 +134,7 @@ export default function DashboardPage() {
           </div>
         </header>
 
-        <main className="flex-1 space-y-6 p-4 sm:p-6 lg:p-8">
+        <main className="min-w-0 flex-1 space-y-6 p-4 sm:p-6 lg:p-8">
           {accessDenied && currentView === "dashboard" ? (
             <AccessDeniedPage message={error} />
           ) : isSuperadminPage && admin?.role !== "SUPER_ADMIN" ? (
@@ -148,10 +149,7 @@ export default function DashboardPage() {
               onSelectComplaint={(id) => setSelectedComplaintId(id)}
             />
           ) : currentView === "admin-management" ? (
-            <ComingSoonPage
-              title="Admin Management"
-              description="Admin management tools are coming in a subsequent update."
-            />
+            <AdminManagementPage />
           ) : currentView === "admin-activity" ? (
             <ComingSoonPage
               title="Activity Log"
