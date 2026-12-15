@@ -110,6 +110,33 @@ def _activity_for_target(db_session, target_id):
     )
 
 
+def _create_activity(
+    db_session,
+    *,
+    actor_admin_id,
+    target_admin_id,
+    action=AdminActivityAction.PROFILE_UPDATED,
+    source=AdminActivitySource.API,
+    created_at=None,
+    activity_id=None,
+    before_values=None,
+    after_values=None,
+):
+    activity = AdminActivityLog(
+        id=activity_id,
+        actor_admin_id=actor_admin_id,
+        target_admin_id=target_admin_id,
+        action=action,
+        source=source,
+        before_values=before_values,
+        after_values=after_values,
+        created_at=created_at,
+    )
+    db_session.add(activity)
+    db_session.flush()
+    return activity
+
+
 def _mutation_request(
     client,
     kind,
@@ -1621,3 +1648,482 @@ def test_activation_refreshes_target_state_after_concurrent_update(test_engine):
                 delete(Admin).where(Admin.id == target_id)
             )
             cleanup_session.commit()
+
+
+def test_superadmin_can_list_activity_with_current_names_and_safe_fields(
+    admin_management_client,
+    db_session,
+):
+    reviewer = _create_admin(
+        db_session,
+        role=AdminRole.SUPER_ADMIN,
+    )
+    actor = _create_admin(
+        db_session,
+        name="Inactive Actor",
+        is_active=False,
+    )
+    target = _create_admin(
+        db_session,
+        name="Inactive Target",
+        is_active=False,
+    )
+    _create_activity(
+        db_session,
+        actor_admin_id=actor.id,
+        target_admin_id=target.id,
+        action=AdminActivityAction.PROFILE_UPDATED,
+        before_values={"name": "Old Target"},
+        after_values={"name": "Inactive Target"},
+    )
+
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    activity = body["items"][0]
+    assert set(activity) == {
+        "id",
+        "actor_admin_id",
+        "actor_admin_name",
+        "target_admin_id",
+        "target_admin_name",
+        "action",
+        "source",
+        "before_values",
+        "after_values",
+        "created_at",
+    }
+    assert activity["actor_admin_id"] == str(actor.id)
+    assert activity["actor_admin_name"] == "Inactive Actor"
+    assert activity["target_admin_id"] == str(target.id)
+    assert activity["target_admin_name"] == "Inactive Target"
+    assert activity["source"] == AdminActivitySource.API.value
+    assert activity["before_values"]["name"] == "Old Target"
+    assert activity["after_values"]["name"] == "Inactive Target"
+    safe_value_fields = {"name", "email", "role", "is_active"}
+    assert set(activity["before_values"]) <= safe_value_fields
+    assert set(activity["after_values"]) <= safe_value_fields
+    assert "password_hash" not in response.text
+    assert "secret-test-hash" not in response.text
+
+
+def test_bootstrap_activity_has_null_actor_id_and_name(
+    admin_management_client,
+    db_session,
+):
+    reviewer = _create_admin(
+        db_session,
+        role=AdminRole.SUPER_ADMIN,
+    )
+    target = _create_admin(db_session, name="Bootstrap Target")
+    _create_activity(
+        db_session,
+        actor_admin_id=None,
+        target_admin_id=target.id,
+        action=AdminActivityAction.ADMIN_CREATED,
+        source=AdminActivitySource.BOOTSTRAP,
+    )
+
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+    )
+
+    assert response.status_code == 200
+    activity = response.json()["items"][0]
+    assert activity["actor_admin_id"] is None
+    assert activity["actor_admin_name"] is None
+    assert activity["target_admin_name"] == "Bootstrap Target"
+    assert activity["source"] == AdminActivitySource.BOOTSTRAP.value
+
+
+def test_ordinary_admin_cannot_list_activity(
+    admin_management_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
+
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 403
+
+
+def test_unauthenticated_request_cannot_list_activity(admin_management_client):
+    response = admin_management_client.get(
+        "/api/admin/management/activity"
+    )
+
+    assert response.status_code == 401
+
+
+def test_inactive_superadmin_cannot_list_activity(
+    admin_management_client,
+    db_session,
+):
+    superadmin = _create_admin(
+        db_session,
+        role=AdminRole.SUPER_ADMIN,
+        is_active=False,
+    )
+
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(superadmin),
+    )
+
+    assert response.status_code == 401
+
+
+def test_activity_filters_and_combined_filters(
+    admin_management_client,
+    db_session,
+):
+    reviewer = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    actor_a = _create_admin(db_session, name="Actor A")
+    actor_b = _create_admin(db_session, name="Actor B")
+    target_a = _create_admin(db_session, name="Target A")
+    target_b = _create_admin(db_session, name="Target B")
+    first_time = datetime(2025, 5, 1, 10, tzinfo=UTC)
+    second_time = datetime(2025, 5, 1, 11, tzinfo=UTC)
+    third_time = datetime(2025, 5, 1, 12, tzinfo=UTC)
+    first = _create_activity(
+        db_session,
+        actor_admin_id=actor_a.id,
+        target_admin_id=target_a.id,
+        action=AdminActivityAction.ROLE_CHANGED,
+        created_at=first_time,
+    )
+    second = _create_activity(
+        db_session,
+        actor_admin_id=actor_a.id,
+        target_admin_id=target_b.id,
+        action=AdminActivityAction.ACTIVATED,
+        created_at=second_time,
+    )
+    third = _create_activity(
+        db_session,
+        actor_admin_id=actor_b.id,
+        target_admin_id=target_a.id,
+        action=AdminActivityAction.ROLE_CHANGED,
+        created_at=third_time,
+    )
+    headers = _auth_headers(reviewer)
+
+    cases = [
+        ({"action": "ROLE_CHANGED"}, {first.id, third.id}),
+        ({"actor_admin_id": str(actor_a.id)}, {first.id, second.id}),
+        ({"target_admin_id": str(target_a.id)}, {first.id, third.id}),
+        (
+            {
+                "action": "ROLE_CHANGED",
+                "actor_admin_id": str(actor_a.id),
+                "target_admin_id": str(target_a.id),
+                "start_date": first_time.isoformat(),
+                "end_date": second_time.isoformat(),
+            },
+            {first.id},
+        ),
+    ]
+    for params, expected_ids in cases:
+        response = admin_management_client.get(
+            "/api/admin/management/activity",
+            headers=headers,
+            params=params,
+        )
+
+        assert response.status_code == 200
+        assert {
+            UUID(item["id"]) for item in response.json()["items"]
+        } == expected_ids
+
+
+def test_activity_date_filters_include_both_boundaries(
+    admin_management_client,
+    db_session,
+):
+    reviewer = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    actor = _create_admin(db_session)
+    target = _create_admin(db_session)
+    start = datetime(2025, 6, 1, 10, tzinfo=UTC)
+    end = datetime(2025, 6, 1, 11, tzinfo=UTC)
+    before = _create_activity(
+        db_session,
+        actor_admin_id=actor.id,
+        target_admin_id=target.id,
+        created_at=start - timedelta(seconds=1),
+    )
+    at_start = _create_activity(
+        db_session,
+        actor_admin_id=actor.id,
+        target_admin_id=target.id,
+        created_at=start,
+    )
+    at_end = _create_activity(
+        db_session,
+        actor_admin_id=actor.id,
+        target_admin_id=target.id,
+        created_at=end,
+    )
+    after = _create_activity(
+        db_session,
+        actor_admin_id=actor.id,
+        target_admin_id=target.id,
+        created_at=end + timedelta(seconds=1),
+    )
+
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params={
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        },
+    )
+
+    assert response.status_code == 200
+    assert {
+        UUID(item["id"]) for item in response.json()["items"]
+    } == {at_start.id, at_end.id}
+    assert before.id not in {
+        UUID(item["id"]) for item in response.json()["items"]
+    }
+    assert after.id not in {
+        UUID(item["id"]) for item in response.json()["items"]
+    }
+
+
+@pytest.mark.parametrize(
+    ("filter_name", "expected_included", "expected_excluded"),
+    [
+        ("start_date", {1, 2}, {0}),
+        ("end_date", {0, 1}, {2}),
+    ],
+)
+def test_activity_start_and_end_date_filters_work_individually(
+    admin_management_client,
+    db_session,
+    filter_name,
+    expected_included,
+    expected_excluded,
+):
+    reviewer = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    actor = _create_admin(db_session)
+    target = _create_admin(db_session)
+    timestamps = [
+        datetime(2025, 6, 2, hour, tzinfo=UTC)
+        for hour in (9, 10, 11)
+    ]
+    activities = [
+        _create_activity(
+            db_session,
+            actor_admin_id=actor.id,
+            target_admin_id=target.id,
+            created_at=timestamp,
+        )
+        for timestamp in timestamps
+    ]
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params={
+            filter_name: timestamps[1].isoformat(),
+            "sort_order": "asc",
+        },
+    )
+
+    assert response.status_code == 200
+    returned_ids = {
+        UUID(item["id"]) for item in response.json()["items"]
+    }
+    included_ids = {activities[index].id for index in expected_included}
+    excluded_ids = {activities[index].id for index in expected_excluded}
+    assert returned_ids == included_ids
+    assert returned_ids.isdisjoint(excluded_ids)
+
+
+@pytest.mark.parametrize("parameter", ["start_date", "end_date"])
+def test_activity_rejects_timezone_naive_dates(
+    admin_management_client,
+    db_session,
+    parameter,
+):
+    reviewer = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params={parameter: "2025-06-01T10:00:00"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_activity_rejects_invalid_date_range(
+    admin_management_client,
+    db_session,
+):
+    reviewer = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params={
+            "start_date": "2025-06-01T11:00:00+00:00",
+            "end_date": "2025-06-01T10:00:00+00:00",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_activity_equal_dates_match_after_timezone_normalization(
+    admin_management_client,
+    db_session,
+):
+    reviewer = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    actor = _create_admin(db_session)
+    target = _create_admin(db_session)
+    instant = datetime(2025, 6, 1, 10, tzinfo=UTC)
+    activity = _create_activity(
+        db_session,
+        actor_admin_id=actor.id,
+        target_admin_id=target.id,
+        created_at=instant,
+    )
+    equivalent_offset = "2025-06-01T15:30:00+05:30"
+
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params={
+            "start_date": equivalent_offset,
+            "end_date": equivalent_offset,
+        },
+    )
+
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()["items"]] == [
+        str(activity.id)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_status"),
+    [
+        ({"page": "0"}, 422),
+        ({"page_size": "0"}, 422),
+        ({"page_size": "101"}, 422),
+        ({"sort_order": "sideways"}, 422),
+        ({"action": "UNKNOWN"}, 422),
+    ],
+)
+def test_activity_query_parameters_are_validated(
+    admin_management_client,
+    db_session,
+    params,
+    expected_status,
+):
+    reviewer = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params=params,
+    )
+
+    assert response.status_code == expected_status
+
+
+def test_activity_pagination_and_empty_results(
+    admin_management_client,
+    db_session,
+):
+    reviewer = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    actor = _create_admin(db_session)
+    target = _create_admin(db_session)
+    for _ in range(3):
+        _create_activity(
+            db_session,
+            actor_admin_id=actor.id,
+            target_admin_id=target.id,
+        )
+
+    second_page = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params={"page": 2, "page_size": 1},
+    )
+    assert second_page.status_code == 200
+    assert second_page.json()["total"] == 3
+    assert second_page.json()["page"] == 2
+    assert second_page.json()["page_size"] == 1
+    assert len(second_page.json()["items"]) == 1
+
+    empty = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params={"actor_admin_id": str(uuid4())},
+    )
+    assert empty.status_code == 200
+    assert empty.json()["items"] == []
+    assert empty.json()["total"] == 0
+
+
+def test_activity_sorting_is_stable_for_matching_timestamps(
+    admin_management_client,
+    db_session,
+):
+    reviewer = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    actor = _create_admin(db_session)
+    target = _create_admin(db_session)
+    early_time = datetime(2025, 7, 1, 10, tzinfo=UTC)
+    late_time = datetime(2025, 7, 1, 11, tzinfo=UTC)
+    tied_ids = sorted([uuid4(), uuid4()])
+    _create_activity(
+        db_session,
+        actor_admin_id=actor.id,
+        target_admin_id=target.id,
+        activity_id=tied_ids[1],
+        created_at=late_time,
+    )
+    _create_activity(
+        db_session,
+        actor_admin_id=actor.id,
+        target_admin_id=target.id,
+        activity_id=tied_ids[0],
+        created_at=late_time,
+    )
+    early = _create_activity(
+        db_session,
+        actor_admin_id=actor.id,
+        target_admin_id=target.id,
+        created_at=early_time,
+    )
+
+    ascending = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params={"sort_order": "asc"},
+    )
+    descending = admin_management_client.get(
+        "/api/admin/management/activity",
+        headers=_auth_headers(reviewer),
+        params={"sort_order": "desc"},
+    )
+
+    assert ascending.status_code == 200
+    assert descending.status_code == 200
+    ascending_ids = [UUID(item["id"]) for item in ascending.json()["items"]]
+    descending_ids = [
+        UUID(item["id"]) for item in descending.json()["items"]
+    ]
+    assert ascending_ids == [early.id, *tied_ids]
+    assert descending_ids == [*tied_ids, early.id]

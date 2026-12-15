@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from app.core.admin_validation import normalize_admin_email
 from app.models.admin import AdminRole
+from app.models.admin_activity_log import AdminActivitySource
 from app.schemas.admin_management import (
     AdminAccountResponse,
     AdminActivationUpdateRequest,
@@ -211,17 +212,53 @@ def test_admin_activity_response_values_cannot_include_password_fields():
     response = AdminActivityResponse(
         id=uuid4(),
         actor_admin_id=uuid4(),
+        actor_admin_name="Actor Admin",
         target_admin_id=uuid4(),
+        target_admin_name="Target Admin",
         action="PROFILE_UPDATED",
+        source=AdminActivitySource.API,
         before_values={"name": "Old Name"},
         after_values={"name": "New Name"},
         created_at=now,
     )
     serialized = response.model_dump()
 
+    assert set(serialized) == {
+        "id",
+        "actor_admin_id",
+        "actor_admin_name",
+        "target_admin_id",
+        "target_admin_name",
+        "action",
+        "source",
+        "before_values",
+        "after_values",
+        "created_at",
+    }
+    assert response.actor_admin_name == "Actor Admin"
+    assert response.target_admin_name == "Target Admin"
+    assert response.source is AdminActivitySource.API
     assert "password" not in serialized
     assert "password_hash" not in serialized
     assert "password_hash" not in serialized["after_values"]
+
+
+def test_bootstrap_activity_response_has_null_actor_and_current_target_name():
+    response = AdminActivityResponse(
+        id=uuid4(),
+        actor_admin_id=None,
+        actor_admin_name=None,
+        target_admin_id=uuid4(),
+        target_admin_name="Current Target Name",
+        action="ADMIN_CREATED",
+        source=AdminActivitySource.BOOTSTRAP,
+        created_at=datetime.now(UTC),
+    )
+
+    assert response.actor_admin_id is None
+    assert response.actor_admin_name is None
+    assert response.source is AdminActivitySource.BOOTSTRAP
+    assert response.target_admin_name == "Current Target Name"
 
 
 @pytest.mark.parametrize(

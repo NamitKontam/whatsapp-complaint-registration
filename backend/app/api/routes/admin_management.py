@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
@@ -6,9 +7,11 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import require_admin_role
 from app.db.session import get_db
 from app.models.admin import Admin, AdminRole
+from app.models.admin_activity_log import AdminActivityAction
 from app.schemas.admin_management import (
     AdminAccountResponse,
     AdminActivationUpdateRequest,
+    AdminActivityListResponse,
     AdminCreateRequest,
     AdminListResponse,
     AdminProfileUpdateRequest,
@@ -19,6 +22,7 @@ from app.services.admin_management_service import (
     AdminSortOrder,
     get_admin_account,
     list_admin_accounts,
+    list_admin_activity,
 )
 from app.services.admin_management_service import (
     create_admin_account as create_admin_account_service,
@@ -79,6 +83,32 @@ def create_admin_account(
         db,
         actor_admin_id=current_admin.id,
         payload=payload,
+    )
+
+
+@router.get("/activity", response_model=AdminActivityListResponse)
+def read_admin_activity(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    action: AdminActivityAction | None = Query(default=None),
+    actor_admin_id: uuid.UUID | None = Query(default=None),
+    target_admin_id: uuid.UUID | None = Query(default=None),
+    start_date: datetime | None = Query(default=None),
+    end_date: datetime | None = Query(default=None),
+    sort_order: AdminSortOrder = Query(default="desc"),
+    _: Admin = Depends(require_admin_role(AdminRole.SUPER_ADMIN)),
+    db: Session = Depends(get_db),
+) -> AdminActivityListResponse:
+    return list_admin_activity(
+        db,
+        page=page,
+        page_size=page_size,
+        action=action,
+        actor_admin_id=actor_admin_id,
+        target_admin_id=target_admin_id,
+        start_date=start_date,
+        end_date=end_date,
+        sort_order=sort_order,
     )
 
 

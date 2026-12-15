@@ -13,6 +13,7 @@ from pydantic import (
 
 from app.core.admin_validation import normalize_admin_email
 from app.models.admin import AdminRole
+from app.models.admin_activity_log import AdminActivitySource
 
 AdminActivityAction = Literal[
     "ADMIN_CREATED",
@@ -122,6 +123,8 @@ class AdminActivityValues(BaseModel):
 
 
 class AdminActivityResponse(BaseModel):
+    """Names are current account names, not historical snapshots."""
+
     model_config = ConfigDict(
         extra="forbid",
         from_attributes=True,
@@ -129,8 +132,15 @@ class AdminActivityResponse(BaseModel):
 
     id: uuid.UUID
     actor_admin_id: uuid.UUID | None
+    actor_admin_name: str | None = Field(
+        description="Current account name; not a historical snapshot."
+    )
     target_admin_id: uuid.UUID
+    target_admin_name: str = Field(
+        description="Current account name; not a historical snapshot."
+    )
     action: AdminActivityAction
+    source: AdminActivitySource
     before_values: AdminActivityValues | None = None
     after_values: AdminActivityValues | None = None
     created_at: datetime

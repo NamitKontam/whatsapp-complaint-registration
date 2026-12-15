@@ -1,10 +1,11 @@
 import uuid
+from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import DBAPIError, IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.core.admin_validation import normalize_admin_email
 from app.core.security import hash_password
@@ -17,6 +18,8 @@ from app.models.admin_activity_log import (
 from app.schemas.admin_management import (
     AdminAccountResponse,
     AdminActivationUpdateRequest,
+    AdminActivityListResponse,
+    AdminActivityResponse,
     AdminCreateRequest,
     AdminListResponse,
     AdminProfileUpdateRequest,
@@ -466,3 +469,119 @@ def get_admin_account(
         )
 
     return _admin_account_response(row)
+
+
+def _normalize_activity_datetime(
+    value: datetime | None,
+    *,
+    parameter_name: str,
+) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"{parameter_name} must include a timezone",
+        )
+    return value.astimezone(UTC)
+
+
+def list_admin_activity(
+    db: Session,
+    *,
+    page: int,
+    page_size: int,
+    action: AdminActivityAction | None,
+    actor_admin_id: uuid.UUID | None,
+    target_admin_id: uuid.UUID | None,
+    start_date: datetime | None,
+    end_date: datetime | None,
+    sort_order: AdminSortOrder,
+) -> AdminActivityListResponse:
+    """Return paginated audit records with current Admin names."""
+    start_date = _normalize_activity_datetime(
+        start_date,
+        parameter_name="start_date",
+    )
+    end_date = _normalize_activity_datetime(
+        end_date,
+        parameter_name="end_date",
+    )
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="start_date must be less than or equal to end_date",
+        )
+
+    filters = []
+    if action is not None:
+        filters.append(AdminActivityLog.action == action)
+    if actor_admin_id is not None:
+        filters.append(AdminActivityLog.actor_admin_id == actor_admin_id)
+    if target_admin_id is not None:
+        filters.append(AdminActivityLog.target_admin_id == target_admin_id)
+    if start_date is not None:
+        filters.append(AdminActivityLog.created_at >= start_date)
+    if end_date is not None:
+        filters.append(AdminActivityLog.created_at <= end_date)
+
+    total = db.scalar(
+        select(func.count(AdminActivityLog.id)).where(*filters)
+    ) or 0
+
+    actor_admin = aliased(Admin, name="activity_actor")
+    target_admin = aliased(Admin, name="activity_target")
+    primary_order = (
+        AdminActivityLog.created_at.asc()
+        if sort_order == "asc"
+        else AdminActivityLog.created_at.desc()
+    )
+    offset = (page - 1) * page_size
+    rows = db.execute(
+        select(
+            AdminActivityLog.id,
+            AdminActivityLog.actor_admin_id,
+            actor_admin.name.label("actor_admin_name"),
+            AdminActivityLog.target_admin_id,
+            target_admin.name.label("target_admin_name"),
+            AdminActivityLog.action,
+            AdminActivityLog.source,
+            AdminActivityLog.before_values,
+            AdminActivityLog.after_values,
+            AdminActivityLog.created_at,
+        )
+        .select_from(AdminActivityLog)
+        .outerjoin(
+            actor_admin,
+            actor_admin.id == AdminActivityLog.actor_admin_id,
+        )
+        .join(
+            target_admin,
+            target_admin.id == AdminActivityLog.target_admin_id,
+        )
+        .where(*filters)
+        .order_by(primary_order, AdminActivityLog.id.asc())
+        .offset(offset)
+        .limit(page_size)
+    ).all()
+
+    return AdminActivityListResponse(
+        items=[
+            AdminActivityResponse(
+                id=row.id,
+                actor_admin_id=row.actor_admin_id,
+                actor_admin_name=row.actor_admin_name,
+                target_admin_id=row.target_admin_id,
+                target_admin_name=row.target_admin_name,
+                action=row.action.value,
+                source=row.source,
+                before_values=row.before_values,
+                after_values=row.after_values,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ],
+        total=int(total),
+        page=page,
+        page_size=page_size,
+    )
