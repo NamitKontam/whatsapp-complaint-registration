@@ -1,4 +1,4 @@
-async function apiRequest(url, token, options = {}) {
+function getRequestHeaders(token, options) {
   const headers = {
     "Content-Type": "application/json",
     ...(options.headers || {}),
@@ -7,6 +7,11 @@ async function apiRequest(url, token, options = {}) {
     headers.Authorization = `Bearer ${token}`;
   }
 
+  return headers;
+}
+
+async function fetchApiResponse(url, token, options = {}) {
+  const headers = getRequestHeaders(token, options);
   const res = await fetch(url, { ...options, headers });
   if (res.status === 401) {
     throw new Error("UNAUTHORIZED");
@@ -15,6 +20,11 @@ async function apiRequest(url, token, options = {}) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || `Request failed (${res.status})`);
   }
+  return res;
+}
+
+async function apiRequest(url, token, options = {}) {
+  const res = await fetchApiResponse(url, token, options);
   return res.json();
 }
 
@@ -34,6 +44,15 @@ export function fetchComplaints(token, { q = "", status = "", page = 1, pageSize
 
 export function fetchComplaintDetail(token, complaintId) {
   return apiRequest(`/api/admin/complaints/${complaintId}`, token);
+}
+
+export async function fetchComplaintMedia(token, messageId, { signal } = {}) {
+  const res = await fetchApiResponse(
+    `/api/admin/complaints/media/${encodeURIComponent(messageId)}`,
+    token,
+    { signal }
+  );
+  return res.blob();
 }
 
 export function updateComplaintStatus(token, complaintId, status) {

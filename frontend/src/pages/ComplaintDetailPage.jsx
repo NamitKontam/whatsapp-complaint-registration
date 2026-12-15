@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowLeft, MapPin, Image as ImageIcon, Mic } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import ComplaintMediaPreview from "../components/ComplaintMediaPreview";
 import {
   fetchComplaintDetail,
   updateComplaintStatus,
@@ -141,12 +142,17 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
                     <p className="whitespace-pre-wrap">{msg.text}</p>
                   )}
                   {msg.message_type === "IMAGE" && (
-                    <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
-                      <ImageIcon className="h-4 w-4" />
-                      <span>
-                        Image attachment ({msg.media_mime_type || "image"})
-                      </span>
-                    </div>
+                    <>
+                      <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
+                        <ImageIcon className="h-4 w-4" />
+                        <span>
+                          Image attachment ({msg.media_mime_type || "image"})
+                        </span>
+                      </div>
+                      {msg.direction === "INBOUND" && (
+                        <ComplaintMediaPreview message={msg} token={token} />
+                      )}
+                    </>
                   )}
                   {msg.message_type === "AUDIO" && (
                     <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
@@ -156,9 +162,15 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
                       </span>
                     </div>
                   )}
-                  {msg.caption && (
-                    <p className="mt-1 whitespace-pre-wrap">{msg.caption}</p>
-                  )}
+                  {msg.caption &&
+                    !(
+                      msg.message_type === "IMAGE" &&
+                      msg.direction === "INBOUND"
+                    ) && (
+                      <p className="mt-1 whitespace-pre-wrap">
+                        {msg.caption}
+                      </p>
+                    )}
                   {msg.message_type === "LOCATION" && (
                     <div className="mt-1 flex items-center gap-2 text-xs text-wa-teal dark:text-wa-green">
                       <MapPin className="h-4 w-4" />
