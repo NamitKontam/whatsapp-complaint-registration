@@ -105,6 +105,29 @@ def test_status_callback_updates_matching_outbox_and_is_idempotent(db_session):
     )
 
 
+def test_status_callback_does_not_change_customer_profile_name(db_session):
+    outbound_message = create_outbound_message(
+        db_session,
+        whatsapp_message_id="wamid.profile-status",
+    )
+    user = db_session.scalar(
+        select(User).where(User.whatsapp_number == outbound_message.recipient)
+    )
+    assert user is not None
+    user.whatsapp_profile_name = "Existing WhatsApp Profile"
+    db_session.flush()
+
+    event = make_status(
+        "delivered",
+        whatsapp_message_id="wamid.profile-status",
+        recipient_id=outbound_message.recipient,
+    )
+
+    assert process_whatsapp_status_callback(db_session, event) is True
+    db_session.refresh(user)
+    assert user.whatsapp_profile_name == "Existing WhatsApp Profile"
+
+
 def test_status_callback_received_before_provider_id_is_reconciled(db_session):
     outbound_message = create_outbound_message(
         db_session,

@@ -177,6 +177,7 @@ def reset_greeting_claim(
 def _get_locked_user(
     db: Session,
     whatsapp_number: str,
+    whatsapp_profile_name: str | None = None,
 ) -> User:
     user = get_or_create_user(db, whatsapp_number)
 
@@ -184,6 +185,9 @@ def _get_locked_user(
 
     if locked_user is None:
         raise RuntimeError("Unable to retrieve and lock user")
+
+    if whatsapp_profile_name and whatsapp_profile_name.strip():
+        locked_user.whatsapp_profile_name = whatsapp_profile_name.strip()
 
     return locked_user
 
@@ -533,6 +537,7 @@ async def process_incoming_message(
         user = _get_locked_user(
             db=db,
             whatsapp_number=message.whatsapp_number,
+            whatsapp_profile_name=message.whatsapp_profile_name,
         )
 
         # 2. Check whether this WhatsApp message was already processed.

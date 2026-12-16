@@ -24,7 +24,6 @@ def make_status_notification_subject(
     owner = User(
         id=uuid4(),
         whatsapp_number=recipient,
-        name="Complaint Owner",
     )
     complaint = Complaint(
         id=uuid4(),

@@ -6,6 +6,7 @@ import {
   fetchAdminAccount,
   fetchAdminAccounts,
   fetchAdminActivity,
+  fetchComplaints,
   fetchComplaintMedia,
   updateAdminActivation,
   updateAdminProfile,
@@ -68,6 +69,47 @@ test("Admin listing serializes filters and preserves false and zero", async () =
   );
   assert.equal(requestOptions.headers.Authorization, `Bearer ${token}`);
   assert.equal(requestOptions.headers["Content-Type"], "application/json");
+});
+
+test("complaint listing serializes server-side filters and sorting", async () => {
+  const token = "admin-token";
+  let requestUrl;
+  let requestOptions;
+
+  await withMockedFetch(
+    async (url, options) => {
+      requestUrl = url;
+      requestOptions = options;
+      return jsonResponse(200, {
+        items: [],
+        total: 0,
+        page: 2,
+        page_size: 10,
+      });
+    },
+    async () => {
+      await fetchComplaints(token, {
+        q: "  streetlight  ",
+        status: "UNDER_REVIEW",
+        page: 2,
+        pageSize: 10,
+        sortBy: "complaint_number",
+        sortOrder: "asc",
+      });
+    }
+  );
+
+  const url = new URL(requestUrl, "http://localhost");
+  assert.equal(url.pathname, "/api/admin/complaints");
+  assert.deepEqual([...url.searchParams.entries()], [
+    ["page", "2"],
+    ["page_size", "10"],
+    ["sort_by", "complaint_number"],
+    ["sort_order", "asc"],
+    ["q", "streetlight"],
+    ["status", "UNDER_REVIEW"],
+  ]);
+  assert.equal(requestOptions.headers.Authorization, `Bearer ${token}`);
 });
 
 test("Admin detail and mutations encode path IDs safely", async () => {

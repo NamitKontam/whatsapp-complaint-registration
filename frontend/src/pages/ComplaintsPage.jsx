@@ -1,18 +1,18 @@
-import { useEffect, useState } from "react";
-import { Search, Inbox } from "lucide-react";
+import { useEffect, useReducer, useState } from "react";
+import { Search, Inbox, Phone } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { fetchComplaints } from "../services/adminApi";
-
-const STATUS_STYLES = {
-  SUBMITTED:
-    "bg-amber-100 text-amber-800 ring-amber-600/20 dark:bg-amber-900/40 dark:text-amber-300",
-  UNDER_REVIEW:
-    "bg-blue-100 text-blue-800 ring-blue-600/20 dark:bg-blue-900/40 dark:text-blue-300",
-  RESOLVED:
-    "bg-green-100 text-green-800 ring-green-600/20 dark:bg-green-900/40 dark:text-green-300",
-  REJECTED:
-    "bg-red-100 text-red-800 ring-red-600/20 dark:bg-red-900/40 dark:text-red-300",
-};
+import ComplaintStatusBadge from "../components/ComplaintStatusBadge";
+import {
+  formatWhatsAppPhoneNumber,
+  isWhatsAppPhoneNumber,
+} from "../utils/phoneDisplay";
+import {
+  buildComplaintsQuery,
+  complaintFilterReducer,
+  getComplaintTotalPages,
+  INITIAL_COMPLAINT_FILTERS,
+} from "../utils/complaintsList";
 
 function getInitials(name) {
   if (!name) return "?";
@@ -21,29 +21,62 @@ function getInitials(name) {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
+export function resolveComplaintCustomerDisplay(item) {
+  const customerName =
+    typeof item.customer_name === "string" ? item.customer_name.trim() : "";
+  const isPhoneNumber = isWhatsAppPhoneNumber(customerName);
+
+  return {
+    label: customerName,
+    hasName: Boolean(customerName) && !isPhoneNumber,
+  };
+}
+
 export default function ComplaintsPage({ onSelectComplaint }) {
   const { token, logout } = useAuth();
-  const [q, setQ] = useState("");
-  const [status, setStatus] = useState("");
-  const [page, setPage] = useState(1);
-  const pageSize = 10;
+  const [filters, dispatch] = useReducer(
+    complaintFilterReducer,
+    INITIAL_COMPLAINT_FILTERS
+  );
 
   const [data, setData] = useState({ items: [], total: 0 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const totalCount =
+    Number.isFinite(data.total) && Number.isInteger(data.total) && data.total >= 0
+      ? data.total
+      : 0;
+  const totalPages = getComplaintTotalPages(totalCount);
+  const currentPage =
+    Number.isFinite(filters.page) &&
+    Number.isInteger(filters.page) &&
+    filters.page >= 1
+      ? Math.min(filters.page, totalPages)
+      : 1;
+
+  useEffect(() => {
+    const timerId = setTimeout(() => {
+      dispatch({ type: "commit-search", value: filters.search });
+    }, 300);
+    return () => clearTimeout(timerId);
+  }, [filters.search]);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
     setError("");
-    fetchComplaints(token, { q, status, page, pageSize })
+    fetchComplaints(
+      token,
+      buildComplaintsQuery({ ...filters, page: currentPage })
+    )
       .then((res) => {
         if (active) setData(res);
       })
       .catch((err) => {
+        if (!active) return;
         if (err.message === "UNAUTHORIZED") {
           logout();
-        } else if (active) {
+        } else {
           setError(err.message);
         }
       })
@@ -53,46 +86,105 @@ export default function ComplaintsPage({ onSelectComplaint }) {
     return () => {
       active = false;
     };
-  }, [token, q, status, page, logout]);
+  }, [
+    token,
+    filters.debouncedSearch,
+    filters.status,
+    currentPage,
+    filters.sortBy,
+    filters.sortOrder,
+    logout,
+  ]);
 
-  const totalPages = Math.max(1, Math.ceil(data.total / pageSize));
+  useEffect(() => {
+    if (filters.page !== currentPage) {
+      dispatch({
+        type: "set-page",
+        value: currentPage,
+        totalPages,
+      });
+    }
+  }, [filters.page, currentPage, totalPages]);
 
   return (
     <div className="space-y-4">
-      {/* Search + Status Filter Bar */}
-      <div className="flex flex-col gap-3 rounded-xl border border-line bg-white p-4 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#111B21] sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative flex-1">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
+      <section
+        aria-label="Complaint filters"
+        className="grid grid-cols-1 gap-3 rounded-xl border border-line bg-white p-4 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#111B21] sm:grid-cols-2 xl:grid-cols-4"
+      >
+        <label className="relative sm:col-span-2 xl:col-span-1">
+          <span className="mb-1.5 block text-xs font-medium text-muted">
+            Search complaints
+          </span>
+          <Search className="pointer-events-none absolute bottom-2.5 left-3 h-4 w-4 text-muted" />
           <input
-            type="text"
-            value={q}
-            onChange={(e) => {
-              setQ(e.target.value);
-              setPage(1);
-            }}
-            placeholder="Search by complaint #, customer name, or phone..."
+            type="search"
+            value={filters.search}
+            onChange={(event) =>
+              dispatch({ type: "set-search", value: event.target.value })
+            }
+            placeholder="Complaint #, name, or phone"
             className="w-full rounded-lg border border-line bg-white py-2 pl-9 pr-3 text-sm text-ink outline-none transition duration-150 focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
           />
-        </div>
+        </label>
 
-        <select
-          value={status}
-          onChange={(e) => {
-            setStatus(e.target.value);
-            setPage(1);
-          }}
-          className="rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition duration-150 focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
-        >
-          <option value="">All Statuses</option>
-          <option value="SUBMITTED">Submitted</option>
-          <option value="UNDER_REVIEW">Under Review</option>
-          <option value="RESOLVED">Resolved</option>
-          <option value="REJECTED">Rejected</option>
-        </select>
-      </div>
+        <label>
+          <span className="mb-1.5 block text-xs font-medium text-muted">
+            Status
+          </span>
+          <select
+            value={filters.status}
+            onChange={(event) =>
+              dispatch({ type: "set-status", value: event.target.value })
+            }
+            className="w-full rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition duration-150 focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
+          >
+            <option value="">All statuses</option>
+            <option value="SUBMITTED">Submitted</option>
+            <option value="UNDER_REVIEW">Under Review</option>
+            <option value="RESOLVED">Resolved</option>
+            <option value="REJECTED">Rejected</option>
+          </select>
+        </label>
+
+        <label>
+          <span className="mb-1.5 block text-xs font-medium text-muted">
+            Sort by
+          </span>
+          <select
+            value={filters.sortBy}
+            onChange={(event) =>
+              dispatch({ type: "set-sort-by", value: event.target.value })
+            }
+            className="w-full rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition duration-150 focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
+          >
+            <option value="created_at">Created date</option>
+            <option value="complaint_number">Complaint number</option>
+          </select>
+        </label>
+
+        <label>
+          <span className="mb-1.5 block text-xs font-medium text-muted">
+            Sort order
+          </span>
+          <select
+            value={filters.sortOrder}
+            onChange={(event) =>
+              dispatch({ type: "set-sort-order", value: event.target.value })
+            }
+            className="w-full rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition duration-150 focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
+          >
+            <option value="desc">Descending</option>
+            <option value="asc">Ascending</option>
+          </select>
+        </label>
+      </section>
 
       {error && (
-        <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+        <div
+          role="alert"
+          className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+        >
           {error}
         </div>
       )}
@@ -100,28 +192,34 @@ export default function ComplaintsPage({ onSelectComplaint }) {
       {/* Table Card */}
       <div className="overflow-hidden rounded-xl border border-line bg-white shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#111B21]">
         <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-line text-left text-sm">
+          <table className="w-full min-w-[940px] table-fixed divide-y divide-line text-left text-sm">
+            <caption className="sr-only">Complaints</caption>
+            <colgroup>
+              <col style={{ width: "18%" }} />
+              <col style={{ width: "45%" }} />
+              <col style={{ width: "17%" }} />
+              <col style={{ width: "20%" }} />
+            </colgroup>
             <thead className="border-b border-line bg-[#DDF3E8] text-xs font-semibold uppercase tracking-wider text-wa-teal-dark dark:bg-[#182229] dark:text-wa-green">
               <tr>
-                <th className="px-4 py-3.5">Complaint #</th>
-                <th className="px-4 py-3.5">Customer</th>
-                <th className="px-4 py-3.5">Phone</th>
-                <th className="px-4 py-3.5">Status</th>
-                <th className="px-4 py-3.5">Created At</th>
+                <th scope="col" className="px-4 py-3.5">Complaint #</th>
+                <th scope="col" className="px-4 py-3.5">Customer</th>
+                <th scope="col" className="px-4 py-3.5">Status</th>
+                <th scope="col" className="px-4 py-3.5">Created At</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line bg-white dark:bg-[#111B21]">
               {loading ? (
                 Array.from({ length: 5 }).map((_, idx) => (
                   <tr key={idx} className="animate-pulse">
-                    <td className="px-4 py-3.5" colSpan={5}>
+                    <td className="px-4 py-3.5" colSpan={4}>
                       <div className="h-4 w-full rounded bg-gray-200 dark:bg-white/10" />
                     </td>
                   </tr>
                 ))
               ) : data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-12 text-center">
+                  <td colSpan={4} className="px-4 py-12 text-center">
                     <div className="flex flex-col items-center gap-2 text-muted">
                       <Inbox className="h-8 w-8" />
                       <p className="text-sm font-medium">No complaints found</p>
@@ -129,68 +227,97 @@ export default function ComplaintsPage({ onSelectComplaint }) {
                   </td>
                 </tr>
               ) : (
-                data.items.map((item) => (
-                  <tr
-                    key={item.id}
-                    onClick={() => onSelectComplaint(item.id)}
-                    className="cursor-pointer transition duration-150 hover:bg-[#E7F8EE] dark:hover:bg-[#1F2C33]"
-                  >
-                    <td className="whitespace-nowrap px-4 py-3.5 font-semibold text-wa-teal dark:text-wa-green">
-                      {item.complaint_number}
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3.5 text-body">
-                      <div className="flex items-center gap-2.5">
-                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-wa-teal text-xs font-semibold text-white">
-                          {getInitials(item.customer_name)}
-                        </span>
-                        <span>{item.customer_name}</span>
-                      </div>
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3.5 text-muted">
-                      {item.whatsapp_number}
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3.5">
-                      <span
-                        className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset ${
-                          STATUS_STYLES[item.status] ||
-                          "bg-gray-100 text-gray-800"
-                        }`}
-                      >
-                        {item.status.replace("_", " ")}
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3.5 text-muted">
-                      {new Date(item.created_at).toLocaleString()}
-                    </td>
-                  </tr>
-                ))
+                data.items.map((item) => {
+                  const { label: customerLabel, hasName } =
+                    resolveComplaintCustomerDisplay(item);
+                  const phoneLabel = formatWhatsAppPhoneNumber(
+                    item.whatsapp_number
+                  );
+
+                  return (
+                    <tr
+                      key={item.id}
+                      onClick={() => onSelectComplaint(item.id)}
+                      className="cursor-pointer transition duration-150 hover:bg-[#E7F8EE] dark:hover:bg-[#1F2C33]"
+                    >
+                      <td className="whitespace-nowrap px-4 py-3.5 font-semibold text-wa-teal dark:text-wa-green">
+                        {item.complaint_number}
+                      </td>
+                      <td className="px-4 py-3.5 text-body">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-wa-teal text-xs font-semibold text-white">
+                            {!hasName ? (
+                              <Phone className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              getInitials(customerLabel)
+                            )}
+                          </span>
+                          <div className="min-w-0">
+                            <span
+                              className="block truncate font-medium text-ink"
+                              title={customerLabel}
+                            >
+                              {customerLabel}
+                            </span>
+                            {hasName && (
+                              <span
+                                className="block truncate text-xs text-muted"
+                                title={phoneLabel}
+                              >
+                                {phoneLabel}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3.5">
+                        <ComplaintStatusBadge status={item.status} />
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3.5 text-muted">
+                        {new Date(item.created_at).toLocaleString()}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
 
         {/* Pagination */}
-        <div className="flex items-center justify-between border-t border-line px-5 py-3 text-sm text-muted">
+        <div className="flex flex-col gap-3 border-t border-line px-4 py-3 text-sm text-muted sm:flex-row sm:items-center sm:justify-between sm:px-5">
           <span>
-            Total: {data.total} complaint{data.total === 1 ? "" : "s"}
+            Total: {totalCount} complaint{totalCount === 1 ? "" : "s"}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between gap-2 sm:justify-end">
             <button
               type="button"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-body transition duration-150 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
+              disabled={currentPage <= 1}
+              onClick={() =>
+                dispatch({
+                  type: "set-page",
+                  value: currentPage - 1,
+                  totalPages,
+                })
+              }
+              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-body transition duration-150 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
             >
               Previous
             </button>
             <span className="text-xs font-medium text-ink">
-              Page {page} of {totalPages}
+              Page {currentPage} of {totalPages}
             </span>
             <button
               type="button"
-              disabled={page >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-body transition duration-150 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
+              disabled={currentPage >= totalPages}
+              onClick={() =>
+                dispatch({
+                  type: "set-page",
+                  value: currentPage + 1,
+                  totalPages,
+                })
+              }
+              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-body transition duration-150 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
             >
               Next
             </button>

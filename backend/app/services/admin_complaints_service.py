@@ -1,6 +1,7 @@
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
@@ -47,6 +48,8 @@ _ALLOWED_STATUS_TRANSITIONS = {
         ComplaintStatus.REJECTED,
     },
 }
+ComplaintSortField = Literal["created_at", "complaint_number"]
+ComplaintSortOrder = Literal["asc", "desc"]
 
 
 def _timeline_sort_key(
@@ -69,8 +72,10 @@ def list_complaints(
     status_filter: ComplaintStatus | None = None,
     page: int = 1,
     page_size: int = 10,
+    sort_by: ComplaintSortField = "created_at",
+    sort_order: ComplaintSortOrder = "desc",
 ) -> ComplaintListResponse:
-    """List complaints with optional search, status filter, and pagination."""
+    """List complaints with filtering, stable sorting, and pagination."""
     filters = [Complaint.status.in_(_VISIBLE_STATUSES)]
     if status_filter is not None:
         filters.append(Complaint.status == status_filter)
@@ -79,7 +84,7 @@ def list_complaints(
         filters.append(
             or_(
                 Complaint.complaint_number.ilike(pattern),
-                User.name.ilike(pattern),
+                User.whatsapp_profile_name.ilike(pattern),
                 User.whatsapp_number.ilike(pattern),
             )
         )
@@ -94,11 +99,21 @@ def list_complaints(
     )
 
     offset = (page - 1) * page_size
+    sort_columns = {
+        "created_at": Complaint.created_at,
+        "complaint_number": Complaint.complaint_number,
+    }
+    sort_column = sort_columns[sort_by]
+    primary_order = (
+        sort_column.asc()
+        if sort_order == "asc"
+        else sort_column.desc()
+    )
     rows = db.execute(
         select(Complaint, User)
         .join(User, Complaint.user_id == User.id)
         .where(*filters)
-        .order_by(Complaint.created_at.desc())
+        .order_by(primary_order, Complaint.id.asc())
         .offset(offset)
         .limit(page_size)
     ).all()
@@ -107,7 +122,8 @@ def list_complaints(
         ComplaintListItem(
             id=complaint.id,
             complaint_number=complaint.complaint_number or str(complaint.id),
-            customer_name=user.name or user.whatsapp_number,
+            customer_name=user.whatsapp_profile_name or user.whatsapp_number,
+            whatsapp_profile_name=user.whatsapp_profile_name,
             whatsapp_number=user.whatsapp_number,
             status=complaint.status,
             created_at=complaint.created_at,
@@ -248,7 +264,8 @@ def get_complaint_detail(
     return ComplaintDetailResponse(
         id=complaint.id,
         complaint_number=complaint.complaint_number or str(complaint.id),
-        customer_name=user.name or user.whatsapp_number,
+        customer_name=user.whatsapp_profile_name or user.whatsapp_number,
+        whatsapp_profile_name=user.whatsapp_profile_name,
         whatsapp_number=user.whatsapp_number,
         status=complaint.status,
         created_at=complaint.created_at,

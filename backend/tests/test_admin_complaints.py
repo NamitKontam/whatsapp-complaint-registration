@@ -73,7 +73,6 @@ def _create_media_admin(db_session, *, role=AdminRole.ADMIN):
 def _create_media_message(db_session, *, storage_key, mime_type):
     user = User(
         whatsapp_number=f"91{uuid4().int % 10**10:010d}",
-        name="Media Customer",
     )
     db_session.add(user)
     db_session.flush()
@@ -109,7 +108,10 @@ def _media_auth_headers(admin):
 
 
 def test_list_complaints_search_filter_and_pagination(db_session):
-    user = User(whatsapp_number="919876543210", name="Alice")
+    user = User(
+        whatsapp_number="919876543210",
+        whatsapp_profile_name="Alice WhatsApp",
+    )
     db_session.add(user)
     db_session.flush()
 
@@ -133,6 +135,15 @@ def test_list_complaints_search_filter_and_pagination(db_session):
     all_res = list_complaints(db_session, page=1, page_size=10)
     assert all_res.total == 2
     assert all_res.items[0].complaint_number == "CMP-2026-102"
+    assert all_res.items[0].customer_name == "Alice WhatsApp"
+    assert all_res.items[0].whatsapp_profile_name == "Alice WhatsApp"
+
+    profile_search = list_complaints(db_session, q="Alice WhatsApp")
+    assert profile_search.total == 2
+    assert all(item.customer_name == "Alice WhatsApp" for item in profile_search.items)
+
+    number_search = list_complaints(db_session, q="9876543210")
+    assert number_search.total == 2
 
     filtered = list_complaints(
         db_session,
@@ -143,8 +154,166 @@ def test_list_complaints_search_filter_and_pagination(db_session):
     assert filtered.items[0].complaint_number == "CMP-2026-101"
 
 
+def test_missing_profile_name_falls_back_to_whatsapp_number(db_session):
+    user = User(
+        whatsapp_number="919876543210",
+    )
+    db_session.add(user)
+    db_session.flush()
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number="CMP-PHONE-FALLBACK",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+
+    complaints = list_complaints(db_session)
+    detail = get_complaint_detail(db_session, complaint_id=complaint.id)
+
+    assert complaints.items[0].customer_name == user.whatsapp_number
+    assert detail.customer_name == user.whatsapp_number
+
+
+def test_list_complaints_sorts_before_pagination_with_stable_ties(db_session):
+    user = User(
+        whatsapp_number=f"91{uuid4().int % 10**10:010d}",
+    )
+    db_session.add(user)
+    db_session.flush()
+
+    suffix = uuid4().hex[:8]
+    older = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
+    newer = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    complaints = [
+        Complaint(
+            user_id=user.id,
+            complaint_number=f"CMP-C-{suffix}",
+            status=ComplaintStatus.SUBMITTED,
+            conversation_state=ConversationState.COMPLETED,
+            created_at=older,
+        ),
+        Complaint(
+            user_id=user.id,
+            complaint_number=f"CMP-A-{suffix}",
+            status=ComplaintStatus.SUBMITTED,
+            conversation_state=ConversationState.COMPLETED,
+            created_at=newer,
+        ),
+        Complaint(
+            user_id=user.id,
+            complaint_number=f"CMP-B-{suffix}",
+            status=ComplaintStatus.SUBMITTED,
+            conversation_state=ConversationState.COMPLETED,
+            created_at=newer,
+        ),
+    ]
+    db_session.add_all(complaints)
+    db_session.flush()
+
+    by_number = {
+        complaint.complaint_number[4]: complaint
+        for complaint in complaints
+    }
+    tied_ids = sorted(
+        (by_number["A"].id, by_number["B"].id),
+        key=str,
+    )
+
+    created_ascending = list_complaints(
+        db_session,
+        sort_by="created_at",
+        sort_order="asc",
+    )
+    assert [
+        item.complaint_number
+        for item in created_ascending.items
+    ] == [
+        f"CMP-C-{suffix}",
+        *[
+            by_number[letter].complaint_number
+            for complaint_id in tied_ids
+            for letter in ("A", "B")
+            if by_number[letter].id == complaint_id
+        ],
+    ]
+
+    created_descending = list_complaints(
+        db_session,
+        sort_by="created_at",
+        sort_order="desc",
+    )
+    assert [
+        item.complaint_number
+        for item in created_descending.items
+    ] == [
+        *[
+            by_number[letter].complaint_number
+            for complaint_id in tied_ids
+            for letter in ("A", "B")
+            if by_number[letter].id == complaint_id
+        ],
+        f"CMP-C-{suffix}",
+    ]
+
+    first_page = list_complaints(
+        db_session,
+        page=1,
+        page_size=2,
+        sort_by="complaint_number",
+        sort_order="asc",
+    )
+    second_page = list_complaints(
+        db_session,
+        page=2,
+        page_size=2,
+        sort_by="complaint_number",
+        sort_order="asc",
+    )
+    assert [item.complaint_number for item in first_page.items] == [
+        f"CMP-A-{suffix}",
+        f"CMP-B-{suffix}",
+    ]
+    assert [item.complaint_number for item in second_page.items] == [
+        f"CMP-C-{suffix}",
+    ]
+    assert first_page.total == second_page.total == 3
+
+
+def test_complaint_list_sort_query_only_accepts_supported_values(
+    admin_media_client,
+    db_session,
+):
+    client, _ = admin_media_client
+    admin = _create_media_admin(db_session)
+    headers = _media_auth_headers(admin)
+
+    for sort_by in ("created_at", "complaint_number"):
+        response = client.get(
+            "/api/admin/complaints",
+            params={"sort_by": sort_by, "sort_order": "asc"},
+            headers=headers,
+        )
+        assert response.status_code == 200
+
+    invalid = client.get(
+        "/api/admin/complaints",
+        params={"sort_by": "whatsapp_number"},
+        headers=headers,
+    )
+    assert invalid.status_code == 422
+
+    invalid_order = client.get(
+        "/api/admin/complaints",
+        params={"sort_order": "newest"},
+        headers=headers,
+    )
+    assert invalid_order.status_code == 422
+
+
 def test_get_complaint_detail_and_update_status(db_session):
-    user = User(whatsapp_number="919876543211", name="Bob")
+    user = User(whatsapp_number="919876543211")
     admin = Admin(
         name="Status Admin",
         email="status.admin@example.com",
@@ -192,7 +361,10 @@ def test_get_complaint_detail_and_update_status(db_session):
 def test_complaint_detail_api_serializes_existing_and_interactive_message_fields(
     db_session,
 ):
-    user = User(whatsapp_number="919876543219", name="Taylor")
+    user = User(
+        whatsapp_number="919876543219",
+        whatsapp_profile_name="Taylor WhatsApp",
+    )
     admin = Admin(
         name="Detail Admin",
         email="detail.admin@example.com",
@@ -260,6 +432,8 @@ def test_complaint_detail_api_serializes_existing_and_interactive_message_fields
         app.dependency_overrides.update(original_overrides)
 
     assert response.status_code == 200
+    assert response.json()["customer_name"] == "Taylor WhatsApp"
+    assert response.json()["whatsapp_profile_name"] == "Taylor WhatsApp"
     messages = response.json()["messages"]
     text_message = next(item for item in messages if item["text_content"])
     yes_reply = next(
@@ -309,7 +483,10 @@ def test_both_admin_roles_can_access_operational_complaint_endpoints(
 ):
     client, media_dir = admin_media_client
     admin = _create_media_admin(db_session, role=role)
-    user = User(whatsapp_number="919876543212", name="Operational Customer")
+    user = User(
+        whatsapp_number="919876543212",
+        whatsapp_profile_name="Operational WhatsApp",
+    )
     db_session.add(user)
     db_session.flush()
 
@@ -352,11 +529,23 @@ def test_both_admin_roles_can_access_operational_complaint_endpoints(
 
     assert dashboard.status_code == 200
     assert complaint_list.status_code == 200
-    assert any(
-        item["id"] == str(complaint.id)
+    list_item = next(
+        item
         for item in complaint_list.json()["items"]
+        if item["id"] == str(complaint.id)
     )
+    assert list_item["customer_name"] == "Operational WhatsApp"
+    assert list_item["whatsapp_profile_name"] == "Operational WhatsApp"
     assert detail.status_code == 200
+    assert detail.json()["customer_name"] == "Operational WhatsApp"
+    assert detail.json()["whatsapp_profile_name"] == "Operational WhatsApp"
+    recent_item = next(
+        item
+        for item in dashboard.json()["recent_complaints"]
+        if item["complaint_number"] == complaint.complaint_number
+    )
+    assert recent_item["customer_name"] == "Operational WhatsApp"
+    assert recent_item["whatsapp_profile_name"] == "Operational WhatsApp"
 
     status_update = client.patch(
         f"/api/admin/complaints/{complaint.id}/status",
@@ -544,7 +733,7 @@ def _create_timeline_event(
 
 
 def _create_timeline_subject(db_session):
-    user = User(whatsapp_number="919876543220", name="Timeline Customer")
+    user = User(whatsapp_number="919876543220")
     db_session.add(user)
     db_session.flush()
     complaint = Complaint(
@@ -805,7 +994,7 @@ def _create_status_history_subject(
     *,
     status=ComplaintStatus.SUBMITTED,
 ):
-    user = User(whatsapp_number="919876543212", name="Casey")
+    user = User(whatsapp_number="919876543212")
     first_admin = Admin(
         name="First Admin",
         email="first.admin@example.com",

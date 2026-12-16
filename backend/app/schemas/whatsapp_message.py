@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
+from typing import Any
 
 from pydantic import (
     BaseModel,
@@ -49,6 +50,7 @@ class IncomingWhatsAppMessage(BaseModel):
     message_type: MessageKind
 
     text_content: str | None = None
+    whatsapp_profile_name: str | None = Field(default=None, max_length=255)
 
     media_id: str | None = None
     media_mime_type: str | None = None
@@ -63,6 +65,17 @@ class IncomingWhatsAppMessage(BaseModel):
     interactive_reply: InteractiveReply | None = None
 
     raw_type: str | None = None
+
+    @field_validator("whatsapp_profile_name", mode="before")
+    @classmethod
+    def normalize_whatsapp_profile_name(
+        cls,
+        value: Any,
+    ) -> Any:
+        if not isinstance(value, str):
+            return value
+        value = value.strip()
+        return value or None
 
     @field_validator("timestamp")
     @classmethod

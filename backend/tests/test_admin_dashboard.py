@@ -8,7 +8,10 @@ from app.services.admin_dashboard_service import get_dashboard_summary
 
 
 def test_dashboard_summary_counts_and_recent_complaints(db_session):
-    user = User(whatsapp_number="919876543210", name="Example Customer")
+    user = User(
+        whatsapp_number="919876543210",
+        whatsapp_profile_name="Example WhatsApp",
+    )
     db_session.add(user)
     db_session.flush()
 
@@ -63,8 +66,59 @@ def test_dashboard_summary_counts_and_recent_complaints(db_session):
     assert summary.rejected == 1
     assert len(summary.recent_complaints) == 2
     assert summary.recent_complaints[0].complaint_number == "CMP-2026-004"
-    assert summary.recent_complaints[0].customer_name == "Example Customer"
+    assert summary.recent_complaints[0].customer_name == "Example WhatsApp"
+    assert (
+        summary.recent_complaints[0].whatsapp_profile_name
+        == "Example WhatsApp"
+    )
     assert summary.recent_complaints[0].status == ComplaintStatus.REJECTED
+
+
+def test_dashboard_uses_profile_name_as_customer_name(db_session):
+    user = User(
+        whatsapp_number="919876543210",
+        whatsapp_profile_name="WhatsApp Profile",
+    )
+    db_session.add(user)
+    db_session.flush()
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number="CMP-PROFILE-FALLBACK",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+
+    summary = get_dashboard_summary(db_session)
+
+    assert summary.recent_complaints[0].customer_name == "WhatsApp Profile"
+    assert (
+        summary.recent_complaints[0].whatsapp_profile_name
+        == "WhatsApp Profile"
+    )
+
+
+def test_dashboard_falls_back_to_whatsapp_number_without_profile_name(
+    db_session,
+):
+    user = User(
+        whatsapp_number="919876543210",
+    )
+    db_session.add(user)
+    db_session.flush()
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number="CMP-PHONE-FALLBACK",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+
+    summary = get_dashboard_summary(db_session)
+
+    assert summary.recent_complaints[0].customer_name == user.whatsapp_number
 
 
 def test_read_dashboard_summary_route(db_session):

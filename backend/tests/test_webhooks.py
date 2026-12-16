@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -99,6 +100,26 @@ def test_webhook_persists_inbound_event_before_ack_without_processing(
     assert db.scalar(select(Complaint)) is None
     assert db.scalar(select(ComplaintMessage)) is None
     assert db.scalar(select(OutboundWhatsAppMessage)) is None
+
+
+def test_webhook_persists_matched_profile_name_in_normalized_event(
+    webhook_client,
+):
+    client, db = webhook_client
+    payload = deepcopy(PAYLOAD)
+    value = payload["entry"][0]["changes"][0]["value"]
+    value["contacts"] = [
+        {
+            "wa_id": "+91 98765-43210",
+            "profile": {"name": "  Sam Example  "},
+        }
+    ]
+
+    response = send_webhook(client, payload)
+
+    assert response.status_code == 200
+    event = db.scalar(select(InboundWhatsAppEvent))
+    assert event.event_payload["whatsapp_profile_name"] == "Sam Example"
 
 
 def test_duplicate_webhook_is_acknowledged_without_duplicate_inbox_job(

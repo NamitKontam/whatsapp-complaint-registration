@@ -16,6 +16,8 @@ from app.schemas.admin_complaints import (
     ComplaintStatusUpdateResponse,
 )
 from app.services.admin_complaints_service import (
+    ComplaintSortField,
+    ComplaintSortOrder,
     get_complaint_detail,
     get_complaint_media_path,
     get_complaint_status_history,
@@ -35,16 +37,20 @@ def read_complaints(
     status: ComplaintStatus | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=50),
+    sort_by: ComplaintSortField = Query(default="created_at"),
+    sort_order: ComplaintSortOrder = Query(default="desc"),
     _: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> ComplaintListResponse:
-    """List complaints with search, status filter, and pagination."""
+    """List complaints with search, status filter, sorting, and pagination."""
     return list_complaints(
         db,
         q=q,
         status_filter=status,
         page=page,
         page_size=page_size,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
 
 

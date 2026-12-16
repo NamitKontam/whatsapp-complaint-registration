@@ -95,6 +95,96 @@ def test_parse_valid_text_message():
     assert msg_dict["text_content"] == "There is water leakage near my house."
 
 
+def test_contact_profile_names_match_messages_by_normalized_sender():
+    messages = [
+        {
+            "from": "919876543210",
+            "id": "wamid.profile-alice",
+            "timestamp": "1732345678",
+            "type": "text",
+            "text": {"body": "Alice message"},
+        },
+        {
+            "from": "919876543211",
+            "id": "wamid.profile-bob",
+            "timestamp": "1732345679",
+            "type": "text",
+            "text": {"body": "Bob message"},
+        },
+    ]
+    payload = _build_meta_payload(messages=messages)
+    value = payload["entry"][0]["changes"][0]["value"]
+    value["contacts"] = [
+        {
+            "wa_id": "+91 98765-43211",
+            "profile": {"name": "  Bob Example  "},
+        },
+        {
+            "wa_id": "+91 98765-43210",
+            "profile": {"name": " Alice Example "},
+        },
+    ]
+
+    parsed = parse_webhook_payload(payload)
+
+    assert [
+        message.whatsapp_profile_name
+        for message in parsed.messages
+    ] == ["Alice Example", "Bob Example"]
+    assert (
+        parsed.messages[0].model_dump(mode="json")["whatsapp_profile_name"]
+        == "Alice Example"
+    )
+
+
+def test_missing_or_unmatched_contact_profiles_remain_optional():
+    raw_message = {
+        "from": "919876543210",
+        "id": "wamid.profile-missing",
+        "timestamp": "1732345678",
+        "type": "text",
+        "text": {"body": "Profile may be absent"},
+    }
+
+    no_contacts = parse_webhook_payload(
+        _build_meta_payload(messages=[raw_message])
+    )
+    assert no_contacts.messages[0].whatsapp_profile_name is None
+
+    payload = _build_meta_payload(messages=[raw_message])
+    payload["entry"][0]["changes"][0]["value"]["contacts"] = [
+        {"wa_id": "919876543210"},
+        {"wa_id": "919876543210", "profile": {"name": "   "}},
+        {"wa_id": "919876543210", "profile": {"name": "x" * 256}},
+        {
+            "wa_id": "919876543211",
+            "profile": {"name": "A different contact"},
+        },
+    ]
+    parsed = parse_webhook_payload(payload)
+    assert parsed.messages[0].whatsapp_profile_name is None
+
+    legacy_event_payload = parsed.messages[0].model_dump(mode="json")
+    legacy_event_payload.pop("whatsapp_profile_name")
+    legacy_message = IncomingWhatsAppMessage.model_validate(
+        legacy_event_payload
+    )
+    assert legacy_message.whatsapp_profile_name is None
+
+
+def test_whatsapp_profile_name_model_trims_blank_values_to_none():
+    message = IncomingWhatsAppMessage(
+        whatsapp_number="919876543210",
+        whatsapp_message_id="wamid.profile-model",
+        timestamp=datetime(2026, 12, 15, tzinfo=UTC),
+        message_type=MessageKind.TEXT,
+        text_content="Profile model test",
+        whatsapp_profile_name="   ",
+    )
+
+    assert message.whatsapp_profile_name is None
+
+
 # ==========================================
 # 2. Valid Image Message Tests (With Caption)
 # ==========================================

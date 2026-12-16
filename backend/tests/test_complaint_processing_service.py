@@ -339,6 +339,110 @@ def test_unsupported_message_without_draft_uses_unlinked_outbox(db_session):
     assert db_session.query(Complaint).count() == 0
 
 
+def test_new_user_receives_whatsapp_profile_name(db_session):
+    result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            MessageKind.TEXT,
+            text_content="Streetlight is not working.",
+            whatsapp_message_id="wamid.profile-new-user",
+            whatsapp_profile_name="  WhatsApp Profile  ",
+        ),
+    )
+
+    user = db_session.get(User, result.user.id)
+    assert user is not None
+    assert user.whatsapp_profile_name == "WhatsApp Profile"
+
+
+def test_existing_user_profile_is_updated_without_changing_other_users(db_session):
+    sender = "919876543210"
+    other_sender = "919876543211"
+    user = get_or_create_user(db_session, sender)
+    user.whatsapp_profile_name = "Previous Profile"
+    other_user = get_or_create_user(db_session, other_sender)
+    other_user.whatsapp_profile_name = "Other Profile"
+    db_session.flush()
+
+    result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            MessageKind.TEXT,
+            whatsapp_number=sender,
+            whatsapp_message_id="wamid.profile-update",
+            text_content="A new complaint detail.",
+            whatsapp_profile_name=" Updated Profile ",
+        ),
+    )
+
+    db_session.refresh(user)
+    db_session.refresh(other_user)
+    assert result.user.id == user.id
+    assert user.whatsapp_profile_name == "Updated Profile"
+    assert other_user.whatsapp_profile_name == "Other Profile"
+
+
+@pytest.mark.parametrize("profile_name", [None, "", "   "])
+def test_missing_or_blank_profile_does_not_clear_existing_profile(
+    db_session,
+    profile_name,
+):
+    user = get_or_create_user(db_session, "919876543210")
+    user.whatsapp_profile_name = "Stored Profile"
+    db_session.flush()
+
+    result = process_incoming_message(
+        db=db_session,
+        message=create_incoming_message(
+            MessageKind.TEXT,
+            text_content="Another complaint detail.",
+            whatsapp_message_id=f"wamid.profile-empty-{uuid.uuid4()}",
+            whatsapp_profile_name=profile_name,
+        ),
+    )
+
+    db_session.refresh(user)
+    assert result.user.id == user.id
+    assert user.whatsapp_profile_name == "Stored Profile"
+
+
+def test_worker_accepts_legacy_event_without_profile_name(db_session):
+    message = create_incoming_message(
+        MessageKind.TEXT,
+        text_content="Legacy persisted message.",
+        whatsapp_message_id="wamid.legacy-profile-event",
+    )
+    event = _create_inbound_event(db_session, message)
+    event.event_payload.pop("whatsapp_profile_name", None)
+    db_session.flush()
+
+    result, completed_event = _process_inbound_event_with_result(
+        db=db_session,
+        event=event,
+    )
+
+    assert completed_event.status == InboundEventStatus.COMPLETED
+    assert result.user.whatsapp_profile_name is None
+
+
+def test_worker_processes_profile_name_from_persisted_event(db_session):
+    message = create_incoming_message(
+        MessageKind.TEXT,
+        text_content="Profile event message.",
+        whatsapp_message_id="wamid.profile-worker-event",
+        whatsapp_profile_name="Worker Profile",
+    )
+    event = _create_inbound_event(db_session, message)
+
+    result, completed_event = _process_inbound_event_with_result(
+        db=db_session,
+        event=event,
+    )
+
+    assert completed_event.status == InboundEventStatus.COMPLETED
+    assert result.user.whatsapp_profile_name == "Worker Profile"
+
+
 def test_unsupported_message_does_not_create_replacement_for_expired_draft(
     db_session,
 ):

@@ -1,23 +1,26 @@
 import { useState } from "react";
+import { Phone } from "lucide-react";
+import ComplaintStatusBadge from "./ComplaintStatusBadge";
+import { isWhatsAppPhoneNumber } from "../utils/phoneDisplay";
 
 const PAGE_SIZE = 5;
-
-const STATUS_STYLES = {
-  SUBMITTED:
-    "bg-amber-100 text-amber-800 ring-amber-600/20 dark:bg-amber-900/40 dark:text-amber-300 dark:ring-amber-500/30",
-  UNDER_REVIEW:
-    "bg-blue-100 text-blue-800 ring-blue-600/20 dark:bg-blue-900/40 dark:text-blue-300 dark:ring-blue-500/30",
-  RESOLVED:
-    "bg-green-100 text-green-800 ring-green-600/20 dark:bg-green-900/40 dark:text-green-300 dark:ring-green-500/30",
-  REJECTED:
-    "bg-red-100 text-red-800 ring-red-600/20 dark:bg-red-900/40 dark:text-red-300 dark:ring-red-500/30",
-};
 
 function getInitials(name) {
   if (!name) return "?";
   const parts = String(name).trim().split(/\s+/);
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+export function resolveRecentComplaintCustomerDisplay(item) {
+  const customerName =
+    typeof item.customer_name === "string" ? item.customer_name.trim() : "";
+  const customerIsPhone = isWhatsAppPhoneNumber(customerName);
+
+  return {
+    label: customerName,
+    hasName: Boolean(customerName) && !customerIsPhone,
+  };
 }
 
 export default function RecentComplaints({ complaints, onViewAll }) {
@@ -39,20 +42,27 @@ export default function RecentComplaints({ complaints, onViewAll }) {
         <button
           type="button"
           onClick={onViewAll}
-          className="text-sm font-medium text-wa-teal transition duration-150 hover:text-wa-teal-dark dark:text-wa-green dark:hover:text-emerald-300"
+          className="rounded px-1 text-sm font-medium text-wa-teal transition duration-150 hover:text-wa-teal-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal dark:text-wa-green dark:hover:text-emerald-300"
         >
           View all
         </button>
       </div>
 
       <div className="overflow-x-auto">
-        <table className="min-w-full divide-y divide-line text-left text-sm">
+        <table className="w-full min-w-[760px] table-fixed divide-y divide-line text-left text-sm">
+          <caption className="sr-only">Recent complaints</caption>
+          <colgroup>
+            <col style={{ width: "22%" }} />
+            <col style={{ width: "34%" }} />
+            <col style={{ width: "20%" }} />
+            <col style={{ width: "24%" }} />
+          </colgroup>
           <thead className="border-b border-line bg-[#DDF3E8] text-xs font-semibold uppercase tracking-wider text-wa-teal-dark dark:bg-[#182229] dark:text-wa-green">
             <tr>
-              <th className="px-4 py-3.5">Complaint #</th>
-              <th className="px-4 py-3.5">Customer</th>
-              <th className="px-4 py-3.5">Status</th>
-              <th className="px-4 py-3.5">Created At</th>
+              <th scope="col" className="px-4 py-3.5">Complaint #</th>
+              <th scope="col" className="px-4 py-3.5">Customer</th>
+              <th scope="col" className="px-4 py-3.5">Status</th>
+              <th scope="col" className="px-4 py-3.5">Created At</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-line bg-white dark:bg-[#111B21]">
@@ -66,55 +76,66 @@ export default function RecentComplaints({ complaints, onViewAll }) {
                 </td>
               </tr>
             ) : (
-              paginatedComplaints.map((item) => (
-                <tr
-                  key={item.complaint_number}
-                  className="transition duration-150 hover:bg-[#E7F8EE] dark:hover:bg-[#1F2C33]"
-                >
-                  <td className="whitespace-nowrap px-4 py-3.5 font-semibold text-wa-teal dark:text-wa-green">
-                    {item.complaint_number}
-                  </td>
-                  <td className="whitespace-nowrap px-4 py-3.5 text-body">
-                    <div className="flex items-center gap-2.5">
-                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-wa-teal text-xs font-semibold text-white">
-                        {getInitials(item.customer_name)}
-                      </span>
-                      <span>{item.customer_name}</span>
-                    </div>
-                  </td>
-                  <td className="whitespace-nowrap px-4 py-3.5">
-                    <span
-                      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset ${
-                        STATUS_STYLES[item.status] ||
-                        "bg-gray-100 text-gray-800 ring-gray-600/20"
-                      }`}
-                    >
-                      {item.status.replace("_", " ")}
-                    </span>
-                  </td>
-                  <td className="whitespace-nowrap px-4 py-3.5 text-muted">
-                    {new Date(item.created_at).toLocaleString()}
-                  </td>
-                </tr>
-              ))
+              paginatedComplaints.map((item) => {
+                const {
+                  label: customerLabel,
+                  hasName,
+                } = resolveRecentComplaintCustomerDisplay(item);
+
+                return (
+                  <tr
+                    key={item.complaint_number}
+                    className="transition duration-150 hover:bg-[#E7F8EE] dark:hover:bg-[#1F2C33]"
+                  >
+                    <td className="whitespace-nowrap px-4 py-3.5 font-semibold text-wa-teal dark:text-wa-green">
+                      {item.complaint_number}
+                    </td>
+                    <td className="px-4 py-3.5 text-body">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-wa-teal text-xs font-semibold text-white">
+                          {!hasName ? (
+                            <Phone className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            getInitials(customerLabel)
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <span
+                            className="block truncate"
+                            title={customerLabel}
+                          >
+                            {customerLabel}
+                          </span>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3.5">
+                      <ComplaintStatusBadge status={item.status} />
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3.5 text-muted">
+                      {new Date(item.created_at).toLocaleString()}
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
       </div>
 
       {complaints.length > 0 && (
-        <div className="flex items-center justify-between border-t border-line px-5 py-3 text-sm text-muted">
+        <div className="flex flex-col gap-3 border-t border-line px-4 py-3 text-sm text-muted sm:flex-row sm:items-center sm:justify-between sm:px-5">
           <span>
             Showing {startIndex + 1}–
             {Math.min(startIndex + PAGE_SIZE, complaints.length)} of{" "}
             {complaints.length}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between gap-2 sm:justify-end">
             <button
               type="button"
               disabled={currentPage === 1}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-body transition duration-150 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
+              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-body transition duration-150 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
             >
               Previous
             </button>
@@ -125,7 +146,7 @@ export default function RecentComplaints({ complaints, onViewAll }) {
               type="button"
               disabled={currentPage === totalPages}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-body transition duration-150 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
+              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-body transition duration-150 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
             >
               Next
             </button>

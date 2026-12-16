@@ -14,6 +14,7 @@ class ComplaintListItem(BaseModel):
     id: uuid.UUID
     complaint_number: str
     customer_name: str
+    whatsapp_profile_name: str | None = None
     whatsapp_number: str
     status: ComplaintStatus
     created_at: datetime
@@ -79,6 +80,7 @@ class ComplaintDetailResponse(BaseModel):
     id: uuid.UUID
     complaint_number: str
     customer_name: str
+    whatsapp_profile_name: str | None = None
     whatsapp_number: str
     status: ComplaintStatus
     created_at: datetime

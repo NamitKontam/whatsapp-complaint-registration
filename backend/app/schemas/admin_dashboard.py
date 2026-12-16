@@ -8,6 +8,7 @@ from app.models.complaint import ComplaintStatus
 class RecentComplaintItem(BaseModel):
     complaint_number: str
     customer_name: str
+    whatsapp_profile_name: str | None = None
     status: ComplaintStatus
     created_at: datetime
 

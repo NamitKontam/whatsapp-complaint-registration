@@ -158,10 +158,22 @@ export function fetchAdminActivity(
   );
 }
 
-export function fetchComplaints(token, { q = "", status = "", page = 1, pageSize = 10 } = {}) {
+export function fetchComplaints(
+  token,
+  {
+    q = "",
+    status = "",
+    page = 1,
+    pageSize = 10,
+    sortBy = "created_at",
+    sortOrder = "desc",
+  } = {}
+) {
   const params = new URLSearchParams({
     page: String(page),
     page_size: String(pageSize),
+    sort_by: sortBy,
+    sort_order: sortOrder,
   });
   if (q.trim()) params.set("q", q.trim());
   if (status) params.set("status", status);

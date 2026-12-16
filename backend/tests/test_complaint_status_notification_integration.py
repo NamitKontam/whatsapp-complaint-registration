@@ -45,7 +45,7 @@ def _create_status_subject(db_session, *, recipient=None):
     if recipient is None:
         recipient = f"+919{uuid4().int % 10**9:09d}"
 
-    user = User(whatsapp_number=recipient, name="Status Notification Customer")
+    user = User(whatsapp_number=recipient)
     admin = Admin(
         name="Status Notification Admin",
         email=f"status-admin-{uuid4().hex}@example.com",

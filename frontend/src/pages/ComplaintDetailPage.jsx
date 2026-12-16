@@ -20,6 +20,18 @@ import {
   formatLocationCoordinate,
   getLocationDisplayLabel,
 } from "../utils/locationDisplay.js";
+import { formatWhatsAppPhoneNumber } from "../utils/phoneDisplay.js";
+
+export function ComplaintCustomerIdentity({ customerName, whatsappNumber }) {
+  return (
+    <p className="text-sm text-muted">
+      <span>{customerName}</span>
+      {customerName !== whatsappNumber && (
+        <span> • {formatWhatsAppPhoneNumber(whatsappNumber)}</span>
+      )}
+    </p>
+  );
+}
 
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout } = useAuth();
@@ -100,9 +112,10 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
             <h2 className="text-lg font-semibold text-ink">
               {detail.complaint_number}
             </h2>
-            <p className="text-sm text-muted">
-              {detail.customer_name} • {detail.whatsapp_number}
-            </p>
+            <ComplaintCustomerIdentity
+              customerName={detail.customer_name}
+              whatsappNumber={detail.whatsapp_number}
+            />
           </div>
         </div>
 
