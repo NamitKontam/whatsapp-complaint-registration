@@ -7,6 +7,7 @@ import RecentComplaints from "../components/RecentComplaints";
 import ComplaintsPage from "./ComplaintsPage";
 import ComplaintDetailPage from "./ComplaintDetailPage";
 import AdminManagementPage from "./AdminManagementPage";
+import AdminActivityLogPage from "./AdminActivityLogPage";
 import { useAuth } from "../context/AuthContext";
 import { fetchDashboardSummary } from "../services/adminApi";
 import {
@@ -137,7 +138,7 @@ export default function DashboardPage() {
         <main className="min-w-0 flex-1 space-y-6 p-4 sm:p-6 lg:p-8">
           {accessDenied && currentView === "dashboard" ? (
             <AccessDeniedPage message={error} />
-          ) : isSuperadminPage && admin?.role !== "SUPER_ADMIN" ? (
+          ) : isSuperadminPage && !hasSuperadminPageAccess(admin?.role) ? (
             <AccessDeniedPage message="This page is available to Superadmins only." />
           ) : currentView === "complaint-detail" ? (
             <ComplaintDetailPage
@@ -151,10 +152,7 @@ export default function DashboardPage() {
           ) : currentView === "admin-management" ? (
             <AdminManagementPage />
           ) : currentView === "admin-activity" ? (
-            <ComingSoonPage
-              title="Activity Log"
-              description="Admin activity history is coming in a subsequent update."
-            />
+            <AdminActivityLogPage />
           ) : (
             <>
               {error && (
@@ -192,18 +190,8 @@ export default function DashboardPage() {
   );
 }
 
-function ComingSoonPage({ title, description }) {
-  return (
-    <section
-      aria-labelledby="coming-soon-title"
-      className="rounded-2xl border border-line bg-white p-6 shadow-sm dark:bg-[#111B21] sm:p-8"
-    >
-      <h2 id="coming-soon-title" className="text-lg font-semibold text-ink">
-        {title}
-      </h2>
-      <p className="mt-2 text-sm text-muted">{description}</p>
-    </section>
-  );
+export function hasSuperadminPageAccess(role) {
+  return role === "SUPER_ADMIN";
 }
 
 function AccessDeniedPage({ message }) {
