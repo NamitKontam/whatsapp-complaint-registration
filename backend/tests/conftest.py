@@ -2,109 +2,127 @@ import os
 import sys
 
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import ArgumentError
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-
-
-def _configured_test_database_url() -> tuple[str, URL]:
-    value = get_settings().test_database_url
-    if not value:
-        raise RuntimeError("TEST_DATABASE_URL is not configured")
-
-    try:
-        url = make_url(value)
-    except ArgumentError:
-        raise RuntimeError("TEST_DATABASE_URL is invalid") from None
-
-    if url.database != "complaints_test_db":
-        raise RuntimeError("TEST_DATABASE_URL must target complaints_test_db")
-
-    return value, url
-
+from database_test_support import (
+    configured_test_database_url,
+    dispose_verified_engine,
+    isolated_test_database_configuration,
+    transactional_database_session,
+    verify_application_session_database,
+    verify_engine_database,
+)
 
 if "app.db.session" in sys.modules:
     raise RuntimeError(
         "Application database session loaded before test database isolation"
     )
 
-_test_database_url, _ = _configured_test_database_url()
-os.environ["DATABASE_URL"] = _test_database_url
-get_settings.cache_clear()
+_configuration_context = None
+_test_database_url = None
+_test_url = None
+_development_database_urls = ()
+_verified_application_engine = None
+
+
+def pytest_configure(config):
+    global _configuration_context
+    global _development_database_urls
+    global _test_database_url
+    global _test_url
+
+    configuration_context = isolated_test_database_configuration(get_settings)
+    test_database_url, test_url, development_database_urls = (
+        configuration_context.__enter__()
+    )
+    _configuration_context = configuration_context
+    _test_database_url = test_database_url
+    _test_url = test_url
+    _development_database_urls = development_database_urls
+
+
+def _dispose_isolated_application_engine():
+    if _verified_application_engine is not None and _test_url is not None:
+        dispose_verified_engine(_verified_application_engine, _test_url)
+
+
+def pytest_unconfigure(config):
+    global _configuration_context
+    global _development_database_urls
+    global _test_database_url
+    global _test_url
+    global _verified_application_engine
+
+    configuration_context = _configuration_context
+    try:
+        _dispose_isolated_application_engine()
+    finally:
+        try:
+            if configuration_context is not None:
+                configuration_context.__exit__(None, None, None)
+        finally:
+            _configuration_context = None
+            _development_database_urls = ()
+            _test_database_url = None
+            _test_url = None
+            _verified_application_engine = None
 
 
 @pytest.fixture(scope="session")
 def test_engine():
-    """Create an engine connected exclusively to the test database."""
+    global _verified_application_engine
 
-    test_database_url, test_url = _configured_test_database_url()
+    """Create an engine connected exclusively to the selected test database."""
+
+    if _test_database_url is None or _test_url is None:
+        raise RuntimeError("Test database isolation was not configured")
+
+    test_database_url, test_url = configured_test_database_url(
+        get_settings(),
+        development_database_urls=_development_database_urls,
+        environment=os.environ,
+    )
+    if test_database_url != _test_database_url or test_url != _test_url:
+        raise RuntimeError("Test database configuration changed during the run")
 
     engine = create_engine(
         test_database_url,
         pool_pre_ping=True,
     )
+    try:
+        verify_engine_database(engine, test_url.database)
 
-    # Never run automated tests against a database other than the test DB.
-    with engine.connect() as connection:
-        database_name = connection.scalar(
-            text("SELECT current_database()")
+        from app.db.session import SessionLocal
+        from app.db.session import engine as application_engine
+
+        if application_engine.url != test_url:
+            raise RuntimeError(
+                "Application database engine is not configured "
+                "with TEST_DATABASE_URL"
+            )
+
+        if SessionLocal.kw.get("bind") is not application_engine:
+            raise RuntimeError(
+                "Application SessionLocal is not bound to the "
+                "test database engine"
+            )
+
+        verify_application_session_database(
+            SessionLocal,
+            test_url.database,
         )
+        _verified_application_engine = application_engine
 
-    if database_name != "complaints_test_db":
+        yield engine
+    finally:
         engine.dispose()
-        raise RuntimeError(
-            f"Expected complaints_test_db, connected to {database_name}"
-        )
-
-    from app.db.session import SessionLocal
-    from app.db.session import engine as application_engine
-
-    if application_engine.url != test_url:
-        engine.dispose()
-        raise RuntimeError(
-            "Application database engine is not configured with TEST_DATABASE_URL"
-        )
-
-    if SessionLocal.kw.get("bind") is not application_engine:
-        engine.dispose()
-        raise RuntimeError(
-            "Application SessionLocal is not bound to the test database engine"
-        )
-
-    with SessionLocal() as application_session:
-        application_database_name = application_session.scalar(
-            text("SELECT current_database()")
-        )
-
-    if application_database_name != "complaints_test_db":
-        engine.dispose()
-        raise RuntimeError(
-            "Application SessionLocal did not connect to complaints_test_db"
-        )
-
-    yield engine
-
-    engine.dispose()
 
 
 @pytest.fixture
 def db_session(test_engine):
     """Provide a test session whose changes are rolled back afterward."""
 
-    connection = test_engine.connect()
-    transaction = connection.begin()
-
-    session = Session(
-        bind=connection,
-        join_transaction_mode="create_savepoint",
-    )
-
-    try:
+    with transactional_database_session(test_engine, Session) as session:
         yield session
-    finally:
-        session.close()
-        transaction.rollback()
-        connection.close()
