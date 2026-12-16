@@ -70,6 +70,7 @@ def _create_admin(
     email=None,
     role=AdminRole.ADMIN,
     is_active=True,
+    token_version=0,
     admin_id=None,
     created_at=None,
 ):
@@ -80,6 +81,7 @@ def _create_admin(
         "password_hash": "secret-test-hash",
         "role": role,
         "is_active": is_active,
+        "token_version": token_version,
     }
     if created_at is not None:
         admin_values["created_at"] = created_at
@@ -92,7 +94,9 @@ def _create_admin(
 
 def _auth_headers(admin):
     return {
-        "Authorization": f"Bearer {create_access_token(str(admin.id))}",
+        "Authorization": (
+            f"Bearer {create_access_token(str(admin.id), admin.token_version)}"
+        ),
     }
 
 
@@ -617,6 +621,7 @@ def test_superadmin_creates_admin_with_default_role_and_safe_audit(
         select(Admin).where(Admin.email == "new.admin@example.com")
     )
     assert created is not None
+    assert created.token_version == 0
     assert created.password_hash != password
     assert verify_password(password, created.password_hash)
 
@@ -1141,10 +1146,15 @@ def test_superadmin_cannot_deactivate_themselves(
 
 
 @pytest.mark.parametrize(
-    ("current_value", "requested_value", "expected_action"),
+    (
+        "current_value",
+        "requested_value",
+        "expected_action",
+        "expected_token_version",
+    ),
     [
-        (False, True, AdminActivityAction.ACTIVATED),
-        (True, False, AdminActivityAction.DEACTIVATED),
+        (False, True, AdminActivityAction.ACTIVATED, 7),
+        (True, False, AdminActivityAction.DEACTIVATED, 8),
     ],
 )
 def test_admin_activation_changes_record_safe_audit(
@@ -1153,12 +1163,14 @@ def test_admin_activation_changes_record_safe_audit(
     current_value,
     requested_value,
     expected_action,
+    expected_token_version,
 ):
     actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
     target = _create_admin(
         db_session,
         role=AdminRole.ADMIN,
         is_active=current_value,
+        token_version=7,
     )
 
     response = admin_management_client.patch(
@@ -1169,6 +1181,7 @@ def test_admin_activation_changes_record_safe_audit(
 
     assert response.status_code == 200
     assert response.json()["is_active"] is requested_value
+    assert target.token_version == expected_token_version
     activity = _activity_for_target(db_session, target.id)
     assert activity.actor_admin_id == actor.id
     assert activity.action is expected_action
@@ -1196,6 +1209,57 @@ def test_superadmin_can_deactivate_another_superadmin_when_one_remains(
     assert activity.action is AdminActivityAction.DEACTIVATED
     assert activity.before_values == {"is_active": True}
     assert activity.after_values == {"is_active": False}
+
+
+def test_deactivation_invalidates_old_token_after_reactivation(
+    admin_management_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    target = _create_admin(
+        db_session,
+        role=AdminRole.SUPER_ADMIN,
+        token_version=5,
+    )
+    old_token = create_access_token(str(target.id), target.token_version)
+    old_headers = {"Authorization": f"Bearer {old_token}"}
+
+    assert admin_management_client.get(
+        "/api/admin/management",
+        headers=old_headers,
+    ).status_code == 200
+
+    deactivation = admin_management_client.patch(
+        f"/api/admin/management/{target.id}/activation",
+        headers=_auth_headers(actor),
+        json={"is_active": False},
+    )
+
+    assert deactivation.status_code == 200
+    assert target.token_version == 6
+    assert admin_management_client.get(
+        "/api/admin/management",
+        headers=old_headers,
+    ).status_code == 401
+
+    activation = admin_management_client.patch(
+        f"/api/admin/management/{target.id}/activation",
+        headers=_auth_headers(actor),
+        json={"is_active": True},
+    )
+
+    assert activation.status_code == 200
+    assert target.token_version == 6
+    assert admin_management_client.get(
+        "/api/admin/management",
+        headers=old_headers,
+    ).status_code == 401
+
+    new_token = create_access_token(str(target.id), target.token_version)
+    assert admin_management_client.get(
+        "/api/admin/management",
+        headers={"Authorization": f"Bearer {new_token}"},
+    ).status_code == 200
 
 
 @pytest.mark.parametrize(
@@ -1273,6 +1337,12 @@ def test_last_active_superadmin_cannot_be_demoted_or_deactivated(
             True,
             {"is_active": True},
         ),
+        (
+            "activation",
+            AdminRole.ADMIN,
+            False,
+            {"is_active": False},
+        ),
     ],
 )
 def test_role_and_activation_noops_do_not_create_audit_records(
@@ -1288,6 +1358,7 @@ def test_role_and_activation_noops_do_not_create_audit_records(
         db_session,
         role=target_role,
         is_active=target_active,
+        token_version=9,
     )
 
     response = _mutation_request(
@@ -1299,6 +1370,7 @@ def test_role_and_activation_noops_do_not_create_audit_records(
     )
 
     assert response.status_code == 200
+    assert target.token_version == 9
     assert db_session.scalar(
         select(func.count(AdminActivityLog.id)).where(
             AdminActivityLog.target_admin_id == target.id
@@ -1357,6 +1429,7 @@ def test_role_and_activation_changes_roll_back_when_audit_insert_fails(
         db_session,
         role=target_role,
         is_active=target_active,
+        token_version=10,
     )
     db_session.commit()
 
@@ -1381,6 +1454,7 @@ def test_role_and_activation_changes_roll_back_when_audit_insert_fails(
     )
     assert unchanged.role is target_role
     assert unchanged.is_active is target_active
+    assert unchanged.token_version == 10
     assert db_session.scalar(
         select(func.count(AdminActivityLog.id)).where(
             AdminActivityLog.target_admin_id == target.id
@@ -1417,6 +1491,7 @@ def test_role_and_activation_changes_roll_back_when_commit_fails(
         db_session,
         role=target_role,
         is_active=target_active,
+        token_version=10,
     )
     db_session.commit()
 
@@ -1445,6 +1520,7 @@ def test_role_and_activation_changes_roll_back_when_commit_fails(
     )
     assert unchanged.role is target_role
     assert unchanged.is_active is target_active
+    assert unchanged.token_version == 10
     assert db_session.scalar(
         select(func.count(AdminActivityLog.id)).where(
             AdminActivityLog.target_admin_id == target.id

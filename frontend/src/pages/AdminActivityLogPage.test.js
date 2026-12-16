@@ -423,7 +423,7 @@ test("activity details include only allowlisted before and after values", () => 
       before: "old@example.com",
       after: "new@example.com",
     },
-    { key: "role", label: "Role", before: "Admin", after: "Superadmin" },
+    { key: "role", label: "Role", before: "Admin", after: "Super Admin" },
     {
       key: "is_active",
       label: "Account status",
@@ -503,7 +503,7 @@ test("activity content renders loading, error, empty, and populated states", () 
   assert.match(populatedMarkup, /Alex Actor/);
   assert.match(populatedMarkup, /Taylor Target/);
   assert.match(populatedMarkup, /Role:/);
-  assert.match(populatedMarkup, /Admin.*Superadmin/);
+  assert.match(populatedMarkup, /Admin.*Super Admin/);
   assert.match(
     populatedMarkup,
     new RegExp(formatAdminActivityTimestamp(populatedItem.created_at))

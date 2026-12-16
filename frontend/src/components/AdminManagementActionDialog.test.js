@@ -402,7 +402,7 @@ test("pending button state is accessible and duplicate submissions stay blocked"
   assert.deepEqual(getAdminManagementActionButtonState(action, false), {
     disabled: false,
     busy: false,
-    label: "Change role to Superadmin",
+    label: "Change role to Super Admin",
   });
 });
 
@@ -470,7 +470,7 @@ test("permission, missing-account, and conflict errors are explained", () => {
       },
       { type: "role" }
     ),
-    "At least one active Superadmin must remain"
+    "At least one active Super Admin must remain"
   );
 });
 
@@ -492,7 +492,7 @@ test("failed updates retain backend details and release the submission lock", as
   assert.equal(submissionLock.current, false);
   assert.equal(
     getAdminManagementActionErrorMessage(result.error, { type: "role" }),
-    "At least one active Superadmin must remain"
+    "At least one active Super Admin must remain"
   );
   assert.equal(
     getAdminManagementActionErrorMessage(
@@ -523,9 +523,9 @@ test("role and deactivation confirmations expose accessible details", () => {
     /aria-describedby="admin-management-action-description"/
   );
   assert.match(roleMarkup, /Alex Admin&#x27;s role\?/);
-  assert.match(roleMarkup, /from Admin to Superadmin/);
+  assert.match(roleMarkup, /from Admin to Super Admin/);
   assert.match(roleMarkup, /aria-busy="false"/);
-  assert.match(roleMarkup, /Change role to Superadmin/);
+  assert.match(roleMarkup, /Change role to Super Admin/);
 
   const deactivationMarkup = renderToStaticMarkup(
     createElement(AdminManagementActionDialog, {

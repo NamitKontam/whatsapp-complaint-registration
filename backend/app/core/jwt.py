@@ -7,8 +7,11 @@ from jwt.exceptions import InvalidTokenError
 from app.core.config import get_settings
 
 
-def create_access_token(admin_id: str) -> str:
+def create_access_token(admin_id: str, token_version: int) -> str:
     """Create a signed JWT access token for an admin."""
+
+    if type(token_version) is not int or token_version < 0:
+        raise ValueError("token_version must be a non-negative integer")
 
     settings = get_settings()
 
@@ -19,6 +22,7 @@ def create_access_token(admin_id: str) -> str:
 
     payload = {
         "sub": admin_id,
+        "token_version": token_version,
         "iat": now,
         "exp": now + timedelta(
             minutes=settings.access_token_expire_minutes
@@ -45,10 +49,15 @@ def decode_access_token(token: str) -> dict | None:
             token,
             settings.jwt_secret_key,
             algorithms=[settings.jwt_algorithm],
-            options={"require": ["sub", "exp"]},
+            options={"require": ["sub", "exp", "token_version"]},
         )
 
-        if not isinstance(payload.get("sub"), str) or not payload["sub"]:
+        if (
+            not isinstance(payload.get("sub"), str)
+            or not payload["sub"]
+            or type(payload.get("token_version")) is not int
+            or payload["token_version"] < 0
+        ):
             return None
 
         return payload

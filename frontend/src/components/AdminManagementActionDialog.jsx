@@ -4,6 +4,7 @@ import {
   updateAdminActivation,
   updateAdminRole,
 } from "../services/adminApi";
+import { getAdminRoleLabel } from "../utils/adminRoleLabel";
 
 const useIsomorphicLayoutEffect =
   typeof window === "undefined" ? useEffect : useLayoutEffect;
@@ -39,7 +40,7 @@ export function getAdminManagementActionDialogError(errorState, actionIdentity) 
 
 export function getAdminManagementActionButtonState(action, submitting) {
   const isRoleChange = action.type === "role";
-  const targetRole = action.nextRole === "SUPER_ADMIN" ? "Superadmin" : "Admin";
+  const targetRole = getAdminRoleLabel(action.nextRole);
   return {
     disabled: submitting,
     busy: submitting,
@@ -68,6 +69,9 @@ export function getAdminManagementActionErrorMessage(error, action) {
     return "This admin account could not be found. It may no longer exist.";
   }
   if (error?.status === 409) {
+    if (error.detail === "At least one active Superadmin must remain") {
+      return `At least one active ${getAdminRoleLabel("SUPER_ADMIN")} must remain`;
+    }
     return (
       (typeof error.detail === "string" && error.detail) ||
       error.message ||
@@ -245,7 +249,7 @@ export default function AdminManagementActionDialog({
   }
 
   const isRoleChange = action.type === "role";
-  const targetRole = action.nextRole === "SUPER_ADMIN" ? "Superadmin" : "Admin";
+  const targetRole = getAdminRoleLabel(action.nextRole);
   const submitButtonState = getAdminManagementActionButtonState(
     action,
     submitting
@@ -257,7 +261,7 @@ export default function AdminManagementActionDialog({
       }?`;
   const description = isRoleChange
     ? `This will change ${action.account.name}'s role from ${
-        action.account.role === "SUPER_ADMIN" ? "Superadmin" : "Admin"
+        getAdminRoleLabel(action.account.role)
       } to ${targetRole}.`
     : `This will change ${action.account.name}'s account status from ${
         action.account.is_active ? "Active" : "Inactive"

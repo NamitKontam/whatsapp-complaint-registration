@@ -8,8 +8,10 @@ import ComplaintsPage from "./ComplaintsPage";
 import ComplaintDetailPage from "./ComplaintDetailPage";
 import AdminManagementPage from "./AdminManagementPage";
 import AdminActivityLogPage from "./AdminActivityLogPage";
+import MyAccountPage from "./MyAccountPage";
 import { useAuth } from "../context/AuthContext";
 import { fetchDashboardSummary } from "../services/adminApi";
+import { getAdminRoleLabel } from "../utils/adminRoleLabel";
 import {
   getDashboardPageTitle,
   resolveDashboardView,
@@ -139,7 +141,11 @@ export default function DashboardPage() {
           {accessDenied && currentView === "dashboard" ? (
             <AccessDeniedPage message={error} />
           ) : isSuperadminPage && !hasSuperadminPageAccess(admin?.role) ? (
-            <AccessDeniedPage message="This page is available to Superadmins only." />
+            <AccessDeniedPage
+              message={`This page is available to ${getAdminRoleLabel(
+                "SUPER_ADMIN"
+              )}s only.`}
+            />
           ) : currentView === "complaint-detail" ? (
             <ComplaintDetailPage
               complaintId={selectedComplaintId}
@@ -153,6 +159,8 @@ export default function DashboardPage() {
             <AdminManagementPage />
           ) : currentView === "admin-activity" ? (
             <AdminActivityLogPage />
+          ) : currentView === "my-account" ? (
+            <MyAccountPage />
           ) : (
             <>
               {error && (

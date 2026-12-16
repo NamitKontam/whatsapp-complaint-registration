@@ -103,7 +103,9 @@ def _create_media_message(db_session, *, storage_key, mime_type):
 
 def _media_auth_headers(admin):
     return {
-        "Authorization": f"Bearer {create_access_token(str(admin.id))}",
+        "Authorization": (
+            f"Bearer {create_access_token(str(admin.id), admin.token_version)}"
+        ),
     }
 
 

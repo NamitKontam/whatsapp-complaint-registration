@@ -23,6 +23,7 @@ import {
   createLatestRequestGuard,
   getAdminListContentState,
 } from "../utils/adminManagementList";
+import { getAdminRoleLabel } from "../utils/adminRoleLabel";
 
 const ROLE_BADGE_STYLES = {
   ADMIN:
@@ -145,8 +146,8 @@ export default function AdminManagementPage() {
             Administrator accounts
           </h2>
           <p className="mt-1 text-sm text-muted">
-            Superadmins can review administrator accounts and their current
-            access status.
+            {getAdminRoleLabel("SUPER_ADMIN")}s can review administrator
+            accounts and their current access status.
           </p>
         </div>
         <div className="flex flex-col items-start gap-1 sm:items-end">
@@ -216,7 +217,9 @@ export default function AdminManagementPage() {
           >
             <option value="">All roles</option>
             <option value="ADMIN">Admin</option>
-            <option value="SUPER_ADMIN">Superadmin</option>
+            <option value="SUPER_ADMIN">
+              {getAdminRoleLabel("SUPER_ADMIN")}
+            </option>
           </select>
         </label>
 
@@ -483,7 +486,7 @@ export default function AdminManagementPage() {
           setSuccessMessage(
             action.type === "role"
               ? `${action.account.name}'s role was changed to ${
-                  action.nextRole === "SUPER_ADMIN" ? "Superadmin" : "Admin"
+                  getAdminRoleLabel(action.nextRole)
                 }.`
               : `${action.account.name}'s account was ${
                   action.nextIsActive ? "activated" : "deactivated"
@@ -503,8 +506,7 @@ function AdminAccountRow({
   onChangeRole,
   onChangeActivation,
 }) {
-  const roleLabel =
-    account.role === "SUPER_ADMIN" ? "Superadmin" : "Admin";
+  const roleLabel = getAdminRoleLabel(account.role);
   const status = account.is_active ? "active" : "inactive";
 
   return (
@@ -560,14 +562,16 @@ function AdminAccountRow({
             title={
               account.role === "SUPER_ADMIN"
                 ? "Demote to Admin"
-                : "Promote to Superadmin"
+                : `Promote to ${getAdminRoleLabel("SUPER_ADMIN")}`
             }
             aria-label={`${
               account.role === "SUPER_ADMIN"
                 ? "Demote"
                 : "Promote"
             } ${account.name} ${
-              account.role === "SUPER_ADMIN" ? "to Admin" : "to Superadmin"
+              account.role === "SUPER_ADMIN"
+                ? `to ${getAdminRoleLabel("ADMIN")}`
+                : `to ${getAdminRoleLabel("SUPER_ADMIN")}`
             }`}
             className="rounded-lg p-1.5 text-muted transition hover:bg-wa-tint hover:text-wa-teal-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/10 dark:hover:text-wa-green"
           >

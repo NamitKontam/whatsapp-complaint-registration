@@ -44,7 +44,11 @@ def get_current_admin(
         select(Admin).where(Admin.id == admin_id)
     )
 
-    if admin is None or not admin.is_active:
+    if (
+        admin is None
+        or not admin.is_active
+        or admin.token_version != payload["token_version"]
+    ):
         raise unauthorized
 
     return admin

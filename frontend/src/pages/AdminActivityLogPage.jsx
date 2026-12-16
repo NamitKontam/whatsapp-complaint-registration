@@ -3,6 +3,7 @@ import { AlertCircle, Inbox, RotateCw } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { fetchAdminActivity } from "../services/adminApi";
 import { createLatestRequestGuard } from "../utils/adminManagementList";
+import { getAdminRoleLabel } from "../utils/adminRoleLabel";
 
 export const ADMIN_ACTIVITY_PAGE_SIZE = 20;
 
@@ -85,9 +86,7 @@ export function getAdminActivityTarget(item) {
 
 function formatDetailValue(field, value) {
   if (field === "role") {
-    if (value === "SUPER_ADMIN") return "Superadmin";
-    if (value === "ADMIN") return "Admin";
-    return "Unknown role";
+    return getAdminRoleLabel(value);
   }
   if (field === "is_active") {
     if (value === true) return "Active";

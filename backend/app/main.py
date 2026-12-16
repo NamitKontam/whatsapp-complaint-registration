@@ -4,8 +4,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 
-from app.api.routes.admin_auth import router as admin_auth_router
+from app.api.routes.admin_auth import (
+    admin_auth_validation_exception_handler,
+)
+from app.api.routes.admin_auth import (
+    router as admin_auth_router,
+)
 from app.api.routes.admin_complaints import router as admin_complaints_router
 from app.api.routes.admin_dashboard import router as admin_dashboard_router
 from app.api.routes.admin_management import router as admin_management_router
@@ -44,6 +50,11 @@ app = FastAPI(
     description="Backend API for registering and managing complaints through WhatsApp.",
     version="1.0.0",
     lifespan=lifespan,
+)
+
+app.add_exception_handler(
+    RequestValidationError,
+    admin_auth_validation_exception_handler,
 )
 
 app.include_router(webhook_router, prefix="/api/webhooks")

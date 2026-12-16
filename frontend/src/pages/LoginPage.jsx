@@ -3,7 +3,7 @@ import { MessageSquareText, Lock, Mail } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 
 export default function LoginPage() {
-  const { login } = useAuth();
+  const { login, loginNotice } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -60,6 +60,10 @@ export default function LoginPage() {
             </p>
           </div>
 
+          {loginNotice && (
+            <LoginNotice message={loginNotice} />
+          )}
+
           {error && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-900/30 dark:text-red-300">
               {error}
@@ -111,6 +115,19 @@ export default function LoginPage() {
           </form>
         </div>
       </div>
+    </div>
+  );
+}
+
+export function LoginNotice({ message }) {
+  if (!message) return null;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200"
+    >
+      {message}
     </div>
   );
 }

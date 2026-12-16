@@ -108,6 +108,20 @@ export function updateAdminProfile(token, adminId, profile) {
   });
 }
 
+export function updateCurrentAdminProfile(token, profile) {
+  return apiRequest("/api/admin/auth/me", token, {
+    method: "PATCH",
+    body: JSON.stringify(profile),
+  });
+}
+
+export async function changeCurrentAdminPassword(token, passwordChange) {
+  await fetchApiResponse("/api/admin/auth/me/password", token, {
+    method: "PATCH",
+    body: JSON.stringify(passwordChange),
+  });
+}
+
 export function updateAdminRole(token, adminId, role) {
   return apiRequest(
     buildAdminManagementUrl([adminId, "role"]),

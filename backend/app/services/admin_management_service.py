@@ -373,6 +373,8 @@ def update_admin_activation(
         before_values = {"is_active": admin.is_active}
         after_values = {"is_active": payload.is_active}
         admin.is_active = payload.is_active
+        if not payload.is_active:
+            admin.token_version += 1
         activity = AdminActivityLog(
             actor_admin_id=actor_admin_id,
             target_admin_id=admin.id,

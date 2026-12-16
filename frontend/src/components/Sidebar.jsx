@@ -7,14 +7,17 @@ import {
   LogOut,
   UsersRound,
   History,
+  UserRound,
 } from "lucide-react";
 import { getNavigationItems } from "../utils/dashboardNavigation";
+import { getAdminRoleLabel } from "../utils/adminRoleLabel";
 
 const NAV_ICONS = {
   dashboard: LayoutDashboard,
   complaints: FileText,
   "admin-management": UsersRound,
   "admin-activity": History,
+  "my-account": UserRound,
 };
 
 export default function Sidebar({
@@ -106,7 +109,7 @@ export default function Sidebar({
                   {admin?.name || "Admin User"}
                 </p>
                 <p className="text-xs text-white/65">
-                  {admin?.role || "Administrator"}
+                  {getAdminRoleLabel(admin?.role)}
                 </p>
               </div>
             </div>
