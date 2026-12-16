@@ -8,10 +8,13 @@ import {
   Pencil,
   Plus,
   Search,
+  Shield,
+  UserRoundCheck,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { fetchAdminAccounts } from "../services/adminApi";
 import AdminAccountFormDialog from "../components/AdminAccountFormDialog";
+import AdminManagementActionDialog from "../components/AdminManagementActionDialog";
 import {
   ADMIN_LIST_PAGE_SIZE,
   INITIAL_ADMIN_LIST_FILTERS,
@@ -36,7 +39,7 @@ const STATUS_BADGE_STYLES = {
 };
 
 export default function AdminManagementPage() {
-  const { token, logout } = useAuth();
+  const { token, admin, logout } = useAuth();
   const [filters, dispatch] = useReducer(
     adminListFilterReducer,
     INITIAL_ADMIN_LIST_FILTERS
@@ -50,6 +53,7 @@ export default function AdminManagementPage() {
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [dialogMode, setDialogMode] = useState(null);
   const [editingAdminId, setEditingAdminId] = useState(null);
+  const [pendingAction, setPendingAction] = useState(null);
   const [successMessage, setSuccessMessage] = useState("");
   const requestGuardRef = useRef(null);
 
@@ -317,15 +321,15 @@ export default function AdminManagementPage() {
               Loading administrator accounts.
             </p>
           )}
-          <table className="w-full min-w-[780px] table-fixed divide-y divide-line text-left text-sm">
+          <table className="w-full min-w-[980px] table-fixed divide-y divide-line text-left text-sm">
             <caption className="sr-only">Administrator account list</caption>
             <colgroup>
-              <col style={{ width: "18%" }} />
-              <col style={{ width: "27%" }} />
+              <col style={{ width: "16%" }} />
+              <col style={{ width: "24%" }} />
+              <col style={{ width: "12%" }} />
               <col style={{ width: "14%" }} />
-              <col style={{ width: "17%" }} />
               <col style={{ width: "14%" }} />
-              <col style={{ width: "10%" }} />
+              <col style={{ width: "20%" }} />
             </colgroup>
             <thead className="border-b border-line bg-[#DDF3E8] text-xs font-semibold uppercase tracking-wider text-wa-teal-dark dark:bg-[#182229] dark:text-wa-green">
               <tr>
@@ -385,11 +389,24 @@ export default function AdminManagementPage() {
                   <AdminAccountRow
                     key={item.id}
                     account={item}
+                    currentAdminId={admin?.id}
                     onEdit={() => {
                       setSuccessMessage("");
                       setEditingAdminId(item.id);
                       setDialogMode("edit");
                       setCreateDialogOpen(true);
+                    }}
+                    onChangeRole={(nextRole) => {
+                      setSuccessMessage("");
+                      setPendingAction({ type: "role", account: item, nextRole });
+                    }}
+                    onChangeActivation={(nextIsActive) => {
+                      setSuccessMessage("");
+                      setPendingAction({
+                        type: "activation",
+                        account: item,
+                        nextIsActive,
+                      });
                     }}
                   />
                 ))
@@ -455,11 +472,37 @@ export default function AdminManagementPage() {
           setRetryCount((count) => count + 1);
         }}
       />
+      <AdminManagementActionDialog
+        open={Boolean(pendingAction)}
+        action={pendingAction}
+        token={token}
+        onClose={() => setPendingAction(null)}
+        onUnauthorized={logout}
+        onSuccess={(action) => {
+          setPendingAction(null);
+          setSuccessMessage(
+            action.type === "role"
+              ? `${action.account.name}'s role was changed to ${
+                  action.nextRole === "SUPER_ADMIN" ? "Superadmin" : "Admin"
+                }.`
+              : `${action.account.name}'s account was ${
+                  action.nextIsActive ? "activated" : "deactivated"
+                }.`
+          );
+          setRetryCount((count) => count + 1);
+        }}
+      />
     </div>
   );
 }
 
-function AdminAccountRow({ account, onEdit }) {
+function AdminAccountRow({
+  account,
+  currentAdminId,
+  onEdit,
+  onChangeRole,
+  onChangeActivation,
+}) {
   const roleLabel =
     account.role === "SUPER_ADMIN" ? "Superadmin" : "Admin";
   const status = account.is_active ? "active" : "inactive";
@@ -501,18 +544,75 @@ function AdminAccountRow({ account, onEdit }) {
         {formatCreatedDate(account.created_at)}
       </td>
       <td className="whitespace-nowrap px-4 py-3.5 text-right">
-        <button
-          type="button"
-          onClick={onEdit}
-          title="Edit admin profile"
-          aria-label={`Edit ${account.name}'s profile`}
-          className="rounded-lg p-1.5 text-muted transition hover:bg-wa-tint hover:text-wa-teal-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal dark:hover:bg-white/10 dark:hover:text-wa-green"
-        >
-          <Pencil className="h-5 w-5" aria-hidden="true" />
-        </button>
+        <div className="inline-flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() =>
+              onChangeRole(
+                account.role === "SUPER_ADMIN" ? "ADMIN" : "SUPER_ADMIN"
+              )
+            }
+            disabled={isAdminManagementActionDisabled(
+              account,
+              currentAdminId,
+              "role"
+            )}
+            title={
+              account.role === "SUPER_ADMIN"
+                ? "Demote to Admin"
+                : "Promote to Superadmin"
+            }
+            aria-label={`${
+              account.role === "SUPER_ADMIN"
+                ? "Demote"
+                : "Promote"
+            } ${account.name} ${
+              account.role === "SUPER_ADMIN" ? "to Admin" : "to Superadmin"
+            }`}
+            className="rounded-lg p-1.5 text-muted transition hover:bg-wa-tint hover:text-wa-teal-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/10 dark:hover:text-wa-green"
+          >
+            <Shield className="h-5 w-5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeActivation(!account.is_active)}
+            disabled={isAdminManagementActionDisabled(
+              account,
+              currentAdminId,
+              "activation"
+            )}
+            title={account.is_active ? "Deactivate admin" : "Activate admin"}
+            aria-label={`${account.is_active ? "Deactivate" : "Activate"} ${
+              account.name
+            }`}
+            className="rounded-lg p-1.5 text-muted transition hover:bg-wa-tint hover:text-wa-teal-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/10 dark:hover:text-wa-green"
+          >
+            <UserRoundCheck className="h-5 w-5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={onEdit}
+            title="Edit admin profile"
+            aria-label={`Edit ${account.name}'s profile`}
+            className="rounded-lg p-1.5 text-muted transition hover:bg-wa-tint hover:text-wa-teal-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal dark:hover:bg-white/10 dark:hover:text-wa-green"
+          >
+            <Pencil className="h-5 w-5" aria-hidden="true" />
+          </button>
+        </div>
       </td>
     </tr>
   );
+}
+
+export function isAdminManagementActionDisabled(
+  account,
+  currentAdminId,
+  actionType
+) {
+  if (account.id !== currentAdminId) return false;
+  return actionType === "role"
+    ? account.role === "SUPER_ADMIN"
+    : account.is_active;
 }
 
 function formatCreatedDate(value) {
