@@ -5,12 +5,13 @@ import {
   ChevronRight,
   Inbox,
   LoaderCircle,
-  MoreHorizontal,
+  Pencil,
   Plus,
   Search,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { fetchAdminAccounts } from "../services/adminApi";
+import AdminAccountFormDialog from "../components/AdminAccountFormDialog";
 import {
   ADMIN_LIST_PAGE_SIZE,
   INITIAL_ADMIN_LIST_FILTERS,
@@ -46,6 +47,10 @@ export default function AdminManagementPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [retryCount, setRetryCount] = useState(0);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [dialogMode, setDialogMode] = useState(null);
+  const [editingAdminId, setEditingAdminId] = useState(null);
+  const [successMessage, setSuccessMessage] = useState("");
   const requestGuardRef = useRef(null);
 
   if (requestGuardRef.current === null) {
@@ -143,19 +148,36 @@ export default function AdminManagementPage() {
         <div className="flex flex-col items-start gap-1 sm:items-end">
           <button
             type="button"
-            disabled
-            title="Admin creation will be available in a later update."
-            aria-describedby="create-admin-hint"
+            onClick={() => {
+              setSuccessMessage("");
+              setDialogMode("create");
+              setCreateDialogOpen(true);
+            }}
             className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-wa-teal px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition duration-150 hover:bg-wa-teal-dark focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-wa-green/30 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             Create Admin
           </button>
-          <span id="create-admin-hint" className="sr-only">
-            Admin creation will be implemented in a later update.
-          </span>
         </div>
       </section>
+
+      {successMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between gap-3 rounded-xl border border-green-200 bg-green-50 p-4 text-sm text-green-900 dark:border-green-900 dark:bg-green-950/30 dark:text-green-100"
+        >
+          <span>{successMessage}</span>
+          <button
+            type="button"
+            onClick={() => setSuccessMessage("")}
+            className="shrink-0 rounded px-2 py-1 font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal"
+            aria-label="Dismiss success message"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <section
         aria-label="Admin account filters"
@@ -359,7 +381,18 @@ export default function AdminManagementPage() {
                   </td>
                 </tr>
               ) : (
-                items.map((item) => <AdminAccountRow key={item.id} account={item} />)
+                items.map((item) => (
+                  <AdminAccountRow
+                    key={item.id}
+                    account={item}
+                    onEdit={() => {
+                      setSuccessMessage("");
+                      setEditingAdminId(item.id);
+                      setDialogMode("edit");
+                      setCreateDialogOpen(true);
+                    }}
+                  />
+                ))
               )}
             </tbody>
           </table>
@@ -398,11 +431,35 @@ export default function AdminManagementPage() {
           </div>
         </div>
       </section>
+
+      <AdminAccountFormDialog
+        open={createDialogOpen}
+        mode={dialogMode || "create"}
+        adminId={editingAdminId}
+        token={token}
+        onClose={() => {
+          setCreateDialogOpen(false);
+          setDialogMode(null);
+          setEditingAdminId(null);
+        }}
+        onUnauthorized={logout}
+        onSuccess={() => {
+          setCreateDialogOpen(false);
+          setSuccessMessage(
+            dialogMode === "edit"
+              ? "Admin profile updated successfully."
+              : "Admin account created successfully."
+          );
+          setDialogMode(null);
+          setEditingAdminId(null);
+          setRetryCount((count) => count + 1);
+        }}
+      />
     </div>
   );
 }
 
-function AdminAccountRow({ account }) {
+function AdminAccountRow({ account, onEdit }) {
   const roleLabel =
     account.role === "SUPER_ADMIN" ? "Superadmin" : "Admin";
   const status = account.is_active ? "active" : "inactive";
@@ -446,12 +503,12 @@ function AdminAccountRow({ account }) {
       <td className="whitespace-nowrap px-4 py-3.5 text-right">
         <button
           type="button"
-          disabled
-          title="Account actions will be available in a later update."
-          aria-label={`Actions for ${account.name} (coming soon)`}
-          className="rounded-lg p-1.5 text-muted opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:cursor-not-allowed"
+          onClick={onEdit}
+          title="Edit admin profile"
+          aria-label={`Edit ${account.name}'s profile`}
+          className="rounded-lg p-1.5 text-muted transition hover:bg-wa-tint hover:text-wa-teal-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal dark:hover:bg-white/10 dark:hover:text-wa-green"
         >
-          <MoreHorizontal className="h-5 w-5" aria-hidden="true" />
+          <Pencil className="h-5 w-5" aria-hidden="true" />
         </button>
       </td>
     </tr>
