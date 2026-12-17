@@ -178,9 +178,8 @@ def get_whatsapp_reply(
         lines = ["Here are your latest complaints:\n"]
 
         for complaint_number, complaint_status in result.complaint_statuses:
-            display_status = complaint_status.value.replace("_", " ").title()
             lines.append(
-                f"• {complaint_number} — {display_status}"
+                f"• {complaint_number} — {complaint_status.display_name}"
             )
 
         return "\n".join(lines)

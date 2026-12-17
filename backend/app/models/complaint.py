@@ -18,6 +18,10 @@ class ComplaintStatus(str, Enum):
     REJECTED = "REJECTED"
     ABANDONED = "ABANDONED"
 
+    @property
+    def display_name(self) -> str:
+        return self.value.replace("_", " ").title()
+
 
 class ConversationState(str, Enum):
     AWAITING_COMPLAINT = "AWAITING_COMPLAINT"

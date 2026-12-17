@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.models.complaint import ComplaintStatus
 from app.models.complaint_message import MessageType
 from app.services import whatsapp_reply_service as reply_service
 from app.services.complaint_processing_service import (
@@ -27,6 +28,8 @@ def make_result(
     stale_complaint_action: bool = False,
     complaint_number: str | None = "CMP-0001",
     message=None,
+    requested_status_view: bool = False,
+    complaint_statuses: tuple[tuple[str, ComplaintStatus], ...] = (),
 ) -> ComplaintProcessingResult:
     """Build a lightweight processing result for reply tests."""
 
@@ -49,6 +52,8 @@ def make_result(
         is_unsupported=is_unsupported,
         is_ambiguous_reply=is_ambiguous_reply,
         stale_complaint_action=stale_complaint_action,
+        requested_status_view=requested_status_view,
+        complaint_statuses=complaint_statuses,
     )
 
 
@@ -170,6 +175,28 @@ def test_ordinary_message_returns_acknowledgement():
 
     assert "Thank you for your message" in reply
     assert "complaint" in reply
+
+
+@pytest.mark.parametrize(
+    ("status", "display_name"),
+    [
+        (ComplaintStatus.SUBMITTED, "Submitted"),
+        (ComplaintStatus.UNDER_REVIEW, "Under Review"),
+        (ComplaintStatus.RESOLVED, "Resolved"),
+        (ComplaintStatus.REJECTED, "Rejected"),
+    ],
+)
+def test_status_view_uses_human_readable_status_names(status, display_name):
+    result = make_result(
+        requested_status_view=True,
+        complaint_statuses=(("CMP-0001", status),),
+    )
+
+    reply = get_whatsapp_reply(result)
+
+    assert isinstance(reply, str)
+    assert f"• CMP-0001 — {display_name}" in reply
+    assert status.value not in reply
 
 
 def test_unsupported_message_explains_supported_inputs():

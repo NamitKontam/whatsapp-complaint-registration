@@ -154,7 +154,7 @@ async def test_status_notification_complete_lifecycle_and_callback_idempotency(
     assert outbound.complaint_status_history_id == history.id
     assert outbound.recipient == original_recipient.removeprefix("+")
     assert outbound.body == (
-        f"Complaint {complaint.complaint_number} status updated to UNDER_REVIEW."
+        f"Complaint {complaint.complaint_number} status updated to Under Review."
     )
     assert outbound.inbound_message_id is None
     assert outbound.unsupported_inbound_message_id is None

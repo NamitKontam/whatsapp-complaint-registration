@@ -2,7 +2,7 @@ import uuid
 
 from sqlalchemy.orm import Session
 
-from app.models.complaint import Complaint
+from app.models.complaint import Complaint, ComplaintStatus
 from app.models.complaint_status_history import ComplaintStatusHistory
 from app.models.outbound_whatsapp_message import (
     OutboundMessageStatus,
@@ -40,7 +40,7 @@ def enqueue_complaint_status_notification(
     complaint_reference = complaint.complaint_number or str(complaint.id)
     body = (
         f"Complaint {complaint_reference} status updated to "
-        f"{history.new_status}."
+        f"{ComplaintStatus(history.new_status).display_name}."
     )
 
     if history.id is None:

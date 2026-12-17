@@ -1134,7 +1134,7 @@ def test_submitted_to_under_review_records_admin_and_trimmed_remarks(db_session)
     assert outbound.complaint_id == complaint.id
     assert outbound.recipient == "919876543212"
     assert outbound.body == (
-        "Complaint CMP-2026-HISTORY status updated to UNDER_REVIEW."
+        "Complaint CMP-2026-HISTORY status updated to Under Review."
     )
     assert outbound.inbound_message_id is None
     assert outbound.unsupported_inbound_message_id is None

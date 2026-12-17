@@ -20,6 +20,7 @@ def make_status_notification_subject(
     complaint_number="CMP-2026-501",
     recipient="+919876543210",
     history_id=None,
+    new_status=ComplaintStatus.UNDER_REVIEW,
 ):
     owner = User(
         id=uuid4(),
@@ -35,15 +36,27 @@ def make_status_notification_subject(
         id=history_id,
         complaint_id=complaint.id,
         old_status=ComplaintStatus.SUBMITTED.value,
-        new_status=ComplaintStatus.UNDER_REVIEW.value,
+        new_status=new_status.value,
         changed_by_admin_id=uuid4(),
     )
     return complaint, history
 
 
-def test_enqueue_uses_owner_recipient_and_adds_status_outbox_message():
+@pytest.mark.parametrize(
+    ("status", "display_name"),
+    [
+        (ComplaintStatus.SUBMITTED, "Submitted"),
+        (ComplaintStatus.UNDER_REVIEW, "Under Review"),
+        (ComplaintStatus.RESOLVED, "Resolved"),
+        (ComplaintStatus.REJECTED, "Rejected"),
+    ],
+)
+def test_enqueue_uses_owner_recipient_and_adds_status_outbox_message(
+    status,
+    display_name,
+):
     db = MagicMock()
-    complaint, history = make_status_notification_subject()
+    complaint, history = make_status_notification_subject(new_status=status)
 
     enqueue_complaint_status_notification(db, complaint, history)
 
@@ -51,8 +64,9 @@ def test_enqueue_uses_owner_recipient_and_adds_status_outbox_message():
     outbound = db.add.call_args.args[0]
     assert isinstance(outbound, OutboundWhatsAppMessage)
     assert outbound.recipient == "919876543210"
-    assert "CMP-2026-501" in outbound.body
-    assert "UNDER_REVIEW" in outbound.body
+    assert outbound.body == (
+        f"Complaint CMP-2026-501 status updated to {display_name}."
+    )
     assert outbound.complaint_status_history_id == history.id
     assert outbound.complaint_id == complaint.id
     assert outbound.inbound_message_id is None
