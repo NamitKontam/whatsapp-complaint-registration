@@ -275,6 +275,61 @@ async def test_dispatch_schedules_and_retries_due_interactive_message(
 
 
 @pytest.mark.anyio
+async def test_dispatch_retries_persisted_list_message(
+    db,
+    outbound_message,
+    monkeypatch,
+):
+    rows = [{"id": "complaint-1", "title": "CMP-1", "description": "Road damage"}]
+    outbound_message.interactive_buttons = {
+        "type": "list",
+        "header_title": "Recent complaints",
+        "button_title": "View complaints",
+        "section_title": "Latest complaints",
+        "rows": rows,
+    }
+    db.scalar.return_value = outbound_message
+
+    list_send = AsyncMock(
+        side_effect=[
+            WhatsAppRetryableSendError("Connection failed before sending."),
+            {"messages": [{"id": "wamid.list-retry"}]},
+        ]
+    )
+    monkeypatch.setattr(
+        "app.services.whatsapp_outbox_service.send_whatsapp_list_message",
+        list_send,
+    )
+
+    first_result = await dispatch_outbound_message(
+        db,
+        outbound_message.id,
+        now=NOW,
+    )
+    assert first_result is False
+    assert outbound_message.status == OutboundMessageStatus.RETRY_SCHEDULED
+
+    retry_result = await dispatch_outbound_message(
+        db,
+        outbound_message.id,
+        now=NOW + timedelta(seconds=10),
+    )
+
+    assert retry_result is True
+    assert outbound_message.status == OutboundMessageStatus.SENT
+    assert outbound_message.whatsapp_message_id == "wamid.list-retry"
+    assert list_send.await_count == 2
+    assert list_send.await_args.kwargs == {
+        "recipient": outbound_message.recipient,
+        "text": outbound_message.body,
+        "rows": rows,
+        "header_title": "Recent complaints",
+        "button_title": "View complaints",
+        "section_title": "Latest complaints",
+    }
+
+
+@pytest.mark.anyio
 async def test_dispatch_marks_message_failed_on_sender_error(
     db,
     outbound_message,

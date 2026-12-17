@@ -376,6 +376,24 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
                       ))}
                     </div>
                   )}
+                  {Array.isArray(msg.interactive_list?.rows) && (
+                    <div className="mt-2 space-y-1">
+                      <p className="text-xs font-medium">
+                        {msg.interactive_list.header_title || "List message"}
+                      </p>
+                      {msg.interactive_list.rows.map((row, index) => (
+                        <div
+                          key={`${row.id || row.title || "row"}-${index}`}
+                          className="rounded-md border border-current/20 px-2 py-1 text-xs"
+                        >
+                          <p>{row.title || row.id}</p>
+                          {row.description && (
+                            <p className="opacity-75">{row.description}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {fallback && (
                     <p className="text-sm text-muted">{fallback}</p>
                   )}

@@ -1,5 +1,7 @@
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 
@@ -8,10 +10,12 @@ from app.models.complaint_message import MessageType
 from app.services import whatsapp_reply_service as reply_service
 from app.services.complaint_processing_service import (
     ComplaintProcessingResult,
+    ComplaintStatusSummary,
 )
 from app.services.conversation_service import ConversationEvent
 from app.services.whatsapp_media_service import MediaUploadGuidance
 from app.services.whatsapp_reply_service import (
+    InteractiveWhatsAppListReply,
     InteractiveWhatsAppReply,
     get_whatsapp_reply,
 )
@@ -29,7 +33,9 @@ def make_result(
     complaint_number: str | None = "CMP-0001",
     message=None,
     requested_status_view: bool = False,
-    complaint_statuses: tuple[tuple[str, ComplaintStatus], ...] = (),
+    complaint_statuses: tuple[ComplaintStatusSummary, ...] = (),
+    status_selection: bool = False,
+    selected_status_complaint: ComplaintStatusSummary | None = None,
 ) -> ComplaintProcessingResult:
     """Build a lightweight processing result for reply tests."""
 
@@ -54,6 +60,8 @@ def make_result(
         stale_complaint_action=stale_complaint_action,
         requested_status_view=requested_status_view,
         complaint_statuses=complaint_statuses,
+        status_selection=status_selection,
+        selected_status_complaint=selected_status_complaint,
     )
 
 
@@ -186,17 +194,93 @@ def test_ordinary_message_returns_acknowledgement():
         (ComplaintStatus.REJECTED, "Rejected"),
     ],
 )
-def test_status_view_uses_human_readable_status_names(status, display_name):
+def test_status_view_returns_complaint_list_rows(status, display_name):
+    complaint_id = uuid4()
     result = make_result(
         requested_status_view=True,
-        complaint_statuses=(("CMP-0001", status),),
+        complaint_statuses=(
+            ComplaintStatusSummary(
+                complaint_id=complaint_id,
+                complaint_number="CMP-0001",
+                status=status,
+                created_at=datetime(2026, 12, 17, tzinfo=UTC),
+                description="Water leak near the main road",
+            ),
+        ),
     )
 
     reply = get_whatsapp_reply(result)
 
+    assert isinstance(reply, InteractiveWhatsAppListReply)
+    assert reply.rows == (
+        {
+            "id": str(complaint_id),
+            "title": "CMP-0001",
+            "description": "Water leak near the main road · 17 Dec 2026",
+        },
+    )
+    assert reply.header_title == "Recent complaints"
+    assert reply.button_title == "View complaints"
+    assert reply.section_title == "Latest complaints"
+    assert display_name not in reply.body
+
+
+def test_empty_status_view_has_safe_fallback():
+    reply = get_whatsapp_reply(make_result(requested_status_view=True))
+
     assert isinstance(reply, str)
-    assert f"• CMP-0001 — {display_name}" in reply
-    assert status.value not in reply
+    assert "don't have any submitted complaints" in reply
+
+
+def test_status_list_enforces_meta_title_and_description_limits():
+    complaint_id = uuid4()
+    result = make_result(
+        requested_status_view=True,
+        complaint_statuses=(
+            ComplaintStatusSummary(
+                complaint_id=complaint_id,
+                complaint_number="CMP-" + "9" * 30,
+                status=ComplaintStatus.SUBMITTED,
+                created_at=datetime(2026, 12, 17, tzinfo=UTC),
+                description="Water issue " * 20,
+            ),
+        ),
+    )
+
+    reply = get_whatsapp_reply(result)
+
+    assert isinstance(reply, InteractiveWhatsAppListReply)
+    assert len(reply.rows[0]["title"]) <= 24
+    assert len(reply.rows[0]["description"]) <= 72
+    assert "Full number: CMP-" in reply.rows[0]["description"]
+
+
+def test_selected_status_reply_uses_human_readable_status_and_no_internal_id():
+    complaint_id = uuid4()
+    result = make_result(
+        status_selection=True,
+        selected_status_complaint=ComplaintStatusSummary(
+            complaint_id=complaint_id,
+            complaint_number="CMP-0001",
+            status=ComplaintStatus.UNDER_REVIEW,
+            created_at=datetime(2026, 12, 17, tzinfo=UTC),
+            description="Road damage reported",
+        ),
+    )
+
+    reply = get_whatsapp_reply(result)
+
+    assert "Status: Under Review" in reply
+    assert "Details: Road damage reported" in reply
+    assert "CMP-0001" in reply
+    assert str(complaint_id) not in reply
+
+
+def test_invalid_status_selection_returns_generic_response():
+    reply = get_whatsapp_reply(make_result(status_selection=True))
+
+    assert isinstance(reply, str)
+    assert "couldn't find that complaint" in reply
 
 
 def test_unsupported_message_explains_supported_inputs():

@@ -17,6 +17,7 @@ from app.models.unsupported_whatsapp_message import UnsupportedWhatsAppMessage
 from app.models.user import User
 from app.schemas.whatsapp_message import (
     IncomingWhatsAppMessage,
+    InteractiveReplyType,
     MessageKind,
 )
 from app.services.complaint_message_service import save_complaint_message
@@ -45,6 +46,15 @@ from app.services.whatsapp_media_service import (
 
 
 @dataclass(frozen=True)
+class ComplaintStatusSummary:
+    complaint_id: uuid.UUID
+    complaint_number: str | None
+    status: ComplaintStatus
+    created_at: datetime
+    description: str
+
+
+@dataclass(frozen=True)
 class ComplaintProcessingResult:
     user: User
     complaint: Complaint | None
@@ -65,7 +75,9 @@ class ComplaintProcessingResult:
     has_submitted_complaints: bool = False
     has_meaningful_active_draft: bool = False
     requested_status_view: bool = False
-    complaint_statuses: tuple[tuple[str, ComplaintStatus], ...] = ()
+    complaint_statuses: tuple[ComplaintStatusSummary, ...] = ()
+    status_selection: bool = False
+    selected_status_complaint: ComplaintStatusSummary | None = None
 
 
 VISIBLE_COMPLAINT_STATUSES = (
@@ -102,7 +114,7 @@ def _get_user_complaint_statuses(
     db: Session,
     *,
     user_id: uuid.UUID,
-) -> list[tuple[str, ComplaintStatus]]:
+) -> list[ComplaintStatusSummary]:
     """Get the latest visible complaints belonging to a user."""
 
     complaints = db.scalars(
@@ -115,10 +127,85 @@ def _get_user_complaint_statuses(
         .limit(5)
     ).all()
 
+    return _get_complaint_status_summaries(db, complaints)
+
+
+def _get_user_complaint_status_summary(
+    db: Session,
+    complaint: Complaint,
+) -> ComplaintStatusSummary:
+    return _get_complaint_status_summaries(db, [complaint])[0]
+
+
+def _get_complaint_status_summaries(
+    db: Session,
+    complaints: list[Complaint],
+) -> list[ComplaintStatusSummary]:
+    if not complaints:
+        return []
+
+    descriptions: dict[uuid.UUID, str] = {}
+    media_fallbacks: dict[uuid.UUID, str] = {}
+    complaint_ids = [complaint.id for complaint in complaints]
+    messages = db.scalars(
+        select(ComplaintMessage)
+        .where(
+            ComplaintMessage.complaint_id.in_(complaint_ids),
+            ComplaintMessage.message_type.in_(
+                (
+                    MessageType.TEXT,
+                    MessageType.IMAGE,
+                    MessageType.AUDIO,
+                    MessageType.LOCATION,
+                )
+            ),
+        )
+        .order_by(
+            ComplaintMessage.created_at.asc(),
+            ComplaintMessage.id.asc(),
+        )
+    ).all()
+
+    for message in messages:
+        complaint_id = message.complaint_id
+        if complaint_id in descriptions:
+            continue
+
+        candidates = (
+            message.text_content,
+            message.caption,
+            message.location_name,
+            message.location_address,
+        )
+        description = next(
+            (
+                " ".join(candidate.split())
+                for candidate in candidates
+                if isinstance(candidate, str) and candidate.strip()
+            ),
+            None,
+        )
+        if description:
+            descriptions[complaint_id] = description
+        elif complaint_id not in media_fallbacks:
+            if message.message_type == MessageType.IMAGE:
+                media_fallbacks[complaint_id] = "Photo complaint"
+            elif message.message_type == MessageType.AUDIO:
+                media_fallbacks[complaint_id] = "Audio complaint"
+            elif message.message_type == MessageType.LOCATION:
+                media_fallbacks[complaint_id] = "Location complaint"
+
     return [
-        (
-            complaint.complaint_number or str(complaint.id),
-            complaint.status,
+        ComplaintStatusSummary(
+            complaint_id=complaint.id,
+            complaint_number=complaint.complaint_number,
+            status=complaint.status,
+            created_at=complaint.created_at,
+            description=(
+                descriptions.get(complaint.id)
+                or media_fallbacks.get(complaint.id)
+                or "No description provided"
+            ),
         )
         for complaint in complaints
     ]
@@ -436,6 +523,7 @@ def _enqueue_outbound_reply(
     # Import locally to avoid a circular import:
     # whatsapp_reply_service imports ComplaintProcessingResult.
     from app.services.whatsapp_reply_service import (
+        InteractiveWhatsAppListReply,
         InteractiveWhatsAppReply,
         get_whatsapp_reply,
     )
@@ -446,9 +534,31 @@ def _enqueue_outbound_reply(
     if reply is None:
         return
 
+    if (
+        inbox_event_id is not None
+        and result.message is None
+        and result.unsupported_inbound_message_id is None
+    ):
+        existing_outbox_id = db.scalar(
+            select(OutboundWhatsAppMessage.id).where(
+                OutboundWhatsAppMessage.inbound_event_id == inbox_event_id,
+            )
+        )
+        if existing_outbox_id is not None:
+            return
+
     if isinstance(reply, InteractiveWhatsAppReply):
         body = reply.body
         interactive_buttons = [dict(button) for button in reply.buttons]
+    elif isinstance(reply, InteractiveWhatsAppListReply):
+        body = reply.body
+        interactive_buttons = {
+            "type": "list",
+            "header_title": reply.header_title,
+            "button_title": reply.button_title,
+            "section_title": reply.section_title,
+            "rows": [dict(row) for row in reply.rows],
+        }
     else:
         body = reply
         interactive_buttons = None
@@ -472,7 +582,17 @@ def _enqueue_outbound_reply(
         inbound_message_id=inbound_message_id,
         unsupported_inbound_message_id=unsupported_inbound_message_id,
         inbound_event_id=outbound_event_id,
-        complaint_id=result.complaint.id if result.complaint is not None else None,
+        complaint_id=(
+            result.selected_status_complaint.complaint_id
+            if result.selected_status_complaint is not None
+            else result.complaint.id
+            if (
+                result.complaint is not None
+                and not result.requested_status_view
+                and not result.status_selection
+            )
+            else None
+        ),
         recipient=recipient,
         body=body,
         interactive_buttons=interactive_buttons,
@@ -586,11 +706,17 @@ async def process_incoming_message(
             )
             else None
         )
+        is_complaint_status_selection = (
+            message.message_type == MessageKind.INTERACTIVE
+            and message.interactive_reply is not None
+            and message.interactive_reply.reply_type == InteractiveReplyType.LIST
+        )
 
         is_menu_action = _is_menu_action(message)
 
         is_unknown_interactive_reply = (
             message.message_type == MessageKind.INTERACTIVE
+            and not is_complaint_status_selection
             and interactive_reply_id not in {
                 *STALE_COMPLAINT_ACTION_IDS,
                 *MENU_ACTION_IDS,
@@ -630,7 +756,11 @@ async def process_incoming_message(
         # Classify the message using the existing complaint state, if one exists.
         event = (
             None
-            if is_unsupported or stale_complaint_action
+            if (
+                is_unsupported
+                or stale_complaint_action
+                or is_complaint_status_selection
+            )
             else _classify_message_event(
                 message,
                 complaint.conversation_state if complaint is not None else None,
@@ -680,6 +810,7 @@ async def process_incoming_message(
         )
 
         complaint_statuses = ()
+        selected_status_complaint = None
 
         if requested_status_view:
             complaint_statuses = tuple(
@@ -688,6 +819,25 @@ async def process_incoming_message(
                     user_id=user.id,
                 )
             )
+        elif is_complaint_status_selection:
+            try:
+                selected_complaint_id = uuid.UUID(interactive_reply_id or "")
+            except ValueError:
+                selected_complaint_id = None
+
+            if selected_complaint_id is not None:
+                selected_complaint = db.scalar(
+                    select(Complaint).where(
+                        Complaint.id == selected_complaint_id,
+                        Complaint.user_id == user.id,
+                        Complaint.status.in_(VISIBLE_COMPLAINT_STATUSES),
+                    )
+                )
+                if selected_complaint is not None:
+                    selected_status_complaint = _get_user_complaint_status_summary(
+                        db,
+                        selected_complaint,
+                    )
 
         if created_new_complaint:
             if complaint is not None:
@@ -724,6 +874,7 @@ async def process_incoming_message(
             (is_greeting and complaint is None)
             or is_menu_action
             or is_unknown_interactive_reply
+            or is_complaint_status_selection
             or stale_complaint_action
         ):
             # These messages are not complaint content.
@@ -810,6 +961,7 @@ async def process_incoming_message(
             and not created_new_complaint
             and not is_menu_action
             and not is_unknown_interactive_reply
+            and not is_complaint_status_selection
             and not stale_complaint_action
         ):
             if event == ConversationEvent.NO:
@@ -850,6 +1002,8 @@ async def process_incoming_message(
             has_meaningful_active_draft=has_meaningful_active_draft,
             requested_status_view=requested_status_view,
             complaint_statuses=complaint_statuses,
+            status_selection=is_complaint_status_selection,
+            selected_status_complaint=selected_status_complaint,
         )
 
         # 11. Queue the reply in the same transaction.

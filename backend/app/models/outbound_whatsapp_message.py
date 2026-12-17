@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 from enum import Enum
+from typing import Any
 
 from sqlalchemy import (
     JSON,
@@ -98,7 +99,9 @@ class OutboundWhatsAppMessage(Base):
         nullable=False,
     )
 
-    interactive_buttons: Mapped[list[dict[str, str]] | None] = mapped_column(
+    interactive_buttons: Mapped[
+        list[dict[str, str]] | dict[str, Any] | None
+    ] = mapped_column(
         JSON,
         nullable=True,
     )

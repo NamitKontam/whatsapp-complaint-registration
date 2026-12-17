@@ -16,10 +16,61 @@ class ReplyButton(TypedDict):
     title: str
 
 
+class ComplaintListRow(TypedDict):
+    id: str
+    title: str
+    description: str
+
+
 @dataclass(frozen=True)
 class InteractiveWhatsAppReply:
     body: str
     buttons: tuple[ReplyButton, ...]
+
+
+@dataclass(frozen=True)
+class InteractiveWhatsAppListReply:
+    body: str
+    rows: tuple[ComplaintListRow, ...]
+    header_title: str = "Recent complaints"
+    button_title: str = "View complaints"
+    section_title: str = "Latest complaints"
+
+
+def _limited_text(value: str, max_length: int) -> str:
+    normalized = " ".join(value.split())
+    if len(normalized) <= max_length:
+        return normalized
+    return f"{normalized[: max_length - 1].rstrip()}…"
+
+
+def _complaint_list_row(complaint) -> ComplaintListRow:
+    complaint_number = complaint.complaint_number or "Complaint"
+    title = _limited_text(complaint_number, 24)
+    description = complaint.description or "No description provided"
+
+    if title != complaint_number:
+        description = f"Full number: {complaint_number}. {description}"
+
+    date_suffix = f" · {complaint.created_at:%d %b %Y}"
+    description_budget = 72 - len(date_suffix)
+    description = _limited_text(description, description_budget)
+    return {
+        "id": str(complaint.complaint_id),
+        "title": title,
+        "description": f"{description}{date_suffix}",
+    }
+
+
+def _complaint_status_reply(complaint) -> str:
+    complaint_number = complaint.complaint_number or "your complaint"
+    description = _limited_text(complaint.description, 300)
+    return (
+        f"Complaint {complaint_number}\n"
+        f"Status: {complaint.status.display_name}\n"
+        f"Details: {description}\n"
+        f"Submitted: {complaint.created_at:%d %b %Y}"
+    )
 
 
 def _with_media_guidance(message: str) -> str:
@@ -108,7 +159,7 @@ def _get_existing_draft_menu() -> InteractiveWhatsAppReply:
 
 def get_whatsapp_reply(
     result: ComplaintProcessingResult,
-) -> str | InteractiveWhatsAppReply | None:
+) -> str | InteractiveWhatsAppReply | InteractiveWhatsAppListReply | None:
     """Choose the appropriate WhatsApp reply for a processed message."""
 
     if result.is_duplicate or result.greeting_suppressed:
@@ -168,6 +219,13 @@ def get_whatsapp_reply(
         return _get_welcome_menu(
             has_submitted_complaints=result.has_submitted_complaints,
         )
+    if result.status_selection:
+        if result.selected_status_complaint is None:
+            return (
+                "I couldn't find that complaint. Please choose a complaint "
+                "from the latest complaints list."
+            )
+        return _complaint_status_reply(result.selected_status_complaint)
     if result.requested_status_view:
         if not result.complaint_statuses:
             return (
@@ -175,14 +233,13 @@ def get_whatsapp_reply(
                 "Select Register a Complaint if you want to report an issue."
             )
 
-        lines = ["Here are your latest complaints:\n"]
-
-        for complaint_number, complaint_status in result.complaint_statuses:
-            lines.append(
-                f"• {complaint_number} — {complaint_status.display_name}"
-            )
-
-        return "\n".join(lines)
+        return InteractiveWhatsAppListReply(
+            body="Select a complaint to view its current status and details.",
+            rows=tuple(
+                _complaint_list_row(complaint)
+                for complaint in result.complaint_statuses[:5]
+            ),
+        )
 
     if result.resumed_old_complaint:
         if result.complaint is None:

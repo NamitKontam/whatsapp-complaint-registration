@@ -179,3 +179,98 @@ async def send_whatsapp_interactive_message(
             },
         },
     )
+
+
+async def send_whatsapp_list_message(
+    recipient: str,
+    text: str,
+    rows: list[dict[str, str]],
+    *,
+    header_title: str = "Recent complaints",
+    button_title: str = "View complaints",
+    section_title: str = "Latest complaints",
+) -> dict:
+    """Send an interactive WhatsApp list message through Meta Cloud API."""
+
+    if not 1 <= len(rows) <= 10:
+        raise WhatsAppSendError(
+            "Interactive WhatsApp list messages require one to ten rows."
+        )
+    if not text or len(text) > 1024:
+        raise WhatsAppSendError(
+            "Interactive WhatsApp list body must be 1-1024 characters."
+        )
+    if not header_title or len(header_title) > 60:
+        raise WhatsAppSendError(
+            "Interactive WhatsApp list header must be 1-60 characters."
+        )
+    if not button_title or len(button_title) > 20:
+        raise WhatsAppSendError(
+            "Interactive WhatsApp list button must be 1-20 characters."
+        )
+    if not section_title or len(section_title) > 24:
+        raise WhatsAppSendError(
+            "Interactive WhatsApp list section title must be 1-24 characters."
+        )
+
+    payload_rows = []
+    seen_ids = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise WhatsAppSendError(
+                "Interactive WhatsApp list rows must be objects."
+            )
+        row_id = row.get("id")
+        title = row.get("title")
+        description = row.get("description")
+        if not isinstance(row_id, str) or not 1 <= len(row_id) <= 200:
+            raise WhatsAppSendError(
+                "Interactive WhatsApp list row IDs must be 1-200 characters."
+            )
+        if row_id in seen_ids:
+            raise WhatsAppSendError(
+                "Interactive WhatsApp list row IDs must be unique."
+            )
+        seen_ids.add(row_id)
+        if not isinstance(title, str) or not 1 <= len(title) <= 24:
+            raise WhatsAppSendError(
+                "Interactive WhatsApp list row titles must be 1-24 characters."
+            )
+        if description is not None and (
+            not isinstance(description, str) or len(description) > 72
+        ):
+            raise WhatsAppSendError(
+                "Interactive WhatsApp list row descriptions may be at most 72 characters."
+            )
+
+        payload_row = {"id": row_id, "title": title}
+        if description:
+            payload_row["description"] = description
+        payload_rows.append(payload_row)
+
+    return await _send_whatsapp_payload(
+        recipient,
+        {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": recipient,
+            "type": "interactive",
+            "interactive": {
+                "type": "list",
+                "header": {
+                    "type": "text",
+                    "text": header_title,
+                },
+                "body": {"text": text},
+                "action": {
+                    "button": button_title,
+                    "sections": [
+                        {
+                            "title": section_title,
+                            "rows": payload_rows,
+                        }
+                    ],
+                },
+            },
+        },
+    )

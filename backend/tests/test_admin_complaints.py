@@ -782,6 +782,11 @@ def test_timeline_builds_inbound_and_all_supported_outbound_associations(
         message_id=inbound_event_linked.whatsapp_message_id,
         provider_timestamp=base_time + timedelta(minutes=1),
     )
+    list_event = _create_timeline_event(
+        db_session,
+        message_id="wamid.timeline-list-selection",
+        provider_timestamp=base_time + timedelta(minutes=7),
+    )
 
     linked_message_outbound = OutboundWhatsAppMessage(
         inbound_message_id=inbound_direct.id,
@@ -827,6 +832,27 @@ def test_timeline_builds_inbound_and_all_supported_outbound_associations(
         status=OutboundMessageStatus.SENT,
         created_at=base_time + timedelta(minutes=7),
     )
+    list_outbound = OutboundWhatsAppMessage(
+        inbound_event_id=list_event.id,
+        complaint_id=complaint.id,
+        recipient=user.whatsapp_number,
+        body="Select a complaint to view its current status and details.",
+        interactive_buttons={
+            "type": "list",
+            "header_title": "Recent complaints",
+            "button_title": "View complaints",
+            "section_title": "Latest complaints",
+            "rows": [
+                {
+                    "id": str(complaint.id),
+                    "title": complaint.complaint_number,
+                    "description": "Road damage",
+                }
+            ],
+        },
+        status=OutboundMessageStatus.SENT,
+        created_at=base_time + timedelta(minutes=8),
+    )
 
     db_session.add_all(
         [
@@ -834,6 +860,7 @@ def test_timeline_builds_inbound_and_all_supported_outbound_associations(
             linked_event_outbound,
             multiply_linked_outbound,
             unlinked_unsupported_outbound,
+            list_outbound,
         ]
     )
     db_session.flush()
@@ -848,7 +875,7 @@ def test_timeline_builds_inbound_and_all_supported_outbound_associations(
 
     assert len(detail.messages) == 2
     assert len(inbound_items) == 2
-    assert len(outbound_items) == 3
+    assert len(outbound_items) == 4
     assert all(
         item.id != unlinked_unsupported_outbound.id for item in detail.timeline
     )
@@ -890,6 +917,12 @@ def test_timeline_builds_inbound_and_all_supported_outbound_associations(
     assert multi_link_item.message_type == "INTERACTIVE"
     assert multi_link_item.interactive_buttons == [{"id": "yes", "title": "Yes"}]
     assert sum(item.id == multiply_linked_outbound.id for item in detail.timeline) == 1
+
+    list_item = next(item for item in outbound_items if item.id == list_outbound.id)
+    assert list_item.message_type == "INTERACTIVE"
+    assert list_item.interactive_buttons is None
+    assert list_item.interactive_list["button_title"] == "View complaints"
+    assert list_item.interactive_list["rows"][0]["title"] == "CMP-TIMELINE"
 
 
 def test_timeline_includes_status_notifications_and_outbound_statuses(db_session):

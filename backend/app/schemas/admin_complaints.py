@@ -69,6 +69,7 @@ class ConversationTimelineItem(BaseModel):
     interactive_reply_id: str | None = None
     interactive_reply_title: str | None = None
     interactive_buttons: list[dict[str, str]] | None = None
+    interactive_list: dict[str, object] | None = None
     outbound_status: OutboundMessageStatus | None = None
     provider_status: str | None = None
     provider_status_timestamp: datetime | None = None

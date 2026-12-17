@@ -16,6 +16,7 @@ from app.services.whatsapp_sender_service import (
     WhatsAppSendError,
     WhatsAppUncertainSendError,
     send_whatsapp_interactive_message,
+    send_whatsapp_list_message,
     send_whatsapp_text_message,
 )
 
@@ -179,11 +180,48 @@ async def dispatch_outbound_message(
                 text=outbound_message.body,
             )
         else:
-            response = await send_whatsapp_interactive_message(
-                recipient=outbound_message.recipient,
-                text=outbound_message.body,
-                buttons=outbound_message.interactive_buttons,
-            )
+            interactive_payload = outbound_message.interactive_buttons
+            if isinstance(interactive_payload, list):
+                response = await send_whatsapp_interactive_message(
+                    recipient=outbound_message.recipient,
+                    text=outbound_message.body,
+                    buttons=interactive_payload,
+                )
+            elif (
+                isinstance(interactive_payload, dict)
+                and interactive_payload.get("type") == "list"
+            ):
+                rows = interactive_payload.get("rows")
+                if not isinstance(rows, list) or not all(
+                    isinstance(row, dict) for row in rows
+                ):
+                    raise WhatsAppSendError(
+                        "Stored WhatsApp list message has invalid rows."
+                    )
+
+                header_title = interactive_payload.get("header_title")
+                button_title = interactive_payload.get("button_title")
+                section_title = interactive_payload.get("section_title")
+                if not all(
+                    isinstance(value, str)
+                    for value in (header_title, button_title, section_title)
+                ):
+                    raise WhatsAppSendError(
+                        "Stored WhatsApp list message is missing required labels."
+                    )
+
+                response = await send_whatsapp_list_message(
+                    recipient=outbound_message.recipient,
+                    text=outbound_message.body,
+                    rows=rows,
+                    header_title=header_title,
+                    button_title=button_title,
+                    section_title=section_title,
+                )
+            else:
+                raise WhatsAppSendError(
+                    "Stored WhatsApp interactive message has an unsupported format."
+                )
 
         if not isinstance(response, dict):
             raise WhatsAppUncertainSendError(

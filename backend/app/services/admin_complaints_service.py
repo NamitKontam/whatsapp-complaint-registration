@@ -250,7 +250,19 @@ def get_complaint_detail(
                 else "TEXT"
             ),
             text=outbound.body,
-            interactive_buttons=outbound.interactive_buttons,
+            interactive_buttons=(
+                outbound.interactive_buttons
+                if isinstance(outbound.interactive_buttons, list)
+                else None
+            ),
+            interactive_list=(
+                outbound.interactive_buttons
+                if (
+                    isinstance(outbound.interactive_buttons, dict)
+                    and outbound.interactive_buttons.get("type") == "list"
+                )
+                else None
+            ),
             outbound_status=outbound.status,
             provider_status=outbound.provider_status,
             provider_status_timestamp=outbound.provider_status_timestamp,

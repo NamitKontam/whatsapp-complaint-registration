@@ -143,6 +143,92 @@ def test_send_interactive_message_success(monkeypatch):
     }
 
 
+def test_send_list_message_success(monkeypatch):
+    configure_settings(monkeypatch)
+    response = httpx.Response(
+        200,
+        json={"messages": [{"id": "wamid.list-id"}]},
+        request=httpx.Request("POST", "https://graph.facebook.com/"),
+    )
+    mock_client = mock_http_client(monkeypatch, response)
+    rows = [
+        {
+            "id": "c1",
+            "title": "CMP-000001",
+            "description": "Water leak · 17 Dec 2026",
+        },
+        {"id": "c2", "title": "CMP-000002", "description": "Road damage"},
+    ]
+
+    result = asyncio.run(
+        sender.send_whatsapp_list_message(
+            recipient="919876543210",
+            text="Select a complaint to view its current status and details.",
+            rows=rows,
+        )
+    )
+
+    assert result["messages"][0]["id"] == "wamid.list-id"
+    call = mock_client.post.call_args
+    assert call.kwargs["json"] == {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": "919876543210",
+        "type": "interactive",
+        "interactive": {
+            "type": "list",
+            "header": {"type": "text", "text": "Recent complaints"},
+            "body": {
+                "text": "Select a complaint to view its current status and details."
+            },
+            "action": {
+                "button": "View complaints",
+                "sections": [
+                    {
+                        "title": "Latest complaints",
+                        "rows": rows,
+                    }
+                ],
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],
+        [
+            {"id": str(index), "title": f"Complaint {index}"}
+            for index in range(11)
+        ],
+        [{"id": "duplicate", "title": "One"}, {"id": "duplicate", "title": "Two"}],
+        [{"id": "1", "title": "T" * 25}],
+        [{"id": "1", "title": "Valid", "description": "D" * 73}],
+    ],
+)
+def test_send_list_message_rejects_invalid_rows(monkeypatch, rows):
+    configure_settings(monkeypatch)
+    mock_client = mock_http_client(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json={"messages": [{"id": "wamid.unused"}]},
+            request=httpx.Request("POST", "https://graph.facebook.com/"),
+        ),
+    )
+
+    with pytest.raises(sender.WhatsAppSendError):
+        asyncio.run(
+            sender.send_whatsapp_list_message(
+                recipient="919876543210",
+                text="Select a complaint.",
+                rows=rows,
+            )
+        )
+    mock_client.post.assert_not_awaited()
+
+
 def test_send_text_message_http_error(monkeypatch):
     configure_settings(monkeypatch)
 

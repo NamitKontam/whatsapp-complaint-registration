@@ -55,6 +55,7 @@ from app.services.whatsapp_media_service import (
 )
 from app.services.whatsapp_payload_service import ParsedWebhookPayload
 from app.services.whatsapp_reply_service import (
+    InteractiveWhatsAppListReply,
     InteractiveWhatsAppReply,
     get_whatsapp_reply,
 )
@@ -170,6 +171,21 @@ def create_interactive_button_message(
             reply_type=InteractiveReplyType.BUTTON,
             reply_id=reply_id,
             title=reply_id,
+        ),
+    )
+
+
+def create_interactive_list_message(
+    reply_id: str,
+    whatsapp_message_id: str,
+) -> IncomingWhatsAppMessage:
+    return create_incoming_message(
+        MessageKind.INTERACTIVE,
+        whatsapp_message_id=whatsapp_message_id,
+        interactive_reply=InteractiveReply(
+            reply_type=InteractiveReplyType.LIST,
+            reply_id=reply_id,
+            title="Selected complaint",
         ),
     )
 
@@ -1043,8 +1059,224 @@ def test_visible_complaint_status_qualifies_for_returning_user_menu(
     )
 
     assert status_result.complaint_statuses == (
-        (complaint.complaint_number, visible_status),
+        processing_service.ComplaintStatusSummary(
+            complaint_id=complaint.id,
+            complaint_number=complaint.complaint_number,
+            status=visible_status,
+            created_at=complaint.created_at,
+            description="No description provided",
+        ),
     )
+
+    list_reply = get_whatsapp_reply(status_result)
+    assert isinstance(list_reply, InteractiveWhatsAppListReply)
+    assert list_reply.rows[0]["id"] == str(complaint.id)
+
+
+def test_status_list_contains_latest_five_with_original_descriptions(db_session):
+    user = get_or_create_user(db_session, "919876543212")
+    base_time = datetime(2026, 12, 1, tzinfo=UTC)
+    complaints = []
+
+    for index in range(6):
+        created_at = base_time + timedelta(days=index)
+        complaint = Complaint(
+            user_id=user.id,
+            complaint_number=f"CMP-LIST-{index}",
+            status=ComplaintStatus.SUBMITTED,
+            conversation_state=ConversationState.COMPLETED,
+            created_at=created_at,
+        )
+        db_session.add(complaint)
+        db_session.flush()
+        db_session.add(
+            ComplaintMessage(
+                complaint_id=complaint.id,
+                whatsapp_message_id=f"wamid.list-description-{index}",
+                message_type=MessageType.TEXT,
+                text_content=(
+                    "  Original\tissue 5 — café & road "
+                    if index == 5
+                    else f"  Original   issue {index}\nnear the road "
+                ),
+                created_at=created_at + timedelta(minutes=1),
+            )
+        )
+        complaints.append(complaint)
+    db_session.flush()
+
+    result, event = process_incoming_message_with_inbox_event(
+        db=db_session,
+        message=create_interactive_button_message(
+            "menu_view_status",
+            "wamid.status-list-five",
+        ).model_copy(update={"whatsapp_number": "919876543212"}),
+    )
+
+    reply = get_whatsapp_reply(result)
+    assert isinstance(reply, InteractiveWhatsAppListReply)
+    assert [row["id"] for row in reply.rows] == [
+        str(complaints[index].id) for index in range(5, 0, -1)
+    ]
+    assert [row["title"] for row in reply.rows] == [
+        f"CMP-LIST-{index}" for index in range(5, 0, -1)
+    ]
+    assert len({row["id"] for row in reply.rows}) == len(reply.rows)
+    assert all(len(row["title"]) <= 24 for row in reply.rows)
+    assert all(len(row["description"]) <= 72 for row in reply.rows)
+    assert reply.rows[0]["description"].startswith(
+        "Original issue 5 — café & road"
+    )
+
+    assert len(reply.rows) == 5
+    outbound = (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(inbound_event_id=event.id)
+        .one()
+    )
+    assert outbound.interactive_buttons["type"] == "list"
+    assert outbound.interactive_buttons["rows"] == list(reply.rows)
+    assert outbound.complaint_id is None
+
+
+def test_status_list_uses_safe_description_for_media_only_complaint(db_session):
+    user = get_or_create_user(db_session, "919876543212")
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number="CMP-MEDIA-ONLY",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+    db_session.add(
+        ComplaintMessage(
+            complaint_id=complaint.id,
+            whatsapp_message_id="wamid.media-only",
+            message_type=MessageType.IMAGE,
+            media_id="meta-media",
+            caption=" \n\t ",
+        )
+    )
+    db_session.flush()
+
+    result, _ = process_incoming_message_with_inbox_event(
+        db=db_session,
+        message=create_interactive_button_message(
+            "menu_view_status",
+            "wamid.status-media-only",
+        ).model_copy(update={"whatsapp_number": "919876543212"}),
+    )
+
+    reply = get_whatsapp_reply(result)
+    assert isinstance(reply, InteractiveWhatsAppListReply)
+    assert reply.rows[0]["description"].startswith("Photo complaint ·")
+
+
+def test_list_selection_is_scoped_to_sender_and_preserves_unrelated_draft(
+    db_session,
+):
+    user = get_or_create_user(db_session, "919876543212")
+    other_user = get_or_create_user(db_session, "919876543213")
+    selected = Complaint(
+        user_id=user.id,
+        complaint_number="CMP-SELECTED",
+        status=ComplaintStatus.UNDER_REVIEW,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    draft = Complaint(
+        user_id=user.id,
+        status=ComplaintStatus.DRAFT,
+        conversation_state=ConversationState.ASKING_FOR_MORE_INFO,
+    )
+    foreign = Complaint(
+        user_id=other_user.id,
+        complaint_number="CMP-FOREIGN",
+        status=ComplaintStatus.RESOLVED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    ineligible = Complaint(
+        user_id=user.id,
+        status=ComplaintStatus.ABANDONED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add_all([selected, draft, foreign, ineligible])
+    db_session.flush()
+    db_session.add(
+        ComplaintMessage(
+            complaint_id=selected.id,
+            whatsapp_message_id="wamid.selected-description",
+            message_type=MessageType.TEXT,
+            text_content="Road is damaged near the school",
+        )
+    )
+    db_session.flush()
+    original_draft_state = draft.conversation_state
+
+    result, event = process_incoming_message_with_inbox_event(
+        db=db_session,
+        message=create_interactive_list_message(
+            str(selected.id),
+            "wamid.list-select-valid",
+        ).model_copy(update={"whatsapp_number": "919876543212"}),
+    )
+
+    reply = get_whatsapp_reply(result)
+    assert result.selected_status_complaint is not None
+    assert result.selected_status_complaint.complaint_id == selected.id
+    assert isinstance(reply, str)
+    assert "CMP-SELECTED" in reply
+    assert "Under Review" in reply
+    assert "Road is damaged near the school" in reply
+    assert draft.conversation_state == original_draft_state
+
+    selected_outbound = (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(inbound_event_id=event.id)
+        .one()
+    )
+    # Selection replies are linked to the selected complaint, never the active draft.
+    assert selected_outbound.complaint_id == selected.id
+    processing_service._enqueue_outbound_reply(
+        db_session,
+        result,
+        "919876543212",
+        inbox_event_id=event.id,
+    )
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(inbound_event_id=event.id)
+        .count()
+        == 1
+    )
+
+    invalid_ids = (
+        ("not-a-uuid", "malformed"),
+        (str(uuid.uuid4()), "unknown"),
+        (str(foreign.id), "foreign"),
+        (str(ineligible.id), "ineligible"),
+    )
+    for selected_id, suffix in invalid_ids:
+        invalid_result, event = process_incoming_message_with_inbox_event(
+            db=db_session,
+            message=create_interactive_list_message(
+                selected_id,
+                f"wamid.list-select-{suffix}",
+            ).model_copy(update={"whatsapp_number": "919876543212"}),
+        )
+        invalid_reply = get_whatsapp_reply(invalid_result)
+        assert invalid_result.selected_status_complaint is None
+        assert invalid_result.status_selection is True
+        assert "couldn't find that complaint" in invalid_reply
+        assert "CMP-FOREIGN" not in invalid_reply
+        outbound = (
+            db_session.query(OutboundWhatsAppMessage)
+            .filter_by(inbound_event_id=event.id)
+            .one()
+        )
+        assert outbound.complaint_id is None
+
+    assert db_session.query(ComplaintMessage).count() == 1
 
 
 def test_greeting_preserves_active_draft_and_conversation_state(
