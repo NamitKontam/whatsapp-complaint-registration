@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, MapPin, Image as ImageIcon, Mic } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import ComplaintMediaPreview from "../components/ComplaintMediaPreview";
@@ -21,6 +21,12 @@ import {
   getLocationDisplayLabel,
 } from "../utils/locationDisplay.js";
 import { formatWhatsAppPhoneNumber } from "../utils/phoneDisplay.js";
+import {
+  getAvailableComplaintStatuses,
+  getComplaintStatusLabel,
+  isCurrentStatusUpdateRequest,
+  getSelectedComplaintStatus,
+} from "../utils/complaintStatus.js";
 
 export function ComplaintCustomerIdentity({ customerName, whatsappNumber }) {
   return (
@@ -33,23 +39,104 @@ export function ComplaintCustomerIdentity({ customerName, whatsappNumber }) {
   );
 }
 
+export function ComplaintStatusControls({
+  status,
+  selectedStatus,
+  saving,
+  onStatusChange,
+  onRequestUpdate,
+}) {
+  const statuses = getAvailableComplaintStatuses(status);
+  const nextStatuses = statuses.slice(1);
+
+  if (nextStatuses.length === 0) {
+    return (
+      <div aria-labelledby="complaint-status-label">
+        <span
+          id="complaint-status-label"
+          className="mb-1.5 block text-xs font-medium text-muted"
+        >
+          Status
+        </span>
+        <p className="text-sm text-ink">{getComplaintStatusLabel(status)}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-2">
+      <label
+        htmlFor="complaint-status"
+        className="sr-only"
+      >
+        Complaint status
+      </label>
+      <select
+        id="complaint-status"
+        aria-label="Complaint status"
+        value={selectedStatus}
+        onChange={(event) => onStatusChange(event.target.value)}
+        className="rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition duration-150 focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
+      >
+        {statuses.map((value) => (
+          <option key={value} value={value}>
+            {getComplaintStatusLabel(value)}
+          </option>
+        ))}
+      </select>
+      <button
+        type="button"
+        disabled={saving || !nextStatuses.includes(selectedStatus)}
+        onClick={onRequestUpdate}
+        className="rounded-lg bg-wa-teal px-4 py-2 text-sm font-semibold text-white transition duration-150 hover:bg-wa-teal-dark disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        Update Status
+      </button>
+    </div>
+  );
+}
+
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout } = useAuth();
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [selectedStatus, setSelectedStatus] = useState("");
+  const [statusSelection, setStatusSelection] = useState(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState("");
+  const savingRef = useRef(false);
+  const activeComplaintViewRef = useRef(null);
+  const activeStatusRequestRef = useRef(null);
+  const selectedStatus = detail
+    ? getSelectedComplaintStatus(
+        statusSelection,
+        complaintId,
+        detail.status
+      )
+    : "";
+
+  useLayoutEffect(() => {
+    const view = {};
+    activeComplaintViewRef.current = view;
+    setSaving(false);
+
+    return () => {
+      if (activeComplaintViewRef.current === view) {
+        activeComplaintViewRef.current = null;
+      }
+    };
+  }, [complaintId, token]);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setStatusSelection(null);
+    setConfirmOpen(false);
     fetchComplaintDetail(token, complaintId)
       .then((res) => {
         if (active) {
           setDetail(res);
-          setSelectedStatus(res.status);
+          setStatusSelection({ complaintId, status: res.status });
         }
       })
       .catch((err) => {
@@ -64,6 +151,19 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
   }, [token, complaintId, logout]);
 
   async function handleConfirmStatus() {
+    if (
+      savingRef.current ||
+      !detail ||
+      !getAvailableComplaintStatuses(detail.status)
+        .slice(1)
+        .includes(selectedStatus)
+    ) {
+      return;
+    }
+
+    const request = { view: activeComplaintViewRef.current };
+    activeStatusRequestRef.current = request;
+    savingRef.current = true;
     setSaving(true);
     try {
       const updated = await updateComplaintStatus(
@@ -71,12 +171,42 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
         complaintId,
         selectedStatus
       );
+      if (
+        !isCurrentStatusUpdateRequest(
+          request,
+          activeStatusRequestRef.current,
+          activeComplaintViewRef.current
+        )
+      ) {
+        return;
+      }
+
       setDetail((prev) => ({ ...prev, status: updated.status }));
+      setStatusSelection({ complaintId, status: updated.status });
       setConfirmOpen(false);
-      setToast(`Status updated to ${updated.status.replace("_", " ")}`);
-      setTimeout(() => setToast(""), 3000);
+      setToast(`Status updated to ${getComplaintStatusLabel(updated.status)}`);
+      setTimeout(() => {
+        if (
+          isCurrentStatusUpdateRequest(
+            request,
+            activeStatusRequestRef.current,
+            activeComplaintViewRef.current
+          )
+        ) {
+          setToast("");
+        }
+      }, 3000);
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (
+        isCurrentStatusUpdateRequest(
+          request,
+          activeStatusRequestRef.current,
+          activeComplaintViewRef.current
+        )
+      ) {
+        setSaving(false);
+      }
     }
   }
 
@@ -119,26 +249,15 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <select
-            value={selectedStatus}
-            onChange={(e) => setSelectedStatus(e.target.value)}
-            className="rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition duration-150 focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
-          >
-            <option value="SUBMITTED">Submitted</option>
-            <option value="UNDER_REVIEW">Under Review</option>
-            <option value="RESOLVED">Resolved</option>
-            <option value="REJECTED">Rejected</option>
-          </select>
-          <button
-            type="button"
-            disabled={selectedStatus === detail.status}
-            onClick={() => setConfirmOpen(true)}
-            className="rounded-lg bg-wa-teal px-4 py-2 text-sm font-semibold text-white transition duration-150 hover:bg-wa-teal-dark disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Update Status
-          </button>
-        </div>
+        <ComplaintStatusControls
+          status={detail.status}
+          selectedStatus={selectedStatus}
+          saving={saving}
+          onStatusChange={(status) =>
+            setStatusSelection({ complaintId, status })
+          }
+          onRequestUpdate={() => setConfirmOpen(true)}
+        />
       </div>
 
       {/* WhatsApp Chat View */}
@@ -296,7 +415,7 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
               </span>{" "}
               to{" "}
               <span className="font-semibold text-ink">
-                {selectedStatus.replace("_", " ")}
+                {getComplaintStatusLabel(selectedStatus)}
               </span>
               ?
             </p>
