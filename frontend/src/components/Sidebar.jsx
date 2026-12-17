@@ -41,8 +41,10 @@ export default function Sidebar({
   return (
     <>
       {isOpen && (
-        <div
-          className="fixed inset-0 z-20 bg-slate-900/50 lg:hidden"
+        <button
+          type="button"
+          aria-label="Close sidebar"
+          className="fixed inset-0 z-20 bg-slate-900/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white lg:hidden"
           onClick={onClose}
         />
       )}

@@ -32,6 +32,12 @@ export function resolveComplaintCustomerDisplay(item) {
   };
 }
 
+export function activateComplaintRowOnKeyDown(event, onActivate) {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  onActivate();
+}
+
 export default function ComplaintsPage({ onSelectComplaint }) {
   const { token, logout } = useAuth();
   const [filters, dispatch] = useReducer(
@@ -237,8 +243,16 @@ export default function ComplaintsPage({ onSelectComplaint }) {
                   return (
                     <tr
                       key={item.id}
+                      role="link"
+                      tabIndex={0}
+                      aria-label={`View complaint ${item.complaint_number}`}
                       onClick={() => onSelectComplaint(item.id)}
-                      className="cursor-pointer transition duration-150 hover:bg-[#E7F8EE] dark:hover:bg-[#1F2C33]"
+                      onKeyDown={(event) =>
+                        activateComplaintRowOnKeyDown(event, () =>
+                          onSelectComplaint(item.id)
+                        )
+                      }
+                      className="cursor-pointer transition duration-150 hover:bg-[#E7F8EE] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-wa-teal dark:hover:bg-[#1F2C33]"
                     >
                       <td className="whitespace-nowrap px-4 py-3.5 font-semibold text-wa-teal dark:text-wa-green">
                         {item.complaint_number}
