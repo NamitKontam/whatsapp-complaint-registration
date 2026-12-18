@@ -1,3 +1,4 @@
+import uuid
 from datetime import datetime
 
 from pydantic import BaseModel
@@ -6,6 +7,7 @@ from app.models.complaint import ComplaintStatus
 
 
 class RecentComplaintItem(BaseModel):
+    id: uuid.UUID
     complaint_number: str
     customer_name: str
     whatsapp_profile_name: str | None = None

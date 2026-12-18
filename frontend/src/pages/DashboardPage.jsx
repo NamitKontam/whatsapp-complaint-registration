@@ -186,6 +186,7 @@ export default function DashboardPage() {
                   <StatusChart summary={summary} />
                   <RecentComplaints
                     complaints={summary.recent_complaints}
+                    onSelectComplaint={(id) => setSelectedComplaintId(id)}
                     onViewAll={() => setActivePage("complaints")}
                   />
                 </>

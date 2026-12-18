@@ -44,6 +44,7 @@ def get_dashboard_summary(
 
     recent_complaints = [
         RecentComplaintItem(
+            id=complaint.id,
             complaint_number=complaint.complaint_number or str(complaint.id),
             customer_name=user.whatsapp_profile_name or user.whatsapp_number,
             whatsapp_profile_name=user.whatsapp_profile_name,

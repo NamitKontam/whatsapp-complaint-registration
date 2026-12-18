@@ -66,6 +66,7 @@ def test_dashboard_summary_counts_and_recent_complaints(db_session):
     assert summary.rejected == 1
     assert len(summary.recent_complaints) == 2
     assert summary.recent_complaints[0].complaint_number == "CMP-2026-004"
+    assert summary.recent_complaints[0].id == complaints[3].id
     assert summary.recent_complaints[0].customer_name == "Example WhatsApp"
     assert (
         summary.recent_complaints[0].whatsapp_profile_name

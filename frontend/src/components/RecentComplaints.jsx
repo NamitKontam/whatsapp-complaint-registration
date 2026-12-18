@@ -23,7 +23,11 @@ export function resolveRecentComplaintCustomerDisplay(item) {
   };
 }
 
-export default function RecentComplaints({ complaints, onViewAll }) {
+export default function RecentComplaints({
+  complaints,
+  onSelectComplaint,
+  onViewAll,
+}) {
   const [page, setPage] = useState(1);
   const totalPages = Math.max(1, Math.ceil(complaints.length / PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
@@ -84,8 +88,18 @@ export default function RecentComplaints({ complaints, onViewAll }) {
 
                 return (
                   <tr
-                    key={item.complaint_number}
-                    className="transition duration-150 hover:bg-[#E7F8EE] dark:hover:bg-[#1F2C33]"
+                    key={item.id}
+                    role="link"
+                    tabIndex={0}
+                    aria-label={`View complaint ${item.complaint_number}`}
+                    onClick={() => onSelectComplaint(item.id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        onSelectComplaint(item.id);
+                      }
+                    }}
+                    className="cursor-pointer transition duration-150 hover:bg-[#E7F8EE] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-wa-teal dark:hover:bg-[#1F2C33]"
                   >
                     <td className="whitespace-nowrap px-4 py-3.5 font-semibold text-wa-teal dark:text-wa-green">
                       {item.complaint_number}
