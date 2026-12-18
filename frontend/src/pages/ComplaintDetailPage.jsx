@@ -1,10 +1,18 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, MapPin, Image as ImageIcon, Mic } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  MapPin,
+  Image as ImageIcon,
+  Mic,
+} from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import ComplaintMediaPreview from "../components/ComplaintMediaPreview";
 import ComplaintAudioPlayer from "../components/ComplaintAudioPlayer";
+import ComplaintStatusBadge from "../components/ComplaintStatusBadge";
 import {
   fetchComplaintDetail,
+  fetchComplaintStatusHistory,
   updateComplaintStatus,
 } from "../services/adminApi";
 import {
@@ -96,10 +104,91 @@ export function ComplaintStatusControls({
   );
 }
 
+export function ComplaintStatusHistorySection({
+  items,
+  loading,
+  error,
+}) {
+  return (
+    <section
+      aria-labelledby="complaint-status-history-title"
+      className="rounded-xl border border-line bg-white p-5 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#111B21]"
+    >
+      <h3
+        id="complaint-status-history-title"
+        className="mb-5 text-base font-semibold text-ink"
+      >
+        Complaint Status History
+      </h3>
+
+      {loading ? (
+        <p role="status" className="text-sm text-muted">
+          Loading status history...
+        </p>
+      ) : error ? (
+        <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+          {error}
+        </p>
+      ) : items.length === 0 ? (
+        <p className="text-sm text-muted">No status changes recorded yet.</p>
+      ) : (
+        <ol className="relative ml-1 border-l-2 border-line pl-5">
+          {items.map((item) => {
+            const changedBy =
+              typeof item.changed_by_admin_name === "string" &&
+              item.changed_by_admin_name.trim()
+                ? item.changed_by_admin_name.trim()
+                : "Unknown admin";
+
+            return (
+              <li
+                key={item.id}
+                className="relative pb-6 last:pb-0"
+              >
+                <span
+                  aria-hidden="true"
+                  className="absolute -left-[27px] top-1.5 h-3 w-3 rounded-full border-2 border-white bg-wa-teal ring-2 ring-wa-teal/20 dark:border-[#111B21]"
+                />
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ComplaintStatusBadge status={item.old_status} />
+                    <ArrowRight
+                      className="h-4 w-4 text-muted"
+                      aria-hidden="true"
+                    />
+                    <ComplaintStatusBadge status={item.new_status} />
+                  </div>
+                  <p className="text-sm text-body">
+                    Changed by: <span className="font-medium text-ink">{changedBy}</span>
+                  </p>
+                  <time
+                    dateTime={item.created_at}
+                    className="block text-xs text-muted"
+                  >
+                    {new Date(item.created_at).toLocaleString()}
+                  </time>
+                  {item.remarks && (
+                    <p className="text-sm text-muted">
+                      Remarks: {item.remarks}
+                    </p>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </section>
+  );
+}
+
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout } = useAuth();
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [statusHistory, setStatusHistory] = useState([]);
+  const [statusHistoryLoading, setStatusHistoryLoading] = useState(true);
+  const [statusHistoryError, setStatusHistoryError] = useState("");
   const [statusSelection, setStatusSelection] = useState(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -149,6 +238,28 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
       active = false;
     };
   }, [token, complaintId, logout]);
+
+  useEffect(() => {
+    if (!detail) return undefined;
+    let active = true;
+    setStatusHistoryLoading(true);
+    setStatusHistoryError("");
+    fetchComplaintStatusHistory(token, complaintId)
+      .then((res) => {
+        if (active) setStatusHistory(res.items);
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (err.message === "UNAUTHORIZED") logout();
+        setStatusHistoryError(err.message);
+      })
+      .finally(() => {
+        if (active) setStatusHistoryLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, complaintId, detail?.status, logout]);
 
   async function handleConfirmStatus() {
     if (
@@ -259,6 +370,12 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
           onRequestUpdate={() => setConfirmOpen(true)}
         />
       </div>
+
+      <ComplaintStatusHistorySection
+        items={statusHistory}
+        loading={statusHistoryLoading}
+        error={statusHistoryError}
+      />
 
       {/* WhatsApp Chat View */}
       <div className="rounded-xl border border-line bg-[#EFEAE2] p-5 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#0B141A]">

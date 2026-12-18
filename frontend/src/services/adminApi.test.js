@@ -8,6 +8,7 @@ import {
   fetchAdminActivity,
   fetchComplaints,
   fetchComplaintMedia,
+  fetchComplaintStatusHistory,
   updateAdminActivation,
   updateAdminProfile,
   updateAdminRole,
@@ -71,6 +72,38 @@ test("Admin listing serializes filters and preserves false and zero", async () =
   assert.equal(requestOptions.headers["Content-Type"], "application/json");
 });
 
+test("Admin listing serializes search, role, activation, sorting, and pagination", async () => {
+  let requestUrl;
+
+  await withMockedFetch(
+    async (url) => {
+      requestUrl = url;
+      return jsonResponse(200, {
+        items: [],
+        total: 0,
+        page: 3,
+        page_size: 20,
+      });
+    },
+    async () => {
+      await fetchAdminAccounts("admin-token", {
+        page: 3,
+        pageSize: 20,
+        search: "Mei & Co",
+        role: "SUPER_ADMIN",
+        isActive: false,
+        sortBy: "email",
+        sortOrder: "asc",
+      });
+    }
+  );
+
+  assert.equal(
+    requestUrl,
+    "/api/admin/management?page=3&page_size=20&search=Mei+%26+Co&role=SUPER_ADMIN&is_active=false&sort_by=email&sort_order=asc"
+  );
+});
+
 test("complaint listing serializes server-side filters and sorting", async () => {
   const token = "admin-token";
   let requestUrl;
@@ -109,6 +142,34 @@ test("complaint listing serializes server-side filters and sorting", async () =>
     ["q", "streetlight"],
     ["status", "UNDER_REVIEW"],
   ]);
+  assert.equal(requestOptions.headers.Authorization, `Bearer ${token}`);
+});
+
+test("complaint status history uses the complaint-specific history endpoint", async () => {
+  const token = "admin-token";
+  const complaintId = "complaint-uuid";
+  const responseBody = { items: [] };
+  let requestUrl;
+  let requestOptions;
+
+  await withMockedFetch(
+    async (url, options) => {
+      requestUrl = url;
+      requestOptions = options;
+      return jsonResponse(200, responseBody);
+    },
+    async () => {
+      assert.deepEqual(
+        await fetchComplaintStatusHistory(token, complaintId),
+        responseBody
+      );
+    }
+  );
+
+  assert.equal(
+    requestUrl,
+    `/api/admin/complaints/${complaintId}/history`
+  );
   assert.equal(requestOptions.headers.Authorization, `Bearer ${token}`);
 });
 

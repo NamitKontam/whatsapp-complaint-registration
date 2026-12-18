@@ -6,6 +6,7 @@ import { createServer } from "vite";
 
 let server;
 let ComplaintStatusControls;
+let ComplaintStatusHistorySection;
 let getAvailableComplaintStatuses;
 let getSelectedComplaintStatus;
 let getComplaintStatusLabel;
@@ -22,6 +23,8 @@ before(async () => {
     server.ssrLoadModule("/src/utils/complaintStatus.js"),
   ]);
   ComplaintStatusControls = complaintDetail.ComplaintStatusControls;
+  ComplaintStatusHistorySection =
+    complaintDetail.ComplaintStatusHistorySection;
   getAvailableComplaintStatuses =
     complaintStatus.getAvailableComplaintStatuses;
   getSelectedComplaintStatus =
@@ -60,6 +63,16 @@ function renderStatusControls(status, selectedStatus = status, saving = false) {
   );
 }
 
+function renderStatusHistory(items, loading = false, error = "") {
+  return renderToStaticMarkup(
+    createElement(ComplaintStatusHistorySection, {
+      items,
+      loading,
+      error,
+    })
+  );
+}
+
 test("available status choices include only the current and legal next statuses", () => {
   for (const [status, expectedOptions] of statusCases) {
     assert.deepEqual(
@@ -69,6 +82,51 @@ test("available status choices include only the current and legal next statuses"
     );
   }
   assert.deepEqual(getAvailableComplaintStatuses("UNKNOWN"), []);
+});
+
+test("status history renders ordered transitions, admin names, dates, and remarks", () => {
+  const markup = renderStatusHistory([
+    {
+      id: "history-one",
+      old_status: "SUBMITTED",
+      new_status: "UNDER_REVIEW",
+      changed_by_admin_name: "First Admin",
+      created_at: "2026-12-10T10:00:00Z",
+      remarks: "Initial review",
+    },
+    {
+      id: "history-two",
+      old_status: "UNDER_REVIEW",
+      new_status: "RESOLVED",
+      changed_by_admin_name: "Super Admin",
+      created_at: "2026-12-10T11:00:00Z",
+      remarks: null,
+    },
+  ]);
+
+  assert.match(markup, /Complaint Status History/);
+  assert.match(markup, /SUBMITTED/);
+  assert.match(markup, /UNDER REVIEW/);
+  assert.match(markup, /RESOLVED/);
+  assert.ok(markup.indexOf("First Admin") < markup.indexOf("Super Admin"));
+  assert.match(markup, /dateTime="2026-12-10T10:00:00Z"/);
+  assert.match(markup, /Remarks: Initial review/);
+  assert.doesNotMatch(markup, /Remarks: null/);
+});
+
+test("status history renders loading, error, and empty states", () => {
+  assert.match(
+    renderStatusHistory([], true),
+    /role="status"[^>]*>Loading status history/
+  );
+  assert.match(
+    renderStatusHistory([], false, "History unavailable"),
+    /role="alert"[^>]*>History unavailable/
+  );
+  assert.match(
+    renderStatusHistory([]),
+    /No status changes recorded yet/
+  );
 });
 
 test("editable status controls label the current status and disable update until changed", () => {

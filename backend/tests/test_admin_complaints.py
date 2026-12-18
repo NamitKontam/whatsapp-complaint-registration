@@ -473,6 +473,20 @@ def test_complaint_media_endpoint_requires_admin_authentication(
     assert response.status_code == 401
 
 
+def test_complaint_status_history_endpoint_requires_admin_authentication(
+    admin_media_client,
+    db_session,
+):
+    client, _ = admin_media_client
+    complaint, _, _ = _create_status_history_subject(db_session)
+
+    response = client.get(
+        f"/api/admin/complaints/{complaint.id}/history",
+    )
+
+    assert response.status_code == 401
+
+
 @pytest.mark.parametrize(
     "role",
     [AdminRole.ADMIN, AdminRole.SUPER_ADMIN],
@@ -564,6 +578,7 @@ def test_both_admin_roles_can_access_operational_complaint_endpoints(
     assert history.status_code == 200
     assert len(history.json()["items"]) == 1
     assert history.json()["items"][0]["changed_by_admin_id"] == str(admin.id)
+    assert history.json()["items"][0]["changed_by_admin_name"] == admin.name
 
     media = client.get(
         f"/api/admin/complaints/media/{message.id}",
@@ -1094,6 +1109,24 @@ def test_get_complaint_status_history_orders_records_and_attributes_admins(
                 created_at=first_time,
             ),
         ]
+    )
+    unrelated_complaint = Complaint(
+        user_id=complaint.user_id,
+        complaint_number="CMP-2026-HISTORY-OTHER",
+        status=ComplaintStatus.RESOLVED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(unrelated_complaint)
+    db_session.flush()
+    db_session.add(
+        ComplaintStatusHistory(
+            id=UUID(int=4),
+            complaint_id=unrelated_complaint.id,
+            old_status=ComplaintStatus.UNDER_REVIEW.value,
+            new_status=ComplaintStatus.RESOLVED.value,
+            changed_by_admin_id=second_admin.id,
+            created_at=first_time,
+        )
     )
     db_session.flush()
 

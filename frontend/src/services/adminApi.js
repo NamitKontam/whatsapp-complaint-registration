@@ -198,6 +198,13 @@ export function fetchComplaintDetail(token, complaintId) {
   return apiRequest(`/api/admin/complaints/${complaintId}`, token);
 }
 
+export function fetchComplaintStatusHistory(token, complaintId) {
+  return apiRequest(
+    `/api/admin/complaints/${complaintId}/history`,
+    token
+  );
+}
+
 export async function fetchComplaintMedia(token, messageId, { signal } = {}) {
   const res = await fetchApiResponse(
     `/api/admin/complaints/media/${encodeURIComponent(messageId)}`,
