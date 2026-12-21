@@ -7,6 +7,10 @@ from app.models.admin_activity_log import (
 from app.models.complaint import Complaint
 from app.models.complaint_category import ComplaintCategory
 from app.models.complaint_message import ComplaintMessage
+from app.models.complaint_routing_history import (
+    AssignmentSource,
+    ComplaintRoutingHistory,
+)
 from app.models.complaint_status_history import ComplaintStatusHistory
 from app.models.department import Department
 from app.models.department_category import DepartmentCategory
@@ -23,9 +27,11 @@ __all__ = [
     "AdminActivityLog",
     "AdminActivitySource",
     "AdminRole",
+    "AssignmentSource",
     "Complaint",
     "ComplaintCategory",
     "ComplaintMessage",
+    "ComplaintRoutingHistory",
     "ComplaintStatusHistory",
     "Department",
     "DepartmentCategory",
