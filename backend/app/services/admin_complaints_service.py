@@ -27,6 +27,7 @@ from app.models.inbound_whatsapp_event import (
 from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.user import User
 from app.schemas.admin_complaints import (
+    ComplaintAssignmentResponse,
     ComplaintClassificationResponse,
     ComplaintDetailResponse,
     ComplaintListItem,
@@ -534,6 +535,134 @@ def classify_complaint(
         complaint_number=complaint.complaint_number or str(complaint.id),
         department_id=department_id,
         category_id=category_id,
+        assigned_admin_id=complaint.assigned_admin_id,
+        status=complaint.status,
+    )
+
+
+def assign_complaint_admin(
+    db: Session,
+    *,
+    complaint_id: uuid.UUID,
+    admin_id: uuid.UUID,
+    changed_by_admin_id: uuid.UUID,
+) -> ComplaintAssignmentResponse:
+    """Assign or reassign a complaint to an eligible department Admin."""
+    complaint = db.scalar(
+        select(Complaint)
+        .where(Complaint.id == complaint_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if complaint is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Complaint not found",
+        )
+    if complaint.department_id is None or complaint.category_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Complaint must be classified before it can be assigned",
+        )
+    if complaint.status not in _CLASSIFIABLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Complaint cannot be assigned in its current status",
+        )
+
+    department = db.scalar(
+        select(Department)
+        .where(Department.id == complaint.department_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if department is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Complaint department no longer exists",
+        )
+    if not department.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot assign a complaint in an inactive department",
+        )
+
+    target_admin = db.scalar(
+        select(Admin)
+        .where(Admin.id == admin_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if target_admin is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Admin not found",
+        )
+    if target_admin.role is not AdminRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Only regular Admin accounts can be assigned complaints",
+        )
+    if not target_admin.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Inactive Admin accounts cannot be assigned complaints",
+        )
+
+    membership = db.scalar(
+        select(DepartmentMembership)
+        .where(
+            DepartmentMembership.department_id == complaint.department_id,
+            DepartmentMembership.admin_id == admin_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if membership is None or not membership.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "The Admin must have an active membership in the "
+                "complaint department"
+            ),
+        )
+
+    if complaint.assigned_admin_id == admin_id:
+        return ComplaintAssignmentResponse(
+            id=complaint.id,
+            complaint_number=complaint.complaint_number or str(complaint.id),
+            department_id=complaint.department_id,
+            category_id=complaint.category_id,
+            assigned_admin_id=admin_id,
+            status=complaint.status,
+        )
+
+    previous_admin_id = complaint.assigned_admin_id
+    history = ComplaintRoutingHistory(
+        complaint_id=complaint.id,
+        old_department_id=complaint.department_id,
+        new_department_id=complaint.department_id,
+        old_category_id=complaint.category_id,
+        new_category_id=complaint.category_id,
+        old_assigned_admin_id=previous_admin_id,
+        new_assigned_admin_id=admin_id,
+        changed_by_admin_id=changed_by_admin_id,
+        assignment_source=AssignmentSource.MANUAL,
+    )
+    complaint.assigned_admin_id = admin_id
+    try:
+        db.add(history)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    db.refresh(complaint)
+    return ComplaintAssignmentResponse(
+        id=complaint.id,
+        complaint_number=complaint.complaint_number or str(complaint.id),
+        department_id=complaint.department_id,
+        category_id=complaint.category_id,
         assigned_admin_id=complaint.assigned_admin_id,
         status=complaint.status,
     )

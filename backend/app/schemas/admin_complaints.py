@@ -107,6 +107,23 @@ class ComplaintClassificationResponse(BaseModel):
     status: ComplaintStatus
 
 
+class ComplaintAssignmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    admin_id: uuid.UUID
+
+
+class ComplaintAssignmentResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    complaint_number: str
+    department_id: uuid.UUID
+    category_id: uuid.UUID
+    assigned_admin_id: uuid.UUID
+    status: ComplaintStatus
+
+
 class ComplaintStatusUpdateRequest(BaseModel):
     status: ComplaintStatus
     remarks: str | None = Field(default=None, max_length=2000)

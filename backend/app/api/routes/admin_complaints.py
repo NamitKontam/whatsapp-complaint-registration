@@ -9,6 +9,8 @@ from app.db.session import get_db
 from app.models.admin import Admin, AdminRole
 from app.models.complaint import ComplaintStatus
 from app.schemas.admin_complaints import (
+    ComplaintAssignmentRequest,
+    ComplaintAssignmentResponse,
     ComplaintClassificationRequest,
     ComplaintClassificationResponse,
     ComplaintDetailResponse,
@@ -20,6 +22,7 @@ from app.schemas.admin_complaints import (
 from app.services.admin_complaints_service import (
     ComplaintSortField,
     ComplaintSortOrder,
+    assign_complaint_admin,
     classify_complaint,
     get_complaint_detail,
     get_complaint_media_path,
@@ -33,6 +36,27 @@ from app.services.complaint_status_notification_service import (
 )
 
 router = APIRouter(prefix="/admin/complaints", tags=["Admin Complaints"])
+
+
+@router.patch(
+    "/{complaint_id}/assignment",
+    response_model=ComplaintAssignmentResponse,
+)
+def patch_complaint_assignment(
+    complaint_id: uuid.UUID,
+    payload: ComplaintAssignmentRequest,
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.SUPER_ADMIN)
+    ),
+    db: Session = Depends(get_db),
+) -> ComplaintAssignmentResponse:
+    """Assign or reassign a complaint to a department Admin."""
+    return assign_complaint_admin(
+        db,
+        complaint_id=complaint_id,
+        admin_id=payload.admin_id,
+        changed_by_admin_id=current_admin.id,
+    )
 
 
 @router.patch(
