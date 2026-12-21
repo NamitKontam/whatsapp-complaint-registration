@@ -4,11 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_admin
+from app.api.dependencies import get_current_admin, require_admin_role
 from app.db.session import get_db
-from app.models.admin import Admin
+from app.models.admin import Admin, AdminRole
 from app.models.complaint import ComplaintStatus
 from app.schemas.admin_complaints import (
+    ComplaintClassificationRequest,
+    ComplaintClassificationResponse,
     ComplaintDetailResponse,
     ComplaintListResponse,
     ComplaintStatusHistoryResponse,
@@ -18,6 +20,7 @@ from app.schemas.admin_complaints import (
 from app.services.admin_complaints_service import (
     ComplaintSortField,
     ComplaintSortOrder,
+    classify_complaint,
     get_complaint_detail,
     get_complaint_media_path,
     get_complaint_status_history,
@@ -30,6 +33,28 @@ from app.services.complaint_status_notification_service import (
 )
 
 router = APIRouter(prefix="/admin/complaints", tags=["Admin Complaints"])
+
+
+@router.patch(
+    "/{complaint_id}/classification",
+    response_model=ComplaintClassificationResponse,
+)
+def patch_complaint_classification(
+    complaint_id: uuid.UUID,
+    payload: ComplaintClassificationRequest,
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.SUPER_ADMIN)
+    ),
+    db: Session = Depends(get_db),
+) -> ComplaintClassificationResponse:
+    """Classify or reclassify a complaint."""
+    return classify_complaint(
+        db,
+        complaint_id=complaint_id,
+        department_id=payload.department_id,
+        category_id=payload.category_id,
+        changed_by_admin_id=current_admin.id,
+    )
 
 
 @router.get("", response_model=ComplaintListResponse)

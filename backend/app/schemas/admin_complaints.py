@@ -3,7 +3,7 @@ from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.complaint import ComplaintStatus
 from app.models.complaint_message import MessageType
@@ -87,6 +87,24 @@ class ComplaintDetailResponse(BaseModel):
     created_at: datetime
     messages: list[ComplaintMessageItem]
     timeline: list[ConversationTimelineItem] = Field(default_factory=list)
+
+
+class ComplaintClassificationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    department_id: uuid.UUID
+    category_id: uuid.UUID
+
+
+class ComplaintClassificationResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    complaint_number: str
+    department_id: uuid.UUID
+    category_id: uuid.UUID
+    assigned_admin_id: uuid.UUID | None
+    status: ComplaintStatus
 
 
 class ComplaintStatusUpdateRequest(BaseModel):
