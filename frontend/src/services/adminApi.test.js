@@ -3,6 +3,8 @@ import test from "node:test";
 
 import {
   addDepartmentMember,
+  assignComplaint,
+  classifyComplaint,
   createComplaintCategory,
   createDepartment,
   createAdminAccount,
@@ -13,6 +15,7 @@ import {
   fetchAdminAccount,
   fetchAdminAccounts,
   fetchAdminActivity,
+  fetchAllActiveDepartments,
   fetchComplaintCategories,
   fetchComplaints,
   fetchComplaintMedia,
@@ -20,6 +23,7 @@ import {
   fetchDepartmentCategories,
   fetchDepartmentMembers,
   fetchDepartments,
+  distributeDepartmentComplaints,
   replaceDepartmentCategories,
   updateComplaintCategory,
   updateDepartment,
@@ -221,6 +225,111 @@ test("department management pagination helpers fetch all pages", async () => {
   );
 
   assert.equal(requests.length, 6);
+});
+
+test("routing API helpers use the authenticated complaint endpoints", async () => {
+  const calls = [
+    {
+      invoke: () =>
+        classifyComplaint(
+          "admin-token",
+          "complaint-1",
+          "department-1",
+          "category-1"
+        ),
+      path: "/api/admin/complaints/complaint-1/classification",
+      method: "PATCH",
+      body: {
+        department_id: "department-1",
+        category_id: "category-1",
+      },
+    },
+    {
+      invoke: () =>
+        assignComplaint("admin-token", "complaint-1", "admin-1"),
+      path: "/api/admin/complaints/complaint-1/assignment",
+      method: "PATCH",
+      body: { admin_id: "admin-1" },
+    },
+    {
+      invoke: () =>
+        distributeDepartmentComplaints("admin-token", "department-1"),
+      path: "/api/admin/departments/department-1/distribute-complaints",
+      method: "POST",
+    },
+  ];
+
+  for (const call of calls) {
+    let requestUrl;
+    let requestOptions;
+    await withMockedFetch(
+      async (url, options) => {
+        requestUrl = url;
+        requestOptions = options;
+        return jsonResponse(200, {});
+      },
+      async () => call.invoke()
+    );
+
+    assert.equal(requestUrl, call.path);
+    assert.equal(requestOptions.method, call.method);
+    assert.equal(requestOptions.headers.Authorization, "Bearer admin-token");
+    if (call.body) {
+      assert.deepEqual(JSON.parse(requestOptions.body), call.body);
+    }
+  }
+});
+
+test("routing API errors preserve the backend validation detail", async () => {
+  await withMockedFetch(
+    async () => jsonResponse(409, { detail: "Department category is inactive" }),
+    async () => {
+      await assert.rejects(
+        classifyComplaint(
+          "admin-token",
+          "complaint-1",
+          "department-1",
+          "category-1"
+        ),
+        (error) => {
+          assert.equal(error.status, 409);
+          assert.equal(error.message, "Department category is inactive");
+          return true;
+        }
+      );
+    }
+  );
+});
+
+test("active department helper fetches every page with active filtering", async () => {
+  const requests = [];
+  await withMockedFetch(
+    async (url) => {
+      const request = new URL(url, "http://localhost");
+      requests.push(request);
+      const page = Number(request.searchParams.get("page"));
+      return jsonResponse(200, {
+        items: [{ id: `department-${page}` }],
+        total: 101,
+        page,
+        page_size: 100,
+      });
+    },
+    async () => {
+      assert.deepEqual(
+        await fetchAllActiveDepartments("admin-token"),
+        [{ id: "department-1" }, { id: "department-2" }]
+      );
+    }
+  );
+
+  assert.equal(requests.length, 2);
+  for (const [index, request] of requests.entries()) {
+    assert.equal(request.pathname, "/api/admin/departments");
+    assert.equal(request.searchParams.get("page"), String(index + 1));
+    assert.equal(request.searchParams.get("page_size"), "100");
+    assert.equal(request.searchParams.get("is_active"), "true");
+  }
 });
 
 test("all Admin pages preserve active regular-Admin filters", async () => {

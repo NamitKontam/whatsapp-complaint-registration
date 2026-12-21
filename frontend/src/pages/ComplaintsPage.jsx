@@ -1,12 +1,21 @@
 import { useEffect, useReducer, useState } from "react";
 import { Search, Inbox, Phone } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
-import { fetchComplaints } from "../services/adminApi";
+import {
+  fetchAllActiveDepartments,
+  fetchComplaints,
+} from "../services/adminApi";
 import ComplaintStatusBadge from "../components/ComplaintStatusBadge";
+import ComplaintRoutingDialog from "../components/ComplaintRoutingDialog";
+import ComplaintRoutingAction from "../components/ComplaintRoutingAction";
+import SuperAdminComplaintDistributionControls from "../components/SuperAdminComplaintDistributionControls";
 import {
   formatWhatsAppPhoneNumber,
   isWhatsAppPhoneNumber,
 } from "../utils/phoneDisplay";
+import {
+  canManageComplaintRouting,
+} from "../utils/complaintRouting";
 import {
   buildComplaintsQuery,
   complaintFilterReducer,
@@ -39,7 +48,8 @@ export function activateComplaintRowOnKeyDown(event, onActivate) {
 }
 
 export default function ComplaintsPage({ onSelectComplaint }) {
-  const { token, logout } = useAuth();
+  const { token, admin, logout } = useAuth();
+  const canManageRouting = canManageComplaintRouting(admin?.role);
   const [filters, dispatch] = useReducer(
     complaintFilterReducer,
     INITIAL_COMPLAINT_FILTERS
@@ -48,6 +58,13 @@ export default function ComplaintsPage({ onSelectComplaint }) {
   const [data, setData] = useState({ items: [], total: 0 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [departments, setDepartments] = useState([]);
+  const [departmentsLoading, setDepartmentsLoading] = useState(false);
+  const [departmentsError, setDepartmentsError] = useState("");
+  const [departmentsRetryCount, setDepartmentsRetryCount] = useState(0);
+  const [routingComplaintId, setRoutingComplaintId] = useState(null);
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [successMessage, setSuccessMessage] = useState("");
   const totalCount =
     Number.isFinite(data.total) && Number.isInteger(data.total) && data.total >= 0
       ? data.total
@@ -59,6 +76,40 @@ export default function ComplaintsPage({ onSelectComplaint }) {
     filters.page >= 1
       ? Math.min(filters.page, totalPages)
       : 1;
+
+  useEffect(() => {
+    if (!canManageRouting) {
+      setDepartments([]);
+      return undefined;
+    }
+
+    let active = true;
+    setDepartmentsLoading(true);
+    setDepartmentsError("");
+    fetchAllActiveDepartments(token)
+      .then((loadedDepartments) => {
+        if (active) setDepartments(loadedDepartments);
+      })
+      .catch((requestError) => {
+        if (!active) return;
+        if (
+          requestError.status === 401 ||
+          requestError.message === "UNAUTHORIZED"
+        ) {
+          logout();
+        }
+        setDepartmentsError(
+          requestError.message || "Unable to load active departments."
+        );
+      })
+      .finally(() => {
+        if (active) setDepartmentsLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [canManageRouting, departmentsRetryCount, logout, token]);
 
   useEffect(() => {
     const timerId = setTimeout(() => {
@@ -99,6 +150,7 @@ export default function ComplaintsPage({ onSelectComplaint }) {
     currentPage,
     filters.sortBy,
     filters.sortOrder,
+    refreshVersion,
     logout,
   ]);
 
@@ -112,8 +164,55 @@ export default function ComplaintsPage({ onSelectComplaint }) {
     }
   }, [filters.page, currentPage, totalPages]);
 
+  const routingComplaint = data.items.find(
+    (item) => item.id === routingComplaintId
+  );
+
   return (
     <div className="space-y-4">
+      {canManageRouting && (
+        <SuperAdminComplaintDistributionControls
+          role={admin?.role}
+          departments={departments}
+          departmentsLoading={departmentsLoading}
+          departmentsError={departmentsError}
+          token={token}
+          onRefresh={() => setRefreshVersion((version) => version + 1)}
+          onUnauthorized={logout}
+        />
+      )}
+
+      {canManageRouting && departmentsLoading && (
+        <p role="status" className="text-sm text-muted">
+          Loading active departments...
+        </p>
+      )}
+      {canManageRouting && departmentsError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+        >
+          <p>{departmentsError}</p>
+          <button
+            type="button"
+            className="mt-2 font-semibold underline"
+            onClick={() =>
+              setDepartmentsRetryCount((count) => count + 1)
+            }
+          >
+            Retry loading departments
+          </button>
+        </div>
+      )}
+      {successMessage && (
+        <p
+          role="status"
+          className="rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-800"
+        >
+          {successMessage}
+        </p>
+      )}
+
       <section
         aria-label="Complaint filters"
         className="grid grid-cols-1 gap-3 rounded-xl border border-line bg-white p-4 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#111B21] sm:grid-cols-2 xl:grid-cols-4"
@@ -198,34 +297,40 @@ export default function ComplaintsPage({ onSelectComplaint }) {
       {/* Table Card */}
       <div className="overflow-hidden rounded-xl border border-line bg-white shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#111B21]">
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[940px] table-fixed divide-y divide-line text-left text-sm">
+          <table className="w-full min-w-[1120px] table-fixed divide-y divide-line text-left text-sm">
             <caption className="sr-only">Complaints</caption>
             <colgroup>
-              <col style={{ width: "18%" }} />
-              <col style={{ width: "45%" }} />
-              <col style={{ width: "17%" }} />
-              <col style={{ width: "20%" }} />
+              <col style={{ width: "15%" }} />
+              <col style={{ width: "25%" }} />
+              <col style={{ width: "23%" }} />
+              <col style={{ width: "12%" }} />
+              <col style={{ width: "15%" }} />
+              <col style={{ width: "10%" }} />
             </colgroup>
             <thead className="border-b border-line bg-[#DDF3E8] text-xs font-semibold uppercase tracking-wider text-wa-teal-dark dark:bg-[#182229] dark:text-wa-green">
               <tr>
                 <th scope="col" className="px-4 py-3.5">Complaint #</th>
                 <th scope="col" className="px-4 py-3.5">Customer</th>
+                <th scope="col" className="px-4 py-3.5">Routing</th>
                 <th scope="col" className="px-4 py-3.5">Status</th>
                 <th scope="col" className="px-4 py-3.5">Created At</th>
+                <th scope="col" className="px-4 py-3.5">
+                  {canManageRouting ? "Actions" : ""}
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line bg-white dark:bg-[#111B21]">
               {loading ? (
                 Array.from({ length: 5 }).map((_, idx) => (
                   <tr key={idx} className="animate-pulse">
-                    <td className="px-4 py-3.5" colSpan={4}>
+                    <td className="px-4 py-3.5" colSpan={6}>
                       <div className="h-4 w-full rounded bg-gray-200 dark:bg-white/10" />
                     </td>
                   </tr>
                 ))
               ) : data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="px-4 py-12 text-center">
+                  <td colSpan={6} className="px-4 py-12 text-center">
                     <div className="flex flex-col items-center gap-2 text-muted">
                       <Inbox className="h-8 w-8" />
                       <p className="text-sm font-medium">No complaints found</p>
@@ -284,11 +389,41 @@ export default function ComplaintsPage({ onSelectComplaint }) {
                           </div>
                         </div>
                       </td>
+                      <td className="px-4 py-3.5 text-xs">
+                        {item.department_name ? (
+                          <div className="space-y-1">
+                            <p className="font-medium text-ink">
+                              {item.department_name}
+                            </p>
+                            <p className="text-muted">
+                              {item.category_name || "Category unavailable"}
+                            </p>
+                            <p className="text-muted">
+                              {item.assigned_admin_name
+                                ? `Assigned: ${item.assigned_admin_name}`
+                                : "Unassigned"}
+                            </p>
+                          </div>
+                        ) : (
+                          <span className="inline-flex rounded-full bg-orange-100 px-2.5 py-1 font-semibold text-orange-800">
+                            Unclassified
+                          </span>
+                        )}
+                      </td>
                       <td className="whitespace-nowrap px-4 py-3.5">
                         <ComplaintStatusBadge status={item.status} />
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5 text-muted">
                         {new Date(item.created_at).toLocaleString()}
+                      </td>
+                      <td className="px-4 py-3.5">
+                        {canManageRouting && (
+                          <ComplaintRoutingAction
+                            role={admin?.role}
+                            complaint={item}
+                            onOpen={() => setRoutingComplaintId(item.id)}
+                          />
+                        )}
                       </td>
                     </tr>
                   );
@@ -338,6 +473,19 @@ export default function ComplaintsPage({ onSelectComplaint }) {
           </div>
         </div>
       </div>
+
+      {routingComplaint && canManageRouting && (
+        <ComplaintRoutingDialog
+          key={routingComplaint.id}
+          complaint={routingComplaint}
+          departments={departments}
+          token={token}
+          onClose={() => setRoutingComplaintId(null)}
+          onRefresh={() => setRefreshVersion((version) => version + 1)}
+          onSuccess={setSuccessMessage}
+          onUnauthorized={logout}
+        />
+      )}
     </div>
   );
 }

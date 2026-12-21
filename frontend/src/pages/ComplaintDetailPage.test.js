@@ -7,6 +7,7 @@ import { createServer } from "vite";
 let server;
 let ComplaintStatusControls;
 let ComplaintStatusHistorySection;
+let ComplaintRoutingInformation;
 let getAvailableComplaintStatuses;
 let getSelectedComplaintStatus;
 let getComplaintStatusLabel;
@@ -25,6 +26,8 @@ before(async () => {
   ComplaintStatusControls = complaintDetail.ComplaintStatusControls;
   ComplaintStatusHistorySection =
     complaintDetail.ComplaintStatusHistorySection;
+  ComplaintRoutingInformation =
+    complaintDetail.ComplaintRoutingInformation;
   getAvailableComplaintStatuses =
     complaintStatus.getAvailableComplaintStatuses;
   getSelectedComplaintStatus =
@@ -127,6 +130,52 @@ test("status history renders loading, error, and empty states", () => {
     renderStatusHistory([]),
     /No status changes recorded yet/
   );
+});
+
+test("complaint detail renders each routing state", async (t) => {
+  const cases = [
+    {
+      name: "unclassified",
+      complaint: {},
+      expected: ["Unclassified", "Not classified", "Unassigned"],
+    },
+    {
+      name: "classified and unassigned",
+      complaint: {
+        department_name: "Public Works",
+        category_name: "Road damage",
+      },
+      expected: ["Public Works", "Road damage", "Unassigned"],
+    },
+    {
+      name: "department present but category missing",
+      complaint: {
+        department_id: "department-1",
+        department_name: "Public Works",
+      },
+      expected: ["Public Works", "Not classified", "Unassigned"],
+    },
+    {
+      name: "assigned",
+      complaint: {
+        department_name: "Public Works",
+        category_name: "Road damage",
+        assigned_admin_name: "Taylor Admin",
+      },
+      expected: ["Public Works", "Road damage", "Taylor Admin"],
+    },
+  ];
+
+  for (const { name, complaint, expected } of cases) {
+    await t.test(name, () => {
+      const markup = renderToStaticMarkup(
+        createElement(ComplaintRoutingInformation, { complaint })
+      );
+
+      assert.match(markup, /Complaint routing/);
+      for (const value of expected) assert.ok(markup.includes(value));
+    });
+  }
 });
 
 test("editable status controls label the current status and disable update until changed", () => {

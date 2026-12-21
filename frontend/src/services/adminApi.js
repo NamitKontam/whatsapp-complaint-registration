@@ -84,6 +84,16 @@ export function fetchDepartments(
   );
 }
 
+export function fetchAllActiveDepartments(token) {
+  return fetchAllPages((page) =>
+    fetchDepartments(token, {
+      page,
+      pageSize: 100,
+      isActive: true,
+    })
+  );
+}
+
 export function createDepartment(token, department) {
   return apiRequest(buildAdminResourceUrl(["departments"]), token, {
     method: "POST",
@@ -386,6 +396,48 @@ export function fetchComplaints(
 
 export function fetchComplaintDetail(token, complaintId) {
   return apiRequest(`/api/admin/complaints/${complaintId}`, token);
+}
+
+export function classifyComplaint(
+  token,
+  complaintId,
+  departmentId,
+  categoryId
+) {
+  return apiRequest(
+    `/api/admin/complaints/${encodeURIComponent(complaintId)}/classification`,
+    token,
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        department_id: departmentId,
+        category_id: categoryId,
+      }),
+    }
+  );
+}
+
+export function assignComplaint(token, complaintId, adminId) {
+  return apiRequest(
+    `/api/admin/complaints/${encodeURIComponent(complaintId)}/assignment`,
+    token,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ admin_id: adminId }),
+    }
+  );
+}
+
+export function distributeDepartmentComplaints(token, departmentId) {
+  return apiRequest(
+    buildAdminResourceUrl([
+      "departments",
+      departmentId,
+      "distribute-complaints",
+    ]),
+    token,
+    { method: "POST" }
+  );
 }
 
 export function fetchComplaintStatusHistory(token, complaintId) {

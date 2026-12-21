@@ -182,6 +182,42 @@ export function ComplaintStatusHistorySection({
   );
 }
 
+export function ComplaintRoutingInformation({ complaint }) {
+  return (
+    <section
+      aria-labelledby="complaint-routing-information-title"
+      className="rounded-xl border border-line bg-white p-5 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#111B21]"
+    >
+      <h3
+        id="complaint-routing-information-title"
+        className="text-base font-semibold text-ink"
+      >
+        Complaint routing
+      </h3>
+      <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-3">
+        <div>
+          <dt className="text-muted">Department</dt>
+          <dd className="mt-1 font-medium text-ink">
+            {complaint.department_name || "Unclassified"}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-muted">Category</dt>
+          <dd className="mt-1 font-medium text-ink">
+            {complaint.category_name || "Not classified"}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-muted">Responsible Admin</dt>
+          <dd className="mt-1 font-medium text-ink">
+            {complaint.assigned_admin_name || "Unassigned"}
+          </dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
+
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout } = useAuth();
   const [detail, setDetail] = useState(null);
@@ -370,6 +406,8 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
           onRequestUpdate={() => setConfirmOpen(true)}
         />
       </div>
+
+      <ComplaintRoutingInformation complaint={detail} />
 
       <ComplaintStatusHistorySection
         items={statusHistory}
