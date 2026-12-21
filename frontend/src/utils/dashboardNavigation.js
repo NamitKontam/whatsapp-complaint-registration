@@ -7,6 +7,7 @@ const COMMON_NAVIGATION_ITEMS = [
 const SUPERADMIN_NAVIGATION_ITEMS = [
   { id: "admin-management", label: "Admin Management" },
   { id: "admin-activity", label: "Activity Log" },
+  { id: "department-management", label: "Department Management" },
 ];
 
 const PAGE_TITLES = {
@@ -14,6 +15,7 @@ const PAGE_TITLES = {
   complaints: "Complaints",
   "admin-management": "Admin Management",
   "admin-activity": "Activity Log",
+  "department-management": "Department Management",
   "my-account": "My Account",
   dashboard: "Dashboard Overview",
 };

@@ -2,13 +2,28 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  addDepartmentMember,
+  createComplaintCategory,
+  createDepartment,
   createAdminAccount,
+  fetchActiveDepartmentMemberCount,
+  fetchAllActiveComplaintCategories,
+  fetchAllAdminAccounts,
+  fetchAllDepartmentMembers,
   fetchAdminAccount,
   fetchAdminAccounts,
   fetchAdminActivity,
+  fetchComplaintCategories,
   fetchComplaints,
   fetchComplaintMedia,
   fetchComplaintStatusHistory,
+  fetchDepartmentCategories,
+  fetchDepartmentMembers,
+  fetchDepartments,
+  replaceDepartmentCategories,
+  updateComplaintCategory,
+  updateDepartment,
+  updateDepartmentMember,
   updateAdminActivation,
   updateAdminProfile,
   updateAdminRole,
@@ -31,6 +46,227 @@ function jsonResponse(status, body) {
     json: async () => body,
   };
 }
+
+test("department and category API helpers use the authenticated admin client", async () => {
+  const token = "admin-token";
+  const calls = [
+    {
+      invoke: () =>
+        fetchDepartments(token, {
+          page: 2,
+          pageSize: 10,
+          search: "Public Works",
+          isActive: false,
+        }),
+      path: "/api/admin/departments?page=2&page_size=10&search=Public+Works&is_active=false",
+      method: "GET",
+    },
+    {
+      invoke: () => createDepartment(token, { name: "Public Works" }),
+      path: "/api/admin/departments",
+      method: "POST",
+      body: { name: "Public Works" },
+    },
+    {
+      invoke: () =>
+        updateDepartment(token, "department-1", { is_active: false }),
+      path: "/api/admin/departments/department-1",
+      method: "PATCH",
+      body: { is_active: false },
+    },
+    {
+      invoke: () =>
+        fetchDepartmentMembers(token, "department-1", {
+          page: 1,
+          pageSize: 100,
+        }),
+      path: "/api/admin/departments/department-1/members?page=1&page_size=100",
+      method: "GET",
+    },
+    {
+      invoke: () =>
+        addDepartmentMember(token, "department-1", "admin-1"),
+      path: "/api/admin/departments/department-1/members",
+      method: "POST",
+      body: { admin_id: "admin-1" },
+    },
+    {
+      invoke: () =>
+        updateDepartmentMember(
+          token,
+          "department-1",
+          "admin-1",
+          false
+        ),
+      path: "/api/admin/departments/department-1/members/admin-1",
+      method: "PATCH",
+      body: { is_active: false },
+    },
+    {
+      invoke: () =>
+        fetchComplaintCategories(token, {
+          page: 3,
+          pageSize: 20,
+          search: "road",
+          isActive: true,
+        }),
+      path: "/api/admin/categories?page=3&page_size=20&search=road&is_active=true",
+      method: "GET",
+    },
+    {
+      invoke: () =>
+        createComplaintCategory(token, {
+          name: "Road Damage",
+          slug: "road-damage",
+        }),
+      path: "/api/admin/categories",
+      method: "POST",
+      body: { name: "Road Damage", slug: "road-damage" },
+    },
+    {
+      invoke: () =>
+        updateComplaintCategory(token, "category-1", {
+          is_active: false,
+        }),
+      path: "/api/admin/categories/category-1",
+      method: "PATCH",
+      body: { is_active: false },
+    },
+    {
+      invoke: () => fetchDepartmentCategories(token, "department-1"),
+      path: "/api/admin/departments/department-1/categories",
+      method: "GET",
+    },
+    {
+      invoke: () =>
+        replaceDepartmentCategories(token, "department-1", []),
+      path: "/api/admin/departments/department-1/categories",
+      method: "PUT",
+      body: { category_ids: [] },
+    },
+  ];
+
+  for (const call of calls) {
+    let requestUrl;
+    let requestOptions;
+    await withMockedFetch(
+      async (url, options) => {
+        requestUrl = url;
+        requestOptions = options;
+        return jsonResponse(200, {});
+      },
+      async () => {
+        await call.invoke();
+      }
+    );
+
+    assert.equal(requestUrl, call.path);
+    assert.equal(requestOptions.method || "GET", call.method);
+    assert.equal(requestOptions.headers.Authorization, `Bearer ${token}`);
+    if (call.body) {
+      assert.deepEqual(JSON.parse(requestOptions.body), call.body);
+    }
+  }
+});
+
+test("department management pagination helpers fetch all pages", async () => {
+  const requests = [];
+  await withMockedFetch(
+    async (url) => {
+      const request = new URL(url, "http://localhost");
+      requests.push(request);
+      const page = Number(request.searchParams.get("page"));
+      if (request.pathname === "/api/admin/categories") {
+        assert.equal(request.searchParams.get("is_active"), "true");
+        return jsonResponse(200, {
+          items: [{ is_active: true, id: page === 1 ? "one" : "two" }],
+          total: 2,
+          page,
+          page_size: 1,
+        });
+      }
+      return jsonResponse(200, {
+        items:
+          page === 1
+            ? [{ is_active: true, id: "one" }]
+            : [{ is_active: false, id: "two" }],
+        total: 2,
+        page,
+        page_size: 1,
+      });
+    },
+    async () => {
+      assert.deepEqual(
+        await fetchAllDepartmentMembers("admin-token", "department-1"),
+        [
+          { is_active: true, id: "one" },
+          { is_active: false, id: "two" },
+        ]
+      );
+      assert.equal(
+        await fetchActiveDepartmentMemberCount(
+          "admin-token",
+          "department-1"
+        ),
+        1
+      );
+      assert.deepEqual(
+        await fetchAllActiveComplaintCategories("admin-token"),
+        [
+          { is_active: true, id: "one" },
+          { is_active: true, id: "two" },
+        ]
+      );
+    }
+  );
+
+  assert.equal(requests.length, 6);
+});
+
+test("all Admin pages preserve active regular-Admin filters", async () => {
+  const requests = [];
+  await withMockedFetch(
+    async (url) => {
+      const request = new URL(url, "http://localhost");
+      requests.push(request);
+      const page = Number(request.searchParams.get("page"));
+      const items =
+        page === 1
+          ? Array.from({ length: 100 }, (_, index) => ({ id: index }))
+          : [{ id: 100 }];
+      return jsonResponse(200, {
+        items,
+        total: 101,
+        page,
+        page_size: 100,
+      });
+    },
+    async () => {
+      const accounts = await fetchAllAdminAccounts("admin-token", {
+        search: "Taylor",
+        role: "ADMIN",
+        isActive: true,
+        sortBy: "name",
+        sortOrder: "asc",
+      });
+
+      assert.equal(accounts.length, 101);
+      assert.equal(accounts[accounts.length - 1].id, 100);
+    }
+  );
+
+  assert.equal(requests.length, 2);
+  for (const [index, request] of requests.entries()) {
+    assert.equal(request.pathname, "/api/admin/management");
+    assert.equal(request.searchParams.get("page"), String(index + 1));
+    assert.equal(request.searchParams.get("page_size"), "100");
+    assert.equal(request.searchParams.get("search"), "Taylor");
+    assert.equal(request.searchParams.get("role"), "ADMIN");
+    assert.equal(request.searchParams.get("is_active"), "true");
+    assert.equal(request.searchParams.get("sort_by"), "name");
+    assert.equal(request.searchParams.get("sort_order"), "asc");
+  }
+});
 
 test("Admin listing serializes filters and preserves false and zero", async () => {
   const token = "admin-token";

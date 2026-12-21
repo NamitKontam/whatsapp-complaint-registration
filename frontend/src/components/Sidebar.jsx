@@ -8,6 +8,7 @@ import {
   UsersRound,
   History,
   UserRound,
+  Building2,
 } from "lucide-react";
 import { getNavigationItems } from "../utils/dashboardNavigation";
 import { getAdminRoleLabel } from "../utils/adminRoleLabel";
@@ -17,6 +18,7 @@ const NAV_ICONS = {
   complaints: FileText,
   "admin-management": UsersRound,
   "admin-activity": History,
+  "department-management": Building2,
   "my-account": UserRound,
 };
 

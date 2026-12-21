@@ -61,6 +61,186 @@ function buildAdminManagementUrl(pathSegments = [], queryParams = {}) {
   return `${path}${serializeQueryParams(queryParams)}`;
 }
 
+function buildAdminResourceUrl(pathSegments = [], queryParams = {}) {
+  const encodedSegments = pathSegments.map((segment) =>
+    encodeURIComponent(String(segment))
+  );
+  const path = ["/api/admin", ...encodedSegments].join("/");
+  return `${path}${serializeQueryParams(queryParams)}`;
+}
+
+export function fetchDepartments(
+  token,
+  { page, pageSize, search, isActive } = {}
+) {
+  return apiRequest(
+    buildAdminResourceUrl(["departments"], {
+      page,
+      page_size: pageSize,
+      search,
+      is_active: isActive,
+    }),
+    token
+  );
+}
+
+export function createDepartment(token, department) {
+  return apiRequest(buildAdminResourceUrl(["departments"]), token, {
+    method: "POST",
+    body: JSON.stringify(department),
+  });
+}
+
+export function updateDepartment(token, departmentId, updates) {
+  return apiRequest(
+    buildAdminResourceUrl(["departments", departmentId]),
+    token,
+    {
+      method: "PATCH",
+      body: JSON.stringify(updates),
+    }
+  );
+}
+
+export function fetchDepartmentMembers(
+  token,
+  departmentId,
+  { page, pageSize } = {}
+) {
+  return apiRequest(
+    buildAdminResourceUrl(["departments", departmentId, "members"], {
+      page,
+      page_size: pageSize,
+    }),
+    token
+  );
+}
+
+export function addDepartmentMember(token, departmentId, adminId) {
+  return apiRequest(
+    buildAdminResourceUrl(["departments", departmentId, "members"]),
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify({ admin_id: adminId }),
+    }
+  );
+}
+
+export function updateDepartmentMember(
+  token,
+  departmentId,
+  adminId,
+  isActive
+) {
+  return apiRequest(
+    buildAdminResourceUrl([
+      "departments",
+      departmentId,
+      "members",
+      adminId,
+    ]),
+    token,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ is_active: isActive }),
+    }
+  );
+}
+
+export function fetchComplaintCategories(
+  token,
+  { page, pageSize, search, isActive } = {}
+) {
+  return apiRequest(
+    buildAdminResourceUrl(["categories"], {
+      page,
+      page_size: pageSize,
+      search,
+      is_active: isActive,
+    }),
+    token
+  );
+}
+
+export function createComplaintCategory(token, category) {
+  return apiRequest(buildAdminResourceUrl(["categories"]), token, {
+    method: "POST",
+    body: JSON.stringify(category),
+  });
+}
+
+export function updateComplaintCategory(token, categoryId, updates) {
+  return apiRequest(
+    buildAdminResourceUrl(["categories", categoryId]),
+    token,
+    {
+      method: "PATCH",
+      body: JSON.stringify(updates),
+    }
+  );
+}
+
+export function fetchDepartmentCategories(token, departmentId) {
+  return apiRequest(
+    buildAdminResourceUrl(["departments", departmentId, "categories"]),
+    token
+  );
+}
+
+export function replaceDepartmentCategories(
+  token,
+  departmentId,
+  categoryIds
+) {
+  return apiRequest(
+    buildAdminResourceUrl(["departments", departmentId, "categories"]),
+    token,
+    {
+      method: "PUT",
+      body: JSON.stringify({ category_ids: categoryIds }),
+    }
+  );
+}
+
+async function fetchAllPages(fetchPage) {
+  const firstPage = await fetchPage(1);
+  const items = [...firstPage.items];
+  const pageCount = Math.ceil(firstPage.total / firstPage.page_size);
+  for (let page = 2; page <= pageCount; page += 1) {
+    const response = await fetchPage(page);
+    items.push(...response.items);
+  }
+  return items;
+}
+
+export function fetchAllDepartmentMembers(token, departmentId) {
+  return fetchAllPages((page) =>
+    fetchDepartmentMembers(token, departmentId, {
+      page,
+      pageSize: 100,
+    })
+  );
+}
+
+export function fetchAllActiveComplaintCategories(token) {
+  return fetchAllPages((page) =>
+    fetchComplaintCategories(token, {
+      page,
+      pageSize: 100,
+      isActive: true,
+    })
+  );
+}
+
+export async function fetchActiveDepartmentMemberCount(
+  token,
+  departmentId
+) {
+  const members = await fetchAllDepartmentMembers(token, departmentId);
+  return members.filter((member) => member.is_active).length;
+}
+
 export function fetchAdminAccounts(
   token,
   {
@@ -84,6 +264,16 @@ export function fetchAdminAccounts(
       sort_order: sortOrder,
     }),
     token
+  );
+}
+
+export function fetchAllAdminAccounts(token, filters = {}) {
+  return fetchAllPages((page) =>
+    fetchAdminAccounts(token, {
+      ...filters,
+      page,
+      pageSize: 100,
+    })
   );
 }
 

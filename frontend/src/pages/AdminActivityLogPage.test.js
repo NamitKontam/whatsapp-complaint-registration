@@ -23,6 +23,7 @@ let getAdminActivityTarget;
 let localDateBoundToIso;
 let validateAdminActivityFilters;
 let hasSuperadminPageAccess;
+let canAccessDashboardPage;
 let loadAdminActivity;
 
 before(async () => {
@@ -60,6 +61,7 @@ before(async () => {
     "/src/pages/DashboardPage.jsx"
   );
   hasSuperadminPageAccess = dashboardModule.hasSuperadminPageAccess;
+  canAccessDashboardPage = dashboardModule.canAccessDashboardPage;
 });
 
 after(async () => {
@@ -603,4 +605,16 @@ test("only the exact SUPER_ADMIN role passes the dashboard page guard", () => {
   assert.equal(hasSuperadminPageAccess("ADMIN"), false);
   assert.equal(hasSuperadminPageAccess("SUPERADMIN"), false);
   assert.equal(hasSuperadminPageAccess(undefined), false);
+  assert.equal(
+    canAccessDashboardPage("department-management", "SUPER_ADMIN"),
+    true
+  );
+  assert.equal(
+    canAccessDashboardPage("department-management", "ADMIN"),
+    false
+  );
+  assert.equal(
+    canAccessDashboardPage("department-management", undefined),
+    false
+  );
 });

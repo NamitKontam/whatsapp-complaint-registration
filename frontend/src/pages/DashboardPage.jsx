@@ -8,6 +8,7 @@ import ComplaintsPage from "./ComplaintsPage";
 import ComplaintDetailPage from "./ComplaintDetailPage";
 import AdminManagementPage from "./AdminManagementPage";
 import AdminActivityLogPage from "./AdminActivityLogPage";
+import DepartmentManagementPage from "./DepartmentManagementPage";
 import MyAccountPage from "./MyAccountPage";
 import { useAuth } from "../context/AuthContext";
 import { fetchDashboardSummary } from "../services/adminApi";
@@ -76,8 +77,6 @@ export default function DashboardPage() {
 
   const currentView = resolveDashboardView(activePage, selectedComplaintId);
   const pageTitle = getDashboardPageTitle(currentView);
-  const isSuperadminPage =
-    currentView === "admin-management" || currentView === "admin-activity";
 
   const initials = admin?.name
     ? admin.name
@@ -140,7 +139,7 @@ export default function DashboardPage() {
         <main className="min-w-0 flex-1 space-y-6 p-4 sm:p-6 lg:p-8">
           {accessDenied && currentView === "dashboard" ? (
             <AccessDeniedPage message={error} />
-          ) : isSuperadminPage && !hasSuperadminPageAccess(admin?.role) ? (
+          ) : !canAccessDashboardPage(currentView, admin?.role) ? (
             <AccessDeniedPage
               message={`This page is available to ${getAdminRoleLabel(
                 "SUPER_ADMIN"
@@ -159,6 +158,8 @@ export default function DashboardPage() {
             <AdminManagementPage />
           ) : currentView === "admin-activity" ? (
             <AdminActivityLogPage />
+          ) : currentView === "department-management" ? (
+            <DepartmentManagementPage />
           ) : currentView === "my-account" ? (
             <MyAccountPage />
           ) : (
@@ -201,6 +202,17 @@ export default function DashboardPage() {
 
 export function hasSuperadminPageAccess(role) {
   return role === "SUPER_ADMIN";
+}
+
+export function canAccessDashboardPage(page, role) {
+  const superadminPages = [
+    "admin-management",
+    "admin-activity",
+    "department-management",
+  ];
+  return (
+    !superadminPages.includes(page) || hasSuperadminPageAccess(role)
+  );
 }
 
 function AccessDeniedPage({ message }) {
