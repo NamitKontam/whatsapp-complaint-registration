@@ -7,6 +7,7 @@ from app.schemas.admin_dashboard import (
     DashboardSummaryResponse,
     RecentComplaintItem,
 )
+from app.services.complaint_access_service import ComplaintAccessScope
 
 _DASHBOARD_STATUSES = (
     ComplaintStatus.SUBMITTED,
@@ -19,13 +20,15 @@ _DASHBOARD_STATUSES = (
 def get_dashboard_summary(
     db: Session,
     *,
+    access_scope: ComplaintAccessScope,
     recent_limit: int = 10,
 ) -> DashboardSummaryResponse:
     """Calculate complaint statistics and retrieve recent complaints."""
     rows = db.execute(
-        select(Complaint.status, func.count(Complaint.id))
-        .where(Complaint.status.in_(_DASHBOARD_STATUSES))
-        .group_by(Complaint.status)
+        access_scope.apply(
+            select(Complaint.status, func.count(Complaint.id))
+            .where(Complaint.status.in_(_DASHBOARD_STATUSES))
+        ).group_by(Complaint.status)
     ).all()
 
     counts = {status: 0 for status in _DASHBOARD_STATUSES}
@@ -35,9 +38,11 @@ def get_dashboard_summary(
     total_complaints = sum(counts.values())
 
     recent_rows = db.execute(
-        select(Complaint, User)
-        .join(User, Complaint.user_id == User.id)
-        .where(Complaint.status.in_(_DASHBOARD_STATUSES))
+        access_scope.apply(
+            select(Complaint, User)
+            .join(User, Complaint.user_id == User.id)
+            .where(Complaint.status.in_(_DASHBOARD_STATUSES))
+        )
         .order_by(Complaint.created_at.desc())
         .limit(recent_limit)
     ).all()

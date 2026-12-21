@@ -20,7 +20,10 @@ from app.models.outbound_whatsapp_message import (
     OutboundWhatsAppMessage,
 )
 from app.models.user import User
-from app.services.admin_complaints_service import update_complaint_status
+from app.services.admin_complaints_service import (
+    update_complaint_status as _update_complaint_status,
+)
+from app.services.complaint_access_service import get_complaint_access_scope
 from app.services.complaint_status_notification_service import (
     UnusableWhatsAppRecipientError,
 )
@@ -50,7 +53,7 @@ def _create_status_subject(db_session, *, recipient=None):
         name="Status Notification Admin",
         email=f"status-admin-{uuid4().hex}@example.com",
         password_hash="test-hash",
-        role=AdminRole.ADMIN,
+        role=AdminRole.SUPER_ADMIN,
     )
     db_session.add_all([user, admin])
     db_session.flush()
@@ -64,6 +67,15 @@ def _create_status_subject(db_session, *, recipient=None):
     db_session.add(complaint)
     db_session.flush()
     return complaint, admin
+
+
+def update_complaint_status(db_session, **kwargs):
+    admin = db_session.get(Admin, kwargs["admin_id"])
+    return _update_complaint_status(
+        db_session,
+        access_scope=get_complaint_access_scope(db_session, admin),
+        **kwargs,
+    )
 
 
 def _make_status_callback(

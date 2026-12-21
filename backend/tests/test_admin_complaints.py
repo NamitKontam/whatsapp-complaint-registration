@@ -13,8 +13,12 @@ from app.db.session import get_db
 from app.main import app
 from app.models.admin import Admin, AdminRole
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
+from app.models.complaint_category import ComplaintCategory
 from app.models.complaint_message import ComplaintMessage, MessageType
 from app.models.complaint_status_history import ComplaintStatusHistory
+from app.models.department import Department
+from app.models.department_category import DepartmentCategory
+from app.models.department_membership import DepartmentMembership
 from app.models.inbound_whatsapp_event import (
     InboundEventStatus,
     InboundEventType,
@@ -28,10 +32,19 @@ from app.models.unsupported_whatsapp_message import UnsupportedWhatsAppMessage
 from app.models.user import User
 from app.services import admin_complaints_service
 from app.services.admin_complaints_service import (
-    get_complaint_detail,
-    get_complaint_status_history,
-    list_complaints,
-    update_complaint_status,
+    get_complaint_detail as _get_complaint_detail,
+)
+from app.services.admin_complaints_service import (
+    get_complaint_status_history as _get_complaint_status_history,
+)
+from app.services.admin_complaints_service import (
+    list_complaints as _list_complaints,
+)
+from app.services.admin_complaints_service import (
+    update_complaint_status as _update_complaint_status,
+)
+from app.services.complaint_access_service import (
+    get_complaint_access_scope,
 )
 
 
@@ -57,7 +70,7 @@ def admin_media_client(db_session, monkeypatch, tmp_path):
         app.dependency_overrides.update(original_overrides)
 
 
-def _create_media_admin(db_session, *, role=AdminRole.ADMIN):
+def _create_media_admin(db_session, *, role=AdminRole.SUPER_ADMIN):
     admin = Admin(
         name="Media Admin",
         email=f"media-{uuid4()}@example.com",
@@ -70,20 +83,135 @@ def _create_media_admin(db_session, *, role=AdminRole.ADMIN):
     return admin
 
 
-def _create_media_message(db_session, *, storage_key, mime_type):
+def _super_admin_access_scope(db_session):
+    admin = _create_media_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    return get_complaint_access_scope(db_session, admin)
+
+
+def list_complaints(db_session, **kwargs):
+    return _list_complaints(
+        db_session,
+        access_scope=_super_admin_access_scope(db_session),
+        **kwargs,
+    )
+
+
+def get_complaint_detail(db_session, **kwargs):
+    return _get_complaint_detail(
+        db_session,
+        access_scope=_super_admin_access_scope(db_session),
+        **kwargs,
+    )
+
+
+def update_complaint_status(db_session, **kwargs):
+    return _update_complaint_status(
+        db_session,
+        access_scope=_super_admin_access_scope(db_session),
+        **kwargs,
+    )
+
+
+def get_complaint_status_history(db_session, **kwargs):
+    return _get_complaint_status_history(
+        db_session,
+        access_scope=_super_admin_access_scope(db_session),
+        **kwargs,
+    )
+
+
+def _create_department(db_session, *, is_active=True):
+    department = Department(
+        name=f"Access Department {uuid4()}",
+        is_active=is_active,
+    )
+    db_session.add(department)
+    db_session.flush()
+    return department
+
+
+def _create_category(db_session):
+    category = ComplaintCategory(
+        name=f"Access Category {uuid4()}",
+        slug=f"access-category-{uuid4()}",
+    )
+    db_session.add(category)
+    db_session.flush()
+    return category
+
+
+def _create_department_category(db_session, department, category):
+    mapping = DepartmentCategory(
+        department_id=department.id,
+        category_id=category.id,
+    )
+    db_session.add(mapping)
+    db_session.flush()
+    return mapping
+
+
+def _create_membership(db_session, department, admin, *, is_active=True):
+    membership = DepartmentMembership(
+        department_id=department.id,
+        admin_id=admin.id,
+        is_active=is_active,
+    )
+    db_session.add(membership)
+    db_session.flush()
+    return membership
+
+
+def _create_routed_complaint(
+    db_session,
+    department,
+    category,
+    *,
+    assigned_admin=None,
+    status=ComplaintStatus.SUBMITTED,
+    complaint_number=None,
+    profile_name=None,
+):
     user = User(
         whatsapp_number=f"91{uuid4().int % 10**10:010d}",
+        whatsapp_profile_name=profile_name,
     )
     db_session.add(user)
     db_session.flush()
     complaint = Complaint(
         user_id=user.id,
-        complaint_number=f"CMP-MEDIA-{uuid4().hex[:12]}",
-        status=ComplaintStatus.SUBMITTED,
+        complaint_number=complaint_number or f"CMP-ACCESS-{uuid4().hex[:12]}",
+        department_id=department.id,
+        category_id=category.id,
+        assigned_admin_id=assigned_admin.id if assigned_admin else None,
+        status=status,
         conversation_state=ConversationState.COMPLETED,
     )
     db_session.add(complaint)
     db_session.flush()
+    return complaint
+
+
+def _create_media_message(
+    db_session,
+    *,
+    storage_key,
+    mime_type,
+    complaint=None,
+):
+    if complaint is None:
+        user = User(
+            whatsapp_number=f"91{uuid4().int % 10**10:010d}",
+        )
+        db_session.add(user)
+        db_session.flush()
+        complaint = Complaint(
+            user_id=user.id,
+            complaint_number=f"CMP-MEDIA-{uuid4().hex[:12]}",
+            status=ComplaintStatus.SUBMITTED,
+            conversation_state=ConversationState.COMPLETED,
+        )
+        db_session.add(complaint)
+        db_session.flush()
     message = ComplaintMessage(
         complaint_id=complaint.id,
         whatsapp_message_id=f"wamid.media-{uuid4()}",
@@ -371,7 +499,7 @@ def test_complaint_detail_api_serializes_existing_and_interactive_message_fields
         name="Detail Admin",
         email="detail.admin@example.com",
         password_hash="test-hash",
-        role=AdminRole.ADMIN,
+        role=AdminRole.SUPER_ADMIN,
     )
     db_session.add_all([user, admin])
     db_session.flush()
@@ -487,46 +615,63 @@ def test_complaint_status_history_endpoint_requires_admin_authentication(
     assert response.status_code == 401
 
 
-@pytest.mark.parametrize(
-    "role",
-    [AdminRole.ADMIN, AdminRole.SUPER_ADMIN],
-    ids=["admin", "super-admin"],
-)
-def test_both_admin_roles_can_access_operational_complaint_endpoints(
+def test_super_admin_can_access_complaints_across_departments_and_unclassified(
     admin_media_client,
     db_session,
-    role,
 ):
     client, media_dir = admin_media_client
-    admin = _create_media_admin(db_session, role=role)
-    user = User(
-        whatsapp_number="919876543212",
-        whatsapp_profile_name="Operational WhatsApp",
+    admin = _create_media_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    first_department = _create_department(db_session)
+    second_department = _create_department(db_session)
+    category = _create_category(db_session)
+    _create_department_category(db_session, first_department, category)
+    _create_department_category(db_session, second_department, category)
+    assigned_admin = _create_media_admin(db_session, role=AdminRole.ADMIN)
+    _create_membership(db_session, first_department, assigned_admin)
+    first_complaint = _create_routed_complaint(
+        db_session,
+        first_department,
+        category,
+        assigned_admin=assigned_admin,
+        profile_name="First Department Customer",
     )
-    db_session.add(user)
+    second_complaint = _create_routed_complaint(
+        db_session,
+        second_department,
+        category,
+        profile_name="Second Department Customer",
+    )
+    db_session.add(
+        ComplaintStatusHistory(
+            complaint_id=second_complaint.id,
+            old_status=ComplaintStatus.SUBMITTED.value,
+            new_status=ComplaintStatus.UNDER_REVIEW.value,
+            changed_by_admin_id=admin.id,
+        )
+    )
+    unclassified_user = User(
+        whatsapp_number=f"91{uuid4().int % 10**10:010d}",
+        whatsapp_profile_name="Unclassified Customer",
+    )
+    db_session.add(unclassified_user)
     db_session.flush()
-
-    complaint = Complaint(
-        user_id=user.id,
-        complaint_number=f"CMP-OPS-{uuid4().hex[:12]}",
+    unclassified_complaint = Complaint(
+        user_id=unclassified_user.id,
+        complaint_number=f"CMP-UNCLASSIFIED-{uuid4().hex[:8]}",
         status=ComplaintStatus.SUBMITTED,
         conversation_state=ConversationState.COMPLETED,
     )
-    db_session.add(complaint)
+    db_session.add(unclassified_complaint)
     db_session.flush()
 
     storage_key = f"{uuid4().hex}.jpg"
     media_bytes = b"operational-image"
-    message = ComplaintMessage(
-        complaint_id=complaint.id,
-        whatsapp_message_id=f"wamid.ops-{uuid4()}",
-        message_type=MessageType.IMAGE,
-        media_id=f"meta-{uuid4()}",
-        media_mime_type="image/jpeg",
-        media_storage_key=storage_key,
+    message = _create_media_message(
+        db_session,
+        storage_key=storage_key,
+        mime_type="image/jpeg",
+        complaint=second_complaint,
     )
-    db_session.add(message)
-    db_session.flush()
     (media_dir / storage_key).write_bytes(media_bytes)
     headers = _media_auth_headers(admin)
 
@@ -538,33 +683,44 @@ def test_both_admin_roles_can_access_operational_complaint_endpoints(
         "/api/admin/complaints",
         headers=headers,
     )
-    detail = client.get(
-        f"/api/admin/complaints/{complaint.id}",
-        headers=headers,
-    )
 
     assert dashboard.status_code == 200
     assert complaint_list.status_code == 200
-    list_item = next(
-        item
-        for item in complaint_list.json()["items"]
-        if item["id"] == str(complaint.id)
+    assert complaint_list.json()["total"] == 3
+    assert {
+        item["id"] for item in complaint_list.json()["items"]
+    } == {
+        str(first_complaint.id),
+        str(second_complaint.id),
+        str(unclassified_complaint.id),
+    }
+    assert dashboard.json()["total_complaints"] == 3
+    assert {
+        item["id"] for item in dashboard.json()["recent_complaints"]
+    } == {
+        str(first_complaint.id),
+        str(second_complaint.id),
+        str(unclassified_complaint.id),
+    }
+    for complaint in (
+        first_complaint,
+        second_complaint,
+        unclassified_complaint,
+    ):
+        detail = client.get(
+            f"/api/admin/complaints/{complaint.id}",
+            headers=headers,
+        )
+        assert detail.status_code == 200
+    cross_department_history = client.get(
+        f"/api/admin/complaints/{second_complaint.id}/history",
+        headers=headers,
     )
-    assert list_item["customer_name"] == "Operational WhatsApp"
-    assert list_item["whatsapp_profile_name"] == "Operational WhatsApp"
-    assert detail.status_code == 200
-    assert detail.json()["customer_name"] == "Operational WhatsApp"
-    assert detail.json()["whatsapp_profile_name"] == "Operational WhatsApp"
-    recent_item = next(
-        item
-        for item in dashboard.json()["recent_complaints"]
-        if item["complaint_number"] == complaint.complaint_number
-    )
-    assert recent_item["customer_name"] == "Operational WhatsApp"
-    assert recent_item["whatsapp_profile_name"] == "Operational WhatsApp"
+    assert cross_department_history.status_code == 200
+    assert len(cross_department_history.json()["items"]) == 1
 
     status_update = client.patch(
-        f"/api/admin/complaints/{complaint.id}/status",
+        f"/api/admin/complaints/{unclassified_complaint.id}/status",
         headers=headers,
         json={"status": ComplaintStatus.UNDER_REVIEW.value},
     )
@@ -572,7 +728,7 @@ def test_both_admin_roles_can_access_operational_complaint_endpoints(
     assert status_update.json()["status"] == ComplaintStatus.UNDER_REVIEW.value
 
     history = client.get(
-        f"/api/admin/complaints/{complaint.id}/history",
+        f"/api/admin/complaints/{unclassified_complaint.id}/history",
         headers=headers,
     )
     assert history.status_code == 200
@@ -587,6 +743,280 @@ def test_both_admin_roles_can_access_operational_complaint_endpoints(
     assert media.status_code == 200
     assert media.content == media_bytes
     assert media.headers["content-type"] == "image/jpeg"
+
+
+def test_regular_admin_list_scopes_all_active_memberships_before_pagination(
+    admin_media_client,
+    db_session,
+):
+    client, _ = admin_media_client
+    admin = _create_media_admin(db_session, role=AdminRole.ADMIN)
+    assigned_admin = _create_media_admin(db_session, role=AdminRole.ADMIN)
+    first_department = _create_department(db_session)
+    second_department = _create_department(db_session)
+    other_department = _create_department(db_session)
+    inactive_department = _create_department(db_session, is_active=False)
+    category = _create_category(db_session)
+    for department in (
+        first_department,
+        second_department,
+        other_department,
+        inactive_department,
+    ):
+        _create_department_category(db_session, department, category)
+    _create_membership(db_session, first_department, admin)
+    _create_membership(db_session, second_department, admin)
+    _create_membership(db_session, inactive_department, admin)
+    _create_membership(db_session, first_department, assigned_admin)
+    first_complaint = _create_routed_complaint(
+        db_session,
+        first_department,
+        category,
+        assigned_admin=assigned_admin,
+        complaint_number="CMP-SCOPE-A",
+        profile_name="Visible Scope A",
+    )
+    second_complaint = _create_routed_complaint(
+        db_session,
+        second_department,
+        category,
+        status=ComplaintStatus.UNDER_REVIEW,
+        complaint_number="CMP-SCOPE-B",
+        profile_name="Visible Scope B",
+    )
+    other_complaint = _create_routed_complaint(
+        db_session,
+        other_department,
+        category,
+        complaint_number="CMP-SCOPE-C",
+        profile_name="Visible Scope C",
+    )
+    inactive_complaint = _create_routed_complaint(
+        db_session,
+        inactive_department,
+        category,
+        complaint_number="CMP-SCOPE-D",
+        profile_name="Visible Scope D",
+    )
+    unclassified_user = User(
+        whatsapp_number=f"91{uuid4().int % 10**10:010d}",
+        whatsapp_profile_name="Visible Scope E",
+    )
+    db_session.add(unclassified_user)
+    db_session.flush()
+    unclassified_complaint = Complaint(
+        user_id=unclassified_user.id,
+        complaint_number="CMP-SCOPE-E",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(unclassified_complaint)
+    db_session.flush()
+
+    headers = _media_auth_headers(admin)
+    first_page = client.get(
+        "/api/admin/complaints",
+        params={
+            "q": "Visible Scope",
+            "page": 1,
+            "page_size": 1,
+            "sort_by": "complaint_number",
+            "sort_order": "asc",
+            "department_id": str(other_department.id),
+        },
+        headers=headers,
+    )
+    second_page = client.get(
+        "/api/admin/complaints",
+        params={
+            "q": "Visible Scope",
+            "page": 2,
+            "page_size": 1,
+            "sort_by": "complaint_number",
+            "sort_order": "asc",
+        },
+        headers=headers,
+    )
+    filtered = client.get(
+        "/api/admin/complaints",
+        params={"status": ComplaintStatus.UNDER_REVIEW.value},
+        headers=headers,
+    )
+
+    assert first_page.status_code == second_page.status_code == 200
+    assert first_page.json()["total"] == second_page.json()["total"] == 2
+    assert first_page.json()["items"][0]["id"] == str(first_complaint.id)
+    assert second_page.json()["items"][0]["id"] == str(second_complaint.id)
+    assert filtered.json()["total"] == 1
+    assert filtered.json()["items"][0]["id"] == str(second_complaint.id)
+    assert other_complaint.id not in {
+        UUID(item["id"]) for item in first_page.json()["items"]
+    }
+    assert inactive_complaint.id not in {
+        UUID(item["id"]) for item in first_page.json()["items"]
+    }
+    assert unclassified_complaint.id not in {
+        UUID(item["id"]) for item in first_page.json()["items"]
+    }
+
+
+def test_regular_admin_cannot_read_or_update_out_of_scope_complaints_and_membership_changes_apply(
+    admin_media_client,
+    db_session,
+):
+    client, media_dir = admin_media_client
+    admin = _create_media_admin(db_session, role=AdminRole.ADMIN)
+    assigned_admin = _create_media_admin(db_session, role=AdminRole.ADMIN)
+    active_department = _create_department(db_session)
+    other_department = _create_department(db_session)
+    inactive_department = _create_department(db_session, is_active=False)
+    category = _create_category(db_session)
+    for department in (
+        active_department,
+        other_department,
+        inactive_department,
+    ):
+        _create_department_category(db_session, department, category)
+    active_membership = _create_membership(
+        db_session,
+        active_department,
+        admin,
+    )
+    _create_membership(db_session, inactive_department, admin)
+    _create_membership(db_session, active_department, assigned_admin)
+    visible_complaint = _create_routed_complaint(
+        db_session,
+        active_department,
+        category,
+        assigned_admin=assigned_admin,
+    )
+    visible_storage_key = f"{uuid4().hex}.jpg"
+    visible_message = _create_media_message(
+        db_session,
+        storage_key=visible_storage_key,
+        mime_type="image/jpeg",
+        complaint=visible_complaint,
+    )
+    visible_media = b"visible-department-media"
+    (media_dir / visible_storage_key).write_bytes(visible_media)
+    foreign_complaint = _create_routed_complaint(
+        db_session,
+        other_department,
+        category,
+    )
+    inactive_complaint = _create_routed_complaint(
+        db_session,
+        inactive_department,
+        category,
+    )
+    unclassified_user = User(
+        whatsapp_number=f"91{uuid4().int % 10**10:010d}",
+    )
+    db_session.add(unclassified_user)
+    db_session.flush()
+    unclassified_complaint = Complaint(
+        user_id=unclassified_user.id,
+        complaint_number=f"CMP-UNCLASSIFIED-{uuid4().hex[:8]}",
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(unclassified_complaint)
+    db_session.flush()
+    db_session.add(
+        ComplaintStatusHistory(
+            complaint_id=foreign_complaint.id,
+            old_status=ComplaintStatus.SUBMITTED.value,
+            new_status=ComplaintStatus.UNDER_REVIEW.value,
+            changed_by_admin_id=admin.id,
+        )
+    )
+    storage_key = f"{uuid4().hex}.jpg"
+    foreign_message = _create_media_message(
+        db_session,
+        storage_key=storage_key,
+        mime_type="image/jpeg",
+        complaint=foreign_complaint,
+    )
+    secret_media = b"foreign-department-media"
+    (media_dir / storage_key).write_bytes(secret_media)
+    headers = _media_auth_headers(admin)
+
+    visible_detail = client.get(
+        f"/api/admin/complaints/{visible_complaint.id}",
+        headers=headers,
+    )
+    assert visible_detail.status_code == 200
+    for complaint in (foreign_complaint, inactive_complaint, unclassified_complaint):
+        response = client.get(
+            f"/api/admin/complaints/{complaint.id}",
+            headers=headers,
+        )
+        assert response.status_code == 404
+
+    status_update = client.patch(
+        f"/api/admin/complaints/{foreign_complaint.id}/status",
+        headers=headers,
+        json={"status": ComplaintStatus.UNDER_REVIEW.value},
+    )
+    history = client.get(
+        f"/api/admin/complaints/{foreign_complaint.id}/history",
+        headers=headers,
+    )
+    media = client.get(
+        f"/api/admin/complaints/media/{foreign_message.id}",
+        headers=headers,
+    )
+    assert status_update.status_code == history.status_code == media.status_code == 404
+    assert secret_media not in media.content
+    db_session.refresh(foreign_complaint)
+    assert foreign_complaint.status == ComplaintStatus.SUBMITTED
+
+    authorized_update = client.patch(
+        f"/api/admin/complaints/{visible_complaint.id}/status",
+        headers=headers,
+        json={"status": ComplaintStatus.UNDER_REVIEW.value},
+    )
+    authorized_history = client.get(
+        f"/api/admin/complaints/{visible_complaint.id}/history",
+        headers=headers,
+    )
+    authorized_media = client.get(
+        f"/api/admin/complaints/media/{visible_message.id}",
+        headers=headers,
+    )
+    assert authorized_update.status_code == 200
+    assert authorized_history.status_code == 200
+    assert len(authorized_history.json()["items"]) == 1
+    assert authorized_media.status_code == 200
+    assert authorized_media.content == visible_media
+
+    active_membership.is_active = False
+    db_session.flush()
+    assert client.get(
+        f"/api/admin/complaints/{visible_complaint.id}",
+        headers=headers,
+    ).status_code == 404
+
+    active_membership.is_active = True
+    db_session.flush()
+    assert client.get(
+        f"/api/admin/complaints/{visible_complaint.id}",
+        headers=headers,
+    ).status_code == 200
+
+    active_department.is_active = False
+    db_session.flush()
+    assert client.get(
+        f"/api/admin/complaints/{visible_complaint.id}",
+        headers=headers,
+    ).status_code == 404
+
+    active_department.is_active = True
+    db_session.flush()
+    assert client.get(
+        f"/api/admin/complaints/{visible_complaint.id}",
+        headers=headers,
+    ).status_code == 200
 
 
 @pytest.mark.parametrize(
@@ -1049,13 +1479,13 @@ def _create_status_history_subject(
         name="First Admin",
         email="first.admin@example.com",
         password_hash="test-hash",
-        role=AdminRole.ADMIN,
+        role=AdminRole.SUPER_ADMIN,
     )
     second_admin = Admin(
         name="Second Admin",
         email="second.admin@example.com",
         password_hash="test-hash",
-        role=AdminRole.ADMIN,
+        role=AdminRole.SUPER_ADMIN,
     )
     db_session.add_all([user, first_admin, second_admin])
     db_session.flush()

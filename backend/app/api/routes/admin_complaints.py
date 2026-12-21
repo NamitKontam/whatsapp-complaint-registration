@@ -24,6 +24,7 @@ from app.services.admin_complaints_service import (
     list_complaints,
     update_complaint_status,
 )
+from app.services.complaint_access_service import get_complaint_access_scope
 from app.services.complaint_status_notification_service import (
     UnusableWhatsAppRecipientError,
 )
@@ -39,12 +40,13 @@ def read_complaints(
     page_size: int = Query(default=10, ge=1, le=50),
     sort_by: ComplaintSortField = Query(default="created_at"),
     sort_order: ComplaintSortOrder = Query(default="desc"),
-    _: Admin = Depends(get_current_admin),
+    current_admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> ComplaintListResponse:
     """List complaints with search, status filter, sorting, and pagination."""
     return list_complaints(
         db,
+        access_scope=get_complaint_access_scope(db, current_admin),
         q=q,
         status_filter=status,
         page=page,
@@ -57,11 +59,15 @@ def read_complaints(
 @router.get("/{complaint_id}", response_model=ComplaintDetailResponse)
 def read_complaint_detail(
     complaint_id: uuid.UUID,
-    _: Admin = Depends(get_current_admin),
+    current_admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> ComplaintDetailResponse:
     """Return full details and messages for a single complaint."""
-    return get_complaint_detail(db, complaint_id=complaint_id)
+    return get_complaint_detail(
+        db,
+        complaint_id=complaint_id,
+        access_scope=get_complaint_access_scope(db, current_admin),
+    )
 
 
 @router.patch("/{complaint_id}/status", response_model=ComplaintStatusUpdateResponse)
@@ -78,6 +84,7 @@ def patch_complaint_status(
             complaint_id=complaint_id,
             new_status=payload.status,
             admin_id=current_admin.id,
+            access_scope=get_complaint_access_scope(db, current_admin),
             remarks=payload.remarks,
         )
     except UnusableWhatsAppRecipientError as exc:
@@ -93,22 +100,27 @@ def patch_complaint_status(
 )
 def read_complaint_status_history(
     complaint_id: uuid.UUID,
-    _: Admin = Depends(get_current_admin),
+    current_admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> ComplaintStatusHistoryResponse:
     """Return the status change history for a complaint."""
     return get_complaint_status_history(
         db,
         complaint_id=complaint_id,
+        access_scope=get_complaint_access_scope(db, current_admin),
     )
 
 
 @router.get("/media/{message_id}")
 def read_complaint_media(
     message_id: uuid.UUID,
-    _: Admin = Depends(get_current_admin),
+    current_admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> FileResponse:
     """Securely stream a complaint attachment."""
-    file_path, mime_type = get_complaint_media_path(db, message_id=message_id)
+    file_path, mime_type = get_complaint_media_path(
+        db,
+        message_id=message_id,
+        access_scope=get_complaint_access_scope(db, current_admin),
+    )
     return FileResponse(path=file_path, media_type=mime_type)

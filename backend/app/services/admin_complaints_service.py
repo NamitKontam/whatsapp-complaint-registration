@@ -29,6 +29,7 @@ from app.schemas.admin_complaints import (
     ConversationDirection,
     ConversationTimelineItem,
 )
+from app.services.complaint_access_service import ComplaintAccessScope
 from app.services.complaint_status_notification_service import (
     enqueue_complaint_status_notification,
 )
@@ -68,6 +69,7 @@ def _timeline_sort_key(
 def list_complaints(
     db: Session,
     *,
+    access_scope: ComplaintAccessScope,
     q: str | None = None,
     status_filter: ComplaintStatus | None = None,
     page: int = 1,
@@ -91,9 +93,11 @@ def list_complaints(
 
     total = (
         db.scalar(
-            select(func.count(Complaint.id))
-            .join(User, Complaint.user_id == User.id)
-            .where(*filters)
+            access_scope.apply(
+                select(func.count(Complaint.id))
+                .join(User, Complaint.user_id == User.id)
+                .where(*filters)
+            )
         )
         or 0
     )
@@ -110,9 +114,11 @@ def list_complaints(
         else sort_column.desc()
     )
     rows = db.execute(
-        select(Complaint, User)
-        .join(User, Complaint.user_id == User.id)
-        .where(*filters)
+        access_scope.apply(
+            select(Complaint, User)
+            .join(User, Complaint.user_id == User.id)
+            .where(*filters)
+        )
         .order_by(primary_order, Complaint.id.asc())
         .offset(offset)
         .limit(page_size)
@@ -143,12 +149,15 @@ def get_complaint_detail(
     db: Session,
     *,
     complaint_id: uuid.UUID,
+    access_scope: ComplaintAccessScope,
 ) -> ComplaintDetailResponse:
     """Retrieve a single complaint with its customer info and messages."""
     row = db.execute(
-        select(Complaint, User)
-        .join(User, Complaint.user_id == User.id)
-        .where(Complaint.id == complaint_id)
+        access_scope.apply(
+            select(Complaint, User)
+            .join(User, Complaint.user_id == User.id)
+            .where(Complaint.id == complaint_id)
+        )
     ).one_or_none()
 
     if row is None:
@@ -311,13 +320,14 @@ def update_complaint_status(
     complaint_id: uuid.UUID,
     new_status: ComplaintStatus,
     admin_id: uuid.UUID,
+    access_scope: ComplaintAccessScope,
     remarks: str | None = None,
 ) -> ComplaintStatusUpdateResponse:
     """Update a complaint's status and record its audit history."""
     complaint = db.scalar(
-        select(Complaint)
-        .where(Complaint.id == complaint_id)
-        .with_for_update()
+        access_scope.apply(
+            select(Complaint).where(Complaint.id == complaint_id)
+        ).with_for_update()
     )
     if complaint is None:
         raise HTTPException(
@@ -366,10 +376,13 @@ def get_complaint_status_history(
     db: Session,
     *,
     complaint_id: uuid.UUID,
+    access_scope: ComplaintAccessScope,
 ) -> ComplaintStatusHistoryResponse:
     """Retrieve the status change history for a complaint."""
     complaint_exists = db.scalar(
-        select(Complaint.id).where(Complaint.id == complaint_id)
+        access_scope.apply(
+            select(Complaint.id).where(Complaint.id == complaint_id)
+        )
     )
     if complaint_exists is None:
         raise HTTPException(
@@ -410,10 +423,15 @@ def get_complaint_media_path(
     db: Session,
     *,
     message_id: uuid.UUID,
+    access_scope: ComplaintAccessScope,
 ) -> tuple[Path, str | None]:
     """Resolve and validate the local media file path for a complaint message."""
     msg = db.scalar(
-        select(ComplaintMessage).where(ComplaintMessage.id == message_id)
+        access_scope.apply(
+            select(ComplaintMessage)
+            .join(Complaint, Complaint.id == ComplaintMessage.complaint_id)
+            .where(ComplaintMessage.id == message_id)
+        )
     )
     if msg is None or not msg.media_storage_key:
         raise HTTPException(
