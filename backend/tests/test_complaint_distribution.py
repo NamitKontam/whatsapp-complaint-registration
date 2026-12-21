@@ -328,8 +328,15 @@ def test_distribution_filters_department_assignment_and_lifecycle(
     other_department = _create_department(db_session)
     category = _create_category(db_session)
     inactive_category = _create_category(db_session, is_active=False)
+    inactive_mapping_category = _create_category(db_session)
     _create_mapping(db_session, department, category)
     _create_mapping(db_session, department, inactive_category)
+    _create_mapping(
+        db_session,
+        department,
+        inactive_mapping_category,
+        is_active=False,
+    )
     _create_mapping(db_session, other_department, category)
     admin = _create_admin(db_session)
     _create_membership(db_session, department, admin)
@@ -361,6 +368,11 @@ def test_distribution_filters_department_assignment_and_lifecycle(
         db_session,
         department,
         inactive_category,
+    )
+    inactive_mapping_complaint = _create_complaint(
+        db_session,
+        department,
+        inactive_mapping_category,
     )
     excluded = [
         _create_complaint(
@@ -397,6 +409,7 @@ def test_distribution_filters_department_assignment_and_lifecycle(
         preassigned,
         other_department_complaint,
         inactive_category_complaint,
+        inactive_mapping_complaint,
         *excluded,
         unclassified,
     ]:
@@ -406,6 +419,148 @@ def test_distribution_filters_department_assignment_and_lifecycle(
         )
         if complaint is not preassigned:
             assert _history_for(db_session, complaint) == []
+
+
+def test_classification_assignment_and_distribution_api_workflow_is_idempotent(
+    distribution_client,
+    db_session,
+):
+    actor = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    assigned_admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    category = _create_category(db_session)
+    _create_mapping(db_session, department, category)
+    _create_membership(db_session, department, assigned_admin)
+    manually_routed = _create_unclassified_complaint(
+        db_session,
+        status=ComplaintStatus.SUBMITTED,
+    )
+    automatically_routed = _create_complaint(
+        db_session,
+        department,
+        category,
+        status=ComplaintStatus.UNDER_REVIEW,
+    )
+    headers = {
+        "Authorization": (
+            f"Bearer {create_access_token(str(actor.id), actor.token_version)}"
+        )
+    }
+
+    classification_payload = {
+        "department_id": str(department.id),
+        "category_id": str(category.id),
+    }
+    classification_url = (
+        f"/api/admin/complaints/{manually_routed.id}/classification"
+    )
+    classification = distribution_client.patch(
+        classification_url,
+        json=classification_payload,
+        headers=headers,
+    )
+    repeated_classification = distribution_client.patch(
+        classification_url,
+        json=classification_payload,
+        headers=headers,
+    )
+
+    assert classification.status_code == 200
+    assert repeated_classification.status_code == 200
+    assert repeated_classification.json() == classification.json()
+    assert classification.json()["status"] == ComplaintStatus.SUBMITTED.value
+    db_session.refresh(manually_routed)
+    assert manually_routed.department_id == department.id
+    assert manually_routed.category_id == category.id
+    assert manually_routed.assigned_admin_id is None
+    assert manually_routed.status is ComplaintStatus.SUBMITTED
+    classification_history = _history_for(db_session, manually_routed)
+    assert len(classification_history) == 1
+    assert classification_history[0].old_department_id is None
+    assert classification_history[0].new_department_id == department.id
+    assert classification_history[0].old_category_id is None
+    assert classification_history[0].new_category_id == category.id
+    assert classification_history[0].changed_by_admin_id == actor.id
+    assert (
+        classification_history[0].assignment_source
+        is AssignmentSource.MANUAL
+    )
+
+    assignment_url = f"/api/admin/complaints/{manually_routed.id}/assignment"
+    assignment_payload = {"admin_id": str(assigned_admin.id)}
+    assignment = distribution_client.patch(
+        assignment_url,
+        json=assignment_payload,
+        headers=headers,
+    )
+    repeated_assignment = distribution_client.patch(
+        assignment_url,
+        json=assignment_payload,
+        headers=headers,
+    )
+
+    assert assignment.status_code == 200
+    assert repeated_assignment.status_code == 200
+    assert repeated_assignment.json() == assignment.json()
+    assert assignment.json()["status"] == ComplaintStatus.SUBMITTED.value
+    db_session.refresh(manually_routed)
+    assert manually_routed.department_id == department.id
+    assert manually_routed.category_id == category.id
+    assert manually_routed.assigned_admin_id == assigned_admin.id
+    assert manually_routed.status is ComplaintStatus.SUBMITTED
+    manual_history = _history_for(db_session, manually_routed)
+    assert len(manual_history) == 2
+    assignment_history = next(
+        row
+        for row in manual_history
+        if row.new_assigned_admin_id == assigned_admin.id
+    )
+    assert assignment_history.old_department_id == department.id
+    assert assignment_history.new_department_id == department.id
+    assert assignment_history.old_category_id == category.id
+    assert assignment_history.new_category_id == category.id
+    assert assignment_history.old_assigned_admin_id is None
+    assert assignment_history.new_assigned_admin_id == assigned_admin.id
+    assert assignment_history.changed_by_admin_id == actor.id
+    assert assignment_history.assignment_source is AssignmentSource.MANUAL
+
+    distribution = _request_distribution(
+        distribution_client,
+        actor,
+        department.id,
+    )
+
+    assert distribution.status_code == 200
+    distribution_body = distribution.json()
+    assert distribution_body["department_id"] == str(department.id)
+    assert distribution_body["assigned_count"] == 1
+    assert distribution_body["eligible_unassigned_complaints_processed"] == 1
+    assert distribution_body["eligible_admin_count"] == 1
+    assert distribution_body["unassigned_complaint_count"] == 0
+    assert distribution_body["unassigned_due_to_no_eligible_admin"] is False
+    assert distribution_body["assignments"] == [
+        {
+            "complaint_id": str(automatically_routed.id),
+            "assigned_admin_id": str(assigned_admin.id),
+        }
+    ]
+
+    db_session.refresh(manually_routed)
+    db_session.refresh(automatically_routed)
+    assert manually_routed.assigned_admin_id == assigned_admin.id
+    assert automatically_routed.assigned_admin_id == assigned_admin.id
+    assert manually_routed.status is ComplaintStatus.SUBMITTED
+    assert automatically_routed.status is ComplaintStatus.UNDER_REVIEW
+    assert len(_history_for(db_session, manually_routed)) == 2
+    automatic_history = _history_for(db_session, automatically_routed)
+    assert len(automatic_history) == 1
+    _assert_auto_history(
+        automatic_history[0],
+        department_id=department.id,
+        category_id=category.id,
+        actor_id=actor.id,
+        admin_id=assigned_admin.id,
+    )
 
 
 def test_only_active_regular_members_of_active_department_are_eligible(
