@@ -40,6 +40,9 @@ from app.schemas.admin_complaints import (
     ConversationTimelineItem,
 )
 from app.services.complaint_access_service import ComplaintAccessScope
+from app.services.complaint_routing_lock_service import (
+    lock_complaint_routing_operations,
+)
 from app.services.complaint_status_notification_service import (
     enqueue_complaint_status_notification,
 )
@@ -50,7 +53,7 @@ _VISIBLE_STATUSES = (
     ComplaintStatus.RESOLVED,
     ComplaintStatus.REJECTED,
 )
-_CLASSIFIABLE_STATUSES = {
+CLASSIFIABLE_COMPLAINT_STATUSES = {
     ComplaintStatus.SUBMITTED,
     ComplaintStatus.UNDER_REVIEW,
 }
@@ -426,7 +429,7 @@ def classify_complaint(
             assigned_admin_id=complaint.assigned_admin_id,
             status=complaint.status,
         )
-    if complaint.status not in _CLASSIFIABLE_STATUSES:
+    if complaint.status not in CLASSIFIABLE_COMPLAINT_STATUSES:
         _abort_classification(
             status_code=status.HTTP_409_CONFLICT,
             detail="Complaint cannot be classified in its current status",
@@ -548,6 +551,7 @@ def assign_complaint_admin(
     changed_by_admin_id: uuid.UUID,
 ) -> ComplaintAssignmentResponse:
     """Assign or reassign a complaint to an eligible department Admin."""
+    lock_complaint_routing_operations(db)
     complaint = db.scalar(
         select(Complaint)
         .where(Complaint.id == complaint_id)
@@ -564,7 +568,7 @@ def assign_complaint_admin(
             status_code=status.HTTP_409_CONFLICT,
             detail="Complaint must be classified before it can be assigned",
         )
-    if complaint.status not in _CLASSIFIABLE_STATUSES:
+    if complaint.status not in CLASSIFIABLE_COMPLAINT_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Complaint cannot be assigned in its current status",

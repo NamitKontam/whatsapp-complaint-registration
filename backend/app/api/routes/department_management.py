@@ -11,6 +11,7 @@ from app.schemas.department_management import (
     ComplaintCategoryListResponse,
     ComplaintCategoryResponse,
     ComplaintCategoryUpdateRequest,
+    ComplaintDistributionResponse,
     DepartmentCategoryListResponse,
     DepartmentCategoryReplaceRequest,
     DepartmentCreateRequest,
@@ -21,6 +22,9 @@ from app.schemas.department_management import (
     DepartmentMemberResponse,
     DepartmentResponse,
     DepartmentUpdateRequest,
+)
+from app.services.admin_complaint_distribution_service import (
+    distribute_department_complaints,
 )
 from app.services.department_management_service import (
     add_department_member,
@@ -43,6 +47,22 @@ router = APIRouter(
         Depends(require_admin_role(AdminRole.SUPER_ADMIN)),
     ],
 )
+
+
+@router.post(
+    "/departments/{department_id}/distribute-complaints",
+    response_model=ComplaintDistributionResponse,
+)
+def post_distribute_department_complaints(
+    department_id: uuid.UUID,
+    current_admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> ComplaintDistributionResponse:
+    return distribute_department_complaints(
+        db,
+        department_id=department_id,
+        changed_by_admin_id=current_admin.id,
+    )
 
 
 @router.post(

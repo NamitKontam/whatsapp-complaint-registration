@@ -235,3 +235,22 @@ class DepartmentCategoryListResponse(BaseModel):
 
     department_id: uuid.UUID
     items: list[DepartmentCategoryResponse]
+
+
+class ComplaintDistributionAssignment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    complaint_id: uuid.UUID
+    assigned_admin_id: uuid.UUID
+
+
+class ComplaintDistributionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    department_id: uuid.UUID
+    assigned_count: int = Field(ge=0)
+    eligible_unassigned_complaints_processed: int = Field(ge=0)
+    eligible_admin_count: int = Field(ge=0)
+    assignments: list[ComplaintDistributionAssignment]
+    unassigned_complaint_count: int = Field(ge=0)
+    unassigned_due_to_no_eligible_admin: bool
