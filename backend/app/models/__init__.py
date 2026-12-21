@@ -5,8 +5,12 @@ from app.models.admin_activity_log import (
     AdminActivitySource,
 )
 from app.models.complaint import Complaint
+from app.models.complaint_category import ComplaintCategory
 from app.models.complaint_message import ComplaintMessage
 from app.models.complaint_status_history import ComplaintStatusHistory
+from app.models.department import Department
+from app.models.department_category import DepartmentCategory
+from app.models.department_membership import DepartmentMembership
 from app.models.inbound_whatsapp_event import InboundWhatsAppEvent
 from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.pending_whatsapp_status import PendingWhatsAppStatus
@@ -20,8 +24,12 @@ __all__ = [
     "AdminActivitySource",
     "AdminRole",
     "Complaint",
+    "ComplaintCategory",
     "ComplaintMessage",
     "ComplaintStatusHistory",
+    "Department",
+    "DepartmentCategory",
+    "DepartmentMembership",
     "InboundWhatsAppEvent",
     "OutboundWhatsAppMessage",
     "PendingWhatsAppStatus",

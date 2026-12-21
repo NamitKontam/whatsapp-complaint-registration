@@ -5,7 +5,7 @@ from enum import Enum
 
 from sqlalchemy import Boolean, DateTime, Integer, String, Uuid, func
 from sqlalchemy import Enum as SQLAlchemyEnum
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
 
@@ -72,4 +72,11 @@ class Admin(Base):
         server_default=func.now(),
         onupdate=func.now(),
         nullable=False,
+    )
+
+    department_memberships = relationship(
+        "DepartmentMembership",
+        back_populates="admin",
+        foreign_keys="DepartmentMembership.admin_id",
+        passive_deletes="all",
     )
