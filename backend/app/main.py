@@ -15,6 +15,7 @@ from app.api.routes.admin_auth import (
 from app.api.routes.admin_complaints import router as admin_complaints_router
 from app.api.routes.admin_dashboard import router as admin_dashboard_router
 from app.api.routes.admin_management import router as admin_management_router
+from app.api.routes.admin_workers import router as admin_workers_router
 from app.api.routes.department_management import (
     router as department_management_router,
 )
@@ -70,6 +71,7 @@ app.include_router(
 app.include_router(admin_dashboard_router, prefix="/api")
 app.include_router(admin_complaints_router, prefix="/api")
 app.include_router(admin_management_router, prefix="/api")
+app.include_router(admin_workers_router, prefix="/api")
 app.include_router(department_management_router, prefix="/api")
 
 
