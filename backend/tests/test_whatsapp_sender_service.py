@@ -194,6 +194,331 @@ def test_send_list_message_success(monkeypatch):
     }
 
 
+def test_send_template_message_builds_ordered_meta_payload(monkeypatch):
+    configure_settings(monkeypatch)
+    response = httpx.Response(
+        200,
+        json={"messages": [{"id": "wamid.template-id"}]},
+        request=httpx.Request("POST", "https://graph.facebook.com/"),
+    )
+    mock_client = mock_http_client(monkeypatch, response)
+
+    result = asyncio.run(
+        sender.send_whatsapp_template_message(
+            recipient="919876543210",
+            template_name="worker_invitation",
+            language_code="en_US",
+            body_parameters=["Asha", "North Department"],
+            components=[
+                {
+                    "type": "header",
+                    "parameters": [{"type": "text", "text": "Account update"}],
+                },
+                {
+                    "type": "button",
+                    "sub_type": "url",
+                    "index": "0",
+                    "parameters": [{"type": "text", "text": "invite-token"}],
+                },
+            ],
+        )
+    )
+
+    assert result["messages"][0]["id"] == "wamid.template-id"
+    assert mock_client.post.call_args.kwargs["json"] == {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": "919876543210",
+        "type": "template",
+        "template": {
+            "name": "worker_invitation",
+            "language": {"code": "en_US"},
+            "components": [
+                {
+                    "type": "header",
+                    "parameters": [{"type": "text", "text": "Account update"}],
+                },
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": "Asha"},
+                        {"type": "text", "text": "North Department"},
+                    ],
+                },
+                {
+                    "type": "button",
+                    "sub_type": "url",
+                    "index": "0",
+                    "parameters": [{"type": "text", "text": "invite-token"}],
+                },
+            ],
+        },
+    }
+
+
+def test_send_template_message_supports_quick_reply_button(monkeypatch):
+    configure_settings(monkeypatch)
+    mock_client = mock_http_client(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json={"messages": [{"id": "wamid.template-quick-reply"}]},
+            request=httpx.Request("POST", "https://graph.facebook.com/"),
+        ),
+    )
+
+    asyncio.run(
+        sender.send_whatsapp_template_message(
+            recipient="919876543210",
+            template_name="worker_update",
+            language_code="en",
+            components=[
+                {
+                    "type": "button",
+                    "sub_type": "quick_reply",
+                    "index": "0",
+                    "parameters": [{"type": "payload", "payload": "acknowledged"}],
+                },
+            ],
+        )
+    )
+
+    assert mock_client.post.call_args.kwargs["json"]["template"]["components"] == [
+        {
+            "type": "button",
+            "sub_type": "quick_reply",
+            "index": "0",
+            "parameters": [{"type": "payload", "payload": "acknowledged"}],
+        },
+    ]
+
+
+def test_send_template_message_omits_empty_components(monkeypatch):
+    configure_settings(monkeypatch)
+    mock_client = mock_http_client(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json={"messages": [{"id": "wamid.template-no-params"}]},
+            request=httpx.Request("POST", "https://graph.facebook.com/"),
+        ),
+    )
+
+    asyncio.run(
+        sender.send_whatsapp_template_message(
+            recipient="919876543210",
+            template_name="worker_notice",
+            language_code="en_US",
+        )
+    )
+
+    assert "components" not in mock_client.post.call_args.kwargs["json"]["template"]
+
+
+def test_send_template_message_preserves_plus_prefixed_recipient(monkeypatch):
+    configure_settings(monkeypatch)
+    mock_client = mock_http_client(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json={"messages": [{"id": "wamid.template-plus-recipient"}]},
+            request=httpx.Request("POST", "https://graph.facebook.com/"),
+        ),
+    )
+
+    asyncio.run(
+        sender.send_whatsapp_template_message(
+            recipient="+919876543210",
+            template_name="worker_notice",
+            language_code="en_US",
+        )
+    )
+
+    assert mock_client.post.call_args.kwargs["json"]["to"] == "+919876543210"
+
+
+@pytest.mark.parametrize(
+    ("template_name", "language_code", "body_parameters", "components"),
+    [
+        ("Invalid Name", "en_US", [], []),
+        ("worker_notice", "english", [], []),
+        ("worker_notice", "en_US", ["  "], []),
+        (
+            "worker_notice",
+            "en_US",
+            [],
+            [
+                {
+                    "type": "button",
+                    "sub_type": "url",
+                    "index": "0",
+                    "parameters": [{"type": "payload", "payload": "token"}],
+                },
+            ],
+        ),
+        (
+            "worker_notice",
+            "en_US",
+            [],
+            [
+                {
+                    "type": "button",
+                    "sub_type": "quick_reply",
+                    "index": "0",
+                    "parameters": [{"type": "text", "text": "acknowledged"}],
+                },
+            ],
+        ),
+    ],
+)
+def test_send_template_message_rejects_invalid_requests_before_http(
+    monkeypatch,
+    template_name,
+    language_code,
+    body_parameters,
+    components,
+):
+    configure_settings(monkeypatch)
+    mock_client = mock_http_client(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json={"messages": [{"id": "wamid.unused"}]},
+            request=httpx.Request("POST", "https://graph.facebook.com/"),
+        ),
+    )
+
+    with pytest.raises(sender.WhatsAppSendError, match="Invalid WhatsApp template"):
+        asyncio.run(
+            sender.send_whatsapp_template_message(
+                recipient="919876543210",
+                template_name=template_name,
+                language_code=language_code,
+                body_parameters=body_parameters,
+                components=components,
+            )
+        )
+
+    mock_client.post.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("setting_name", "error_message"),
+    [
+        ("whatsapp_access_token", "access token"),
+        ("whatsapp_phone_number_id", "phone number ID"),
+        ("whatsapp_api_version", "API version"),
+    ],
+)
+def test_send_template_message_rejects_missing_meta_configuration(
+    monkeypatch,
+    setting_name,
+    error_message,
+):
+    settings = configure_settings(monkeypatch)
+    setattr(settings, setting_name, None)
+    mock_client = mock_http_client(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json={"messages": [{"id": "wamid.unused"}]},
+            request=httpx.Request("POST", "https://graph.facebook.com/"),
+        ),
+    )
+
+    with pytest.raises(sender.WhatsAppSendError, match=error_message):
+        asyncio.run(
+            sender.send_whatsapp_template_message(
+                recipient="919876543210",
+                template_name="worker_notice",
+                language_code="en_US",
+            )
+        )
+
+    mock_client.post.assert_not_awaited()
+
+
+def test_send_template_message_http_rejection_uses_sender_error(monkeypatch):
+    configure_settings(monkeypatch)
+    mock_http_client(
+        monkeypatch,
+        httpx.Response(
+            400,
+            json={"error": {"message": "Template is not approved"}},
+            request=httpx.Request("POST", "https://graph.facebook.com/"),
+        ),
+    )
+
+    with pytest.raises(sender.WhatsAppSendError, match="HTTP 400"):
+        asyncio.run(
+            sender.send_whatsapp_template_message(
+                recipient="919876543210",
+                template_name="worker_notice",
+                language_code="en_US",
+            )
+        )
+
+
+def test_template_message_pre_send_connect_error_is_retryable(monkeypatch):
+    configure_settings(monkeypatch)
+    request = httpx.Request("POST", "https://graph.facebook.com/messages")
+    client = SimpleNamespace(
+        post=AsyncMock(
+            side_effect=httpx.ConnectError("connection refused", request=request)
+        )
+    )
+
+    class MockAsyncClient:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            return client
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+    monkeypatch.setattr(sender.httpx, "AsyncClient", MockAsyncClient)
+
+    with pytest.raises(sender.WhatsAppRetryableSendError):
+        asyncio.run(
+            sender.send_whatsapp_template_message(
+                recipient="919876543210",
+                template_name="worker_notice",
+                language_code="en_US",
+            )
+        )
+
+
+def test_template_message_read_timeout_is_uncertain(monkeypatch):
+    configure_settings(monkeypatch)
+    request = httpx.Request("POST", "https://graph.facebook.com/messages")
+    client = SimpleNamespace(
+        post=AsyncMock(side_effect=httpx.ReadTimeout("timed out", request=request))
+    )
+
+    class MockAsyncClient:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            return client
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+    monkeypatch.setattr(sender.httpx, "AsyncClient", MockAsyncClient)
+
+    with pytest.raises(sender.WhatsAppUncertainSendError):
+        asyncio.run(
+            sender.send_whatsapp_template_message(
+                recipient="919876543210",
+                template_name="worker_notice",
+                language_code="en_US",
+            )
+        )
+
+
 @pytest.mark.parametrize(
     "rows",
     [

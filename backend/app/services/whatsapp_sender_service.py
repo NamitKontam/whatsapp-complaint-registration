@@ -1,6 +1,12 @@
 import httpx
+from pydantic import ValidationError
 
 from app.core.config import get_settings
+from app.schemas.whatsapp_template import (
+    WhatsAppTemplateButtonComponent,
+    WhatsAppTemplateHeaderComponent,
+    WhatsAppTemplateSendRequest,
+)
 
 
 class WhatsAppSendError(Exception):
@@ -272,5 +278,81 @@ async def send_whatsapp_list_message(
                     ],
                 },
             },
+        },
+    )
+
+
+async def send_whatsapp_template_message(
+    recipient: str,
+    template_name: str,
+    language_code: str,
+    *,
+    body_parameters: list[str] | None = None,
+    components: list[
+        WhatsAppTemplateHeaderComponent | WhatsAppTemplateButtonComponent
+    ]
+    | None = None,
+) -> dict:
+    """Send a validated WhatsApp template message through Meta Cloud API."""
+
+    try:
+        request = WhatsAppTemplateSendRequest(
+            recipient=recipient,
+            template_name=template_name,
+            language_code=language_code,
+            body_parameters=(
+                body_parameters if body_parameters is not None else []
+            ),
+            components=components if components is not None else [],
+        )
+    except ValidationError:
+        raise WhatsAppSendError("Invalid WhatsApp template request.") from None
+
+    payload_components = []
+    headers = [
+        component
+        for component in request.components
+        if isinstance(component, WhatsAppTemplateHeaderComponent)
+    ]
+    buttons = [
+        component
+        for component in request.components
+        if isinstance(component, WhatsAppTemplateButtonComponent)
+    ]
+
+    payload_components.extend(
+        component.model_dump(mode="json", exclude_none=True)
+        for component in headers
+    )
+    if request.body_parameters:
+        payload_components.append(
+            {
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": value}
+                    for value in request.body_parameters
+                ],
+            }
+        )
+    payload_components.extend(
+        component.model_dump(mode="json", exclude_none=True)
+        for component in buttons
+    )
+
+    template_payload = {
+        "name": request.template_name,
+        "language": {"code": request.language_code},
+    }
+    if payload_components:
+        template_payload["components"] = payload_components
+
+    return await _send_whatsapp_payload(
+        request.recipient,
+        {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": request.recipient,
+            "type": "template",
+            "template": template_payload,
         },
     )
