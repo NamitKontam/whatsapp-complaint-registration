@@ -31,6 +31,12 @@ class WorkerOtpRequestResult:
     accepted: bool = True
 
 
+@dataclass(frozen=True)
+class WorkerOtpAuthenticationResult:
+    worker_id: uuid.UUID
+    token_version: int
+
+
 _GENERIC_REQUEST_RESULT = WorkerOtpRequestResult()
 
 
@@ -363,8 +369,8 @@ def verify_worker_otp(
     otp_code: str,
     client_ip: str,
     now: datetime | None = None,
-) -> uuid.UUID | None:
-    """Consume a valid login OTP once and return its Worker ID internally."""
+) -> WorkerOtpAuthenticationResult | None:
+    """Consume a valid login OTP and return its locked Worker snapshot."""
     settings = get_settings()
     secret = _digest_secret(settings)
     normalized_phone = normalize_whatsapp_number(phone_number)
@@ -436,9 +442,13 @@ def verify_worker_otp(
             db.commit()
             return None
 
+        authentication_result = WorkerOtpAuthenticationResult(
+            worker_id=worker.id,
+            token_version=worker.token_version,
+        )
         challenge.consumed_at = verification_time
         db.commit()
-        return worker.id
+        return authentication_result
     except Exception:
         db.rollback()
         raise

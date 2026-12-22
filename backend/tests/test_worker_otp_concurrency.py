@@ -182,7 +182,9 @@ def test_concurrent_verification_consumes_challenge_exactly_once(
         with ThreadPoolExecutor(max_workers=2) as executor:
             results = list(executor.map(lambda _: verify_code(), range(2)))
 
-        assert results.count(worker_id) == 1
+        successful_results = [result for result in results if result]
+        assert len(successful_results) == 1
+        assert successful_results[0].worker_id == worker_id
         assert results.count(None) == 1
     finally:
         _cleanup(

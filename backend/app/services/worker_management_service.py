@@ -282,6 +282,9 @@ def update_worker(
         target_department = department
 
     phone_number = values.get("phone_number")
+    phone_number_changed = (
+        phone_number is not None and phone_number != worker.phone_number
+    )
     if phone_number is not None:
         _ensure_phone_available(
             db,
@@ -294,6 +297,8 @@ def update_worker(
     for field in ("name", "phone_number"):
         if field in values:
             setattr(worker, field, values[field])
+    if phone_number_changed:
+        worker.token_version += 1
 
     _commit_worker_changes(db)
     db.refresh(worker)
@@ -313,6 +318,7 @@ def update_worker_status(
         admin=admin,
         lock=True,
     )
+    deactivated = worker.is_active and not is_active
     if not is_active and _worker_has_current_assignments(db, worker.id):
         _abort(
             status_code=status.HTTP_409_CONFLICT,
@@ -322,6 +328,8 @@ def update_worker_status(
             ),
         )
     worker.is_active = is_active
+    if deactivated:
+        worker.token_version += 1
     _commit_worker_changes(db)
     db.refresh(worker)
     return _worker_response(worker)

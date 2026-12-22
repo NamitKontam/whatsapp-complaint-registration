@@ -57,6 +57,8 @@ def decode_access_token(token: str) -> dict | None:
             or not payload["sub"]
             or type(payload.get("token_version")) is not int
             or payload["token_version"] < 0
+            or payload.get("aud") == "worker"
+            or payload.get("token_type") == "worker"
         ):
             return None
 

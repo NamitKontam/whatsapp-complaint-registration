@@ -23,6 +23,7 @@ from app.api.routes.department_management import (
     router as department_management_router,
 )
 from app.api.routes.webhooks import router as webhook_router
+from app.api.routes.worker_auth import router as worker_auth_router
 from app.services.whatsapp_inbox_worker import run_inbound_inbox_worker
 from app.services.whatsapp_outbox_worker import run_outbox_retry_worker
 
@@ -65,6 +66,7 @@ app.add_exception_handler(
 )
 
 app.include_router(webhook_router, prefix="/api/webhooks")
+app.include_router(worker_auth_router, prefix="/api")
 
 app.include_router(
     admin_auth_router,

@@ -32,7 +32,10 @@ async def admin_auth_validation_exception_handler(
     request: Request,
     exc: RequestValidationError,
 ) -> Response:
-    if request.url.path == "/api/admin/auth/me/password":
+    if request.url.path in {
+        "/api/admin/auth/me/password",
+        "/api/worker/auth/verify-otp",
+    }:
         sanitized_errors = [
             {
                 key: value

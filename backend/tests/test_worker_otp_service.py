@@ -1,3 +1,4 @@
+from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -199,7 +200,11 @@ def test_correct_otp_is_consumed_once_and_wrong_attempt_is_counted(
     challenge = _latest_challenge(db_session, worker.id)
     assert challenge.failed_attempt_count == 1
 
-    assert _verify(db_session, otp_code=code) == worker.id
+    authentication = _verify(db_session, otp_code=code)
+    assert authentication.worker_id == worker.id
+    assert authentication.token_version == worker.token_version
+    with pytest.raises(FrozenInstanceError):
+        authentication.token_version = authentication.token_version + 1
     assert _verify(db_session, otp_code=code) is None
     db_session.refresh(challenge)
     assert challenge.consumed_at is not None
@@ -276,7 +281,7 @@ def test_resend_cooldown_and_resend_supersede_previous_challenge(
         db_session,
         otp_code=provider.calls[1]["otp_code"],
         now=second_issue_time,
-    ) == worker.id
+    ).worker_id == worker.id
 
 
 def test_maximum_failed_attempts_lock_the_challenge(

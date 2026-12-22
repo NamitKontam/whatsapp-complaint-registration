@@ -22,6 +22,14 @@ class Settings(BaseSettings):
         le=1440,
     )
 
+    # Worker authentication / JWT configuration
+    worker_jwt_secret_key: SecretStr | None = None
+    worker_access_token_expire_minutes: int = Field(
+        default=30,
+        gt=0,
+        le=1440,
+    )
+
     # Worker OTP authentication
     worker_otp_expiry_seconds: int = Field(
         default=300,
@@ -160,12 +168,34 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_worker_otp_settings(self):
+        worker_jwt_secret = self.worker_jwt_secret_key
+        if worker_jwt_secret is not None:
+            worker_jwt_value = worker_jwt_secret.get_secret_value()
+            if len(worker_jwt_value.encode("utf-8")) < 32:
+                raise ValueError(
+                    "WORKER_JWT_SECRET_KEY must contain at least 32 bytes"
+                )
+            if worker_jwt_value == self.jwt_secret_key:
+                raise ValueError(
+                    "WORKER_JWT_SECRET_KEY must differ from JWT_SECRET_KEY"
+                )
+
         digest_secret = self.worker_otp_digest_secret
         if digest_secret is not None and len(
             digest_secret.get_secret_value().encode("utf-8")
         ) < 32:
             raise ValueError(
                 "WORKER_OTP_DIGEST_SECRET must contain at least 32 bytes"
+            )
+        if (
+            worker_jwt_secret is not None
+            and digest_secret is not None
+            and worker_jwt_secret.get_secret_value()
+            == digest_secret.get_secret_value()
+        ):
+            raise ValueError(
+                "WORKER_JWT_SECRET_KEY must differ from "
+                "WORKER_OTP_DIGEST_SECRET"
             )
 
         if (

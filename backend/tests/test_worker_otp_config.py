@@ -25,6 +25,44 @@ def test_worker_otp_defaults_are_disabled_and_bounded():
 @pytest.mark.parametrize(
     "values",
     [
+        {"worker_jwt_secret_key": "short"},
+        {
+            "jwt_secret_key": "same-secret-value-at-least-32-bytes",
+            "worker_jwt_secret_key": "same-secret-value-at-least-32-bytes",
+        },
+        {
+            "worker_jwt_secret_key": _DIGEST_SECRET,
+            "worker_otp_digest_secret": _DIGEST_SECRET,
+        },
+    ],
+)
+def test_worker_jwt_configuration_rejects_weak_or_reused_secrets(values):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **values)
+
+
+def test_worker_jwt_configuration_is_separate_and_has_bounded_expiry():
+    settings = Settings(
+        _env_file=None,
+        worker_jwt_secret_key="separate-worker-jwt-secret-at-least-32-bytes",
+        worker_access_token_expire_minutes=45,
+    )
+
+    assert settings.worker_access_token_expire_minutes == 45
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            worker_jwt_secret_key=(
+                "separate-worker-jwt-secret-at-least-32-bytes"
+            ),
+            worker_access_token_expire_minutes=0,
+        )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
         {
             "app_env": "production",
             "worker_otp_delivery_mode": "development_console",
