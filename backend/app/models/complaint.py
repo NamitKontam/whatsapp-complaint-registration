@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy import Enum as SQLAlchemyEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -72,6 +73,12 @@ class Complaint(Base):
         Index("ix_complaints_department_id", "department_id"),
         Index("ix_complaints_category_id", "category_id"),
         Index("ix_complaints_assigned_admin_id", "assigned_admin_id"),
+        Index(
+            "uq_complaints_one_draft_per_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status = 'DRAFT'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
