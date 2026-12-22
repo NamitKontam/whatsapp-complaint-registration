@@ -1,0 +1,738 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { act, createElement } from "react";
+import { JSDOM } from "jsdom";
+import { matchRoutes, MemoryRouter, Route, Routes } from "react-router-dom";
+import { createServer } from "vite";
+
+let server;
+let createRoot;
+let WorkerAuthProvider;
+let WorkerApplication;
+let WorkerLoginPage;
+let WorkerVerifyOtpPage;
+let WorkerAssignmentsPage;
+let WorkerAssignmentDetailPage;
+let dom;
+let container;
+let root;
+let originalFetch;
+let originalNavigator;
+let originalActEnvironment;
+
+const profile = {
+  id: "worker-1",
+  name: "Sam Worker",
+  phone_number: "+12025550123",
+  department_id: "department-1",
+  department_name: "Public Works",
+  is_active: true,
+};
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function assignment(overrides = {}) {
+  return {
+    id: "assignment-1",
+    status: "ASSIGNED",
+    is_current: true,
+    assigned_at: "2026-01-02T03:04:05Z",
+    accepted_at: null,
+    started_at: null,
+    completed_at: null,
+    issue_reported_at: null,
+    issue_description: null,
+    created_at: "2026-01-02T03:04:05Z",
+    updated_at: "2026-01-02T03:04:05Z",
+    complaint_id: "complaint-1",
+    complaint_description: "Repair the damaged streetlight",
+    complaint_category: "Streetlight",
+    complaint_status: "SUBMITTED",
+    department_id: "department-1",
+    department_name: "Public Works",
+    location_name: "Maple Street",
+    location_address: "Near 10 Maple Street",
+    ...overrides,
+  };
+}
+
+function createDeferred() {
+  let resolve;
+  const promise = new Promise((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
+function render(element) {
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  return act(async () => {
+    root.render(element);
+  });
+}
+
+async function unmount() {
+  if (root) {
+    await act(async () => root.unmount());
+    root = null;
+  }
+  container?.remove();
+  container = null;
+}
+
+async function flushReact() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+async function setInputValue(element, value) {
+  const prototype =
+    element.tagName === "TEXTAREA"
+      ? dom.window.HTMLTextAreaElement.prototype
+      : dom.window.HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(prototype, "value").set.call(element, value);
+  await act(async () => {
+    element.dispatchEvent(
+      new dom.window.InputEvent("input", {
+        bubbles: true,
+        data: value,
+        inputType: "insertText",
+      })
+    );
+    element.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    await Promise.resolve();
+  });
+}
+
+function createRoutedHarness(initialPath, routes) {
+  return createElement(
+    MemoryRouter,
+    { initialEntries: [initialPath] },
+    createElement(
+      WorkerAuthProvider,
+      null,
+      createElement(
+        Routes,
+        null,
+        ...routes.map(([path, element]) =>
+          createElement(Route, { key: path, path, element })
+        )
+      )
+    )
+  );
+}
+
+function createDetailHarness() {
+  return createRoutedHarness("/worker/assignments/assignment-1", [
+    [
+      "/worker/assignments/:assignmentId",
+      createElement(WorkerAssignmentDetailPage),
+    ],
+  ]);
+}
+
+before(async () => {
+  originalFetch = globalThis.fetch;
+  originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  originalActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  dom = new JSDOM("<!doctype html><html><body></body></html>", {
+    url: "http://localhost",
+  });
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Event = dom.window.Event;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: dom.window.navigator,
+  });
+  ({ createRoot } = await import("react-dom/client"));
+
+  server = await createServer({
+    configFile: "vite.config.js",
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  const modules = await Promise.all([
+    server.ssrLoadModule("/src/worker/WorkerAuthContext.jsx"),
+    server.ssrLoadModule("/src/worker/WorkerApplication.jsx"),
+    server.ssrLoadModule("/src/worker/WorkerLoginPage.jsx"),
+    server.ssrLoadModule("/src/worker/WorkerVerifyOtpPage.jsx"),
+    server.ssrLoadModule("/src/worker/WorkerAssignmentsPage.jsx"),
+    server.ssrLoadModule("/src/worker/WorkerAssignmentDetailPage.jsx"),
+  ]);
+  WorkerAuthProvider = modules[0].WorkerAuthProvider;
+  WorkerApplication = modules[1].default;
+  WorkerLoginPage = modules[2].default;
+  WorkerVerifyOtpPage = modules[3].default;
+  WorkerAssignmentsPage = modules[4].default;
+  WorkerAssignmentDetailPage = modules[5].default;
+});
+
+after(async () => {
+  await unmount();
+  if (server) await server.close();
+  dom?.window.close();
+  globalThis.fetch = originalFetch;
+  delete globalThis.window;
+  delete globalThis.document;
+  delete globalThis.HTMLElement;
+  delete globalThis.Event;
+  delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  if (originalNavigator) {
+    Object.defineProperty(globalThis, "navigator", originalNavigator);
+  } else {
+    delete globalThis.navigator;
+  }
+});
+
+test("Worker login verifies OTP and keeps credentials separate from Admin", async () => {
+  const calls = [];
+  dom.window.sessionStorage.clear();
+  dom.window.localStorage.setItem("admin_token", "admin-session-token");
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    calls.push({ path: url.pathname, options });
+    if (url.pathname.endsWith("/auth/request-otp")) {
+      return jsonResponse({ message: "Request submitted" }, 202);
+    }
+    if (url.pathname.endsWith("/auth/verify-otp")) {
+      return jsonResponse({ access_token: "worker-session-token" });
+    }
+    if (url.pathname.endsWith("/me")) return jsonResponse(profile);
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+
+  await render(
+    createRoutedHarness("/worker/login", [
+      ["/worker/login", createElement(WorkerLoginPage)],
+      ["/worker/verify-otp", createElement(WorkerVerifyOtpPage)],
+      [
+        "/worker/assignments",
+        createElement("p", null, "Worker dashboard"),
+      ],
+    ])
+  );
+
+  await setInputValue(
+    container.querySelector('input[aria-label="Phone number"]'),
+    "+1 (202) 555-0123"
+  );
+  await act(async () => {
+    container.querySelector('form button[type="submit"]').click();
+  });
+  await flushReact();
+  assert.match(container.textContent, /Enter your OTP/);
+
+  await setInputValue(
+    container.querySelector('input[aria-label="Six-digit OTP"]'),
+    "000123"
+  );
+  await act(async () => {
+    container.querySelector('form button[type="submit"]').click();
+  });
+  await flushReact();
+
+  assert.match(container.textContent, /Worker dashboard/);
+  assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), "worker-session-token");
+  assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
+  assert.equal(calls.length, 3);
+  assert.equal(
+    JSON.parse(calls[0].options.body).phone_number,
+    "+12025550123"
+  );
+  assert.equal(calls[0].options.headers.Authorization, undefined);
+  assert.equal(JSON.parse(calls[1].options.body).otp, "000123");
+  assert.equal(calls[1].options.headers.Authorization, undefined);
+  assert.equal(
+    calls[2].options.headers.Authorization,
+    "Bearer worker-session-token"
+  );
+  assert.doesNotMatch(container.textContent, /worker-session-token/);
+  await unmount();
+});
+
+test("invalid OTP displays an error and does not store a Worker token", async () => {
+  dom.window.sessionStorage.clear();
+  globalThis.fetch = async (input) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path.endsWith("/auth/request-otp")) {
+      return jsonResponse({ message: "Request submitted" }, 202);
+    }
+    return jsonResponse({ detail: "Invalid authentication" }, 401);
+  };
+
+  await render(
+    createRoutedHarness("/worker/login", [
+      ["/worker/login", createElement(WorkerLoginPage)],
+      ["/worker/verify-otp", createElement(WorkerVerifyOtpPage)],
+    ])
+  );
+  await setInputValue(
+    container.querySelector('input[aria-label="Phone number"]'),
+    "+12025550123"
+  );
+  await act(async () => {
+    container.querySelector('form button[type="submit"]').click();
+  });
+  await flushReact();
+  await setInputValue(
+    container.querySelector('input[aria-label="Six-digit OTP"]'),
+    "123456"
+  );
+  await act(async () => {
+    container.querySelector('form button[type="submit"]').click();
+  });
+  await flushReact();
+
+  assert.match(container.textContent, /invalid or expired/i);
+  assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
+  await unmount();
+});
+
+test("an expired Worker token returns to Worker login without clearing Admin auth", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem(
+    "worker_access_token",
+    "expired-worker-token"
+  );
+  dom.window.sessionStorage.setItem("worker_pending_phone", "+12025550123");
+  dom.window.localStorage.setItem("admin_token", "admin-session-token");
+  globalThis.fetch = async () =>
+    jsonResponse({ detail: "Unauthorized" }, 401);
+
+  await render(
+    createElement(
+      MemoryRouter,
+      { initialEntries: ["/worker/assignments"] },
+      createElement(WorkerApplication)
+    )
+  );
+  await flushReact();
+
+  assert.match(container.textContent, /Sign in to your workspace/);
+  assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
+  assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
+  await unmount();
+});
+
+test("a restored Worker session loads only the Worker's assignments", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem(
+    "worker_access_token",
+    "restored-worker-token"
+  );
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    calls.push({ path: url.pathname, authorization: options.headers.Authorization });
+    if (url.pathname.endsWith("/me")) return jsonResponse(profile);
+    if (url.pathname.endsWith("/assignments")) {
+      return jsonResponse({
+        items: [assignment()],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      });
+    }
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+
+  await render(
+    createElement(
+      MemoryRouter,
+      { initialEntries: ["/worker/assignments"] },
+      createElement(WorkerApplication)
+    )
+  );
+  await flushReact();
+
+  assert.match(container.textContent, /My assignments/);
+  assert.match(container.textContent, /Repair the damaged streetlight/);
+  assert.ok(calls.every((call) => call.path.startsWith("/api/worker/")));
+  assert.ok(
+    calls.every(
+      (call) => call.authorization === "Bearer restored-worker-token"
+    )
+  );
+  await unmount();
+});
+
+test("assignment list supports status filtering and pagination", async () => {
+  dom.window.sessionStorage.clear();
+  const calls = [];
+  globalThis.fetch = async (input) => {
+    const url = new URL(input, "http://localhost");
+    calls.push(url);
+    const page = Number(url.searchParams.get("page"));
+    return jsonResponse({
+      items: [
+        assignment({
+          id: `assignment-${page}`,
+          complaint_description: `Page ${page} street repair`,
+        }),
+      ],
+      total: 21,
+      page,
+      page_size: 20,
+    });
+  };
+
+  await render(
+    createElement(
+      MemoryRouter,
+      null,
+      createElement(
+        WorkerAuthProvider,
+        null,
+        createElement(WorkerAssignmentsPage)
+      )
+    )
+  );
+  await flushReact();
+  assert.match(container.textContent, /Page 1 street repair/);
+  assert.match(container.textContent, /assignment-1/);
+  assert.match(container.textContent, /complaint-1/);
+  assert.equal(calls[0].searchParams.get("is_current"), "true");
+
+  const select = container.querySelector('select[aria-label="Filter by status"]');
+  select.value = "IN_PROGRESS";
+  await act(async () => {
+    select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    await Promise.resolve();
+  });
+  await flushReact();
+  assert.equal(calls.at(-1).searchParams.get("status"), "IN_PROGRESS");
+  assert.equal(calls.at(-1).searchParams.get("page"), "1");
+
+  const nextButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Next")
+  );
+  await act(async () => nextButton.click());
+  await flushReact();
+  assert.equal(calls.at(-1).searchParams.get("page"), "2");
+  assert.match(container.textContent, /Page 2 street repair/);
+  await unmount();
+});
+
+test("assignment list shows empty and recoverable error states", async () => {
+  dom.window.sessionStorage.clear();
+  globalThis.fetch = async () =>
+    jsonResponse({ items: [], total: 0, page: 1, page_size: 20 });
+  await render(
+    createElement(
+      MemoryRouter,
+      null,
+      createElement(
+        WorkerAuthProvider,
+        null,
+        createElement(WorkerAssignmentsPage)
+      )
+    )
+  );
+  await flushReact();
+  assert.match(container.textContent, /No assignments found/);
+  await unmount();
+
+  globalThis.fetch = async () =>
+    jsonResponse({ detail: "Server error" }, 500);
+  await render(
+    createElement(
+      MemoryRouter,
+      null,
+      createElement(
+        WorkerAuthProvider,
+        null,
+        createElement(WorkerAssignmentsPage)
+      )
+    )
+  );
+  await flushReact();
+  assert.match(container.textContent, /Unable to load your assignments/);
+  assert.ok(
+    Array.from(container.querySelectorAll("button")).some((button) =>
+      button.textContent.includes("Retry")
+    )
+  );
+  await unmount();
+});
+
+test("accept and start actions follow the assignment lifecycle", async () => {
+  for (const [status, actionName, expectedStatus, endpoint] of [
+    ["ASSIGNED", "Accept assignment", "ACCEPTED", "accept"],
+    ["ACCEPTED", "Start work", "IN_PROGRESS", "start"],
+  ]) {
+    dom.window.sessionStorage.clear();
+    let current = assignment({ status });
+    const calls = [];
+    globalThis.fetch = async (input, options = {}) => {
+      const url = new URL(input, "http://localhost");
+      calls.push({ path: url.pathname, method: options.method || "GET" });
+      if ((options.method || "GET") === "GET") return jsonResponse(current);
+      current = assignment({
+        ...current,
+        status: expectedStatus,
+        accepted_at:
+          expectedStatus === "ACCEPTED"
+            ? "2026-01-03T03:04:05Z"
+            : current.accepted_at,
+        started_at:
+          expectedStatus === "IN_PROGRESS"
+            ? "2026-01-04T03:04:05Z"
+            : current.started_at,
+      });
+      return jsonResponse(current);
+    };
+
+    await render(createDetailHarness());
+    await flushReact();
+    const actionButton = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent.includes(actionName)
+    );
+    assert.ok(actionButton, `${actionName} should be available`);
+    await act(async () => actionButton.click());
+    await flushReact();
+
+    assert.equal(calls.at(-1).method, "PATCH");
+    assert.equal(
+      calls.at(-1).path,
+      `/api/worker/assignments/assignment-1/${endpoint}`
+    );
+    assert.ok(
+      container.textContent
+        .toUpperCase()
+        .includes(expectedStatus.replace("_", " "))
+    );
+    await unmount();
+  }
+});
+
+test("duplicate action submissions are locked and historical work has no actions", async () => {
+  dom.window.sessionStorage.clear();
+  const response = createDeferred();
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    if ((options.method || "GET") === "GET") {
+      return jsonResponse(assignment());
+    }
+    calls.push(url.pathname);
+    return response.promise;
+  };
+
+  await render(createDetailHarness());
+  await flushReact();
+  const acceptButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Accept assignment")
+  );
+  await act(async () => {
+    acceptButton.click();
+    acceptButton.click();
+    await Promise.resolve();
+  });
+  assert.equal(calls.length, 1);
+  response.resolve(
+    jsonResponse(assignment({ status: "ACCEPTED", accepted_at: "2026-01-03T03:04:05Z" }))
+  );
+  await flushReact();
+  await unmount();
+
+  globalThis.fetch = async () =>
+    jsonResponse(assignment({ is_current: false }));
+  await render(createDetailHarness());
+  await flushReact();
+  assert.match(container.textContent, /Historical assignment/);
+  assert.doesNotMatch(container.textContent, /Accept assignment|Start work|Report an issue/);
+  await unmount();
+});
+
+test("assignment actions update status and work completion does not resolve complaint", async () => {
+  dom.window.sessionStorage.clear();
+  let current = assignment({
+    status: "IN_PROGRESS",
+    started_at: "2026-01-03T03:04:05Z",
+  });
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    calls.push({ path: url.pathname, method: options.method || "GET" });
+    if ((options.method || "GET") === "GET") return jsonResponse(current);
+    current = assignment({
+      ...current,
+      status: "WORK_COMPLETED",
+      completed_at: "2026-01-04T03:04:05Z",
+      complaint_status: "SUBMITTED",
+    });
+    return jsonResponse(current);
+  };
+
+  await render(createDetailHarness());
+  await flushReact();
+  const submitButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Submit work for review")
+  );
+  assert.ok(submitButton);
+  await act(async () => submitButton.click());
+  assert.match(container.textContent, /does not mark the complaint as resolved/i);
+
+  const confirmButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Submit for review")
+  );
+  await act(async () => confirmButton.click());
+  await flushReact();
+
+  assert.equal(calls.at(-1).method, "PATCH");
+  assert.equal(calls.at(-1).path, "/api/worker/assignments/assignment-1/complete");
+  assert.match(container.textContent, /complaint-1/);
+  assert.match(container.textContent, /assignment-1/);
+  assert.match(container.textContent, /Work Completed/);
+  assert.match(container.textContent, /Complaint status\s*Submitted/);
+  assert.match(container.textContent, /Complaint status has not changed/);
+  assert.doesNotMatch(container.textContent, /Complaint status\s*Resolved/);
+  await unmount();
+});
+
+test("issue reporting trims a valid reason and rejects whitespace-only input", async () => {
+  dom.window.sessionStorage.clear();
+  const calls = [];
+  const initial = assignment();
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    if ((options.method || "GET") === "GET") return jsonResponse(initial);
+    calls.push({ path: url.pathname, body: JSON.parse(options.body) });
+    return jsonResponse(
+      assignment({
+        ...initial,
+        status: "ISSUE_REPORTED",
+        issue_description: calls.at(-1).body.description,
+        issue_reported_at: "2026-01-05T03:04:05Z",
+      })
+    );
+  };
+
+  await render(createDetailHarness());
+  await flushReact();
+  const reportButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Report an issue")
+  );
+  await act(async () => reportButton.click());
+
+  const textarea = container.querySelector(
+    'textarea[aria-label="Issue description"]'
+  );
+  await setInputValue(textarea, "   ");
+  const submitIssue = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Submit issue")
+  );
+  await act(async () => submitIssue.click());
+  assert.match(container.textContent, /Enter a short description/);
+  assert.equal(calls.length, 0);
+
+  await setInputValue(textarea, "  Access is blocked.  ");
+  await act(async () => submitIssue.click());
+  await flushReact();
+  assert.equal(calls[0].path, "/api/worker/assignments/assignment-1/report-issue");
+  assert.equal(calls[0].body.description, "Access is blocked.");
+  assert.match(container.textContent, /Issue Reported/);
+  await unmount();
+});
+
+test("root routing keeps Worker and Admin applications and authentication isolated", async () => {
+  await unmount();
+  dom.window.sessionStorage.clear();
+  dom.window.localStorage.clear();
+  dom.window.localStorage.setItem("admin_token", "admin-only-token");
+
+  const storage = dom.window.localStorage;
+  const originalGetItem = storage.getItem;
+  const originalGlobalStorage = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "localStorage"
+  );
+  let adminTokenReads = 0;
+  Object.defineProperty(storage, "getItem", {
+    configurable: true,
+    value(key) {
+      if (key === "admin_token") adminTokenReads += 1;
+      return originalGetItem.call(this, key);
+    },
+  });
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: storage,
+  });
+
+  try {
+    const { ROOT_ROUTE_CONFIG } = await server.ssrLoadModule(
+      "/src/AppRouter.jsx"
+    );
+    const workerRoute = matchRoutes(ROOT_ROUTE_CONFIG, "/worker/login");
+    assert.equal(workerRoute[0].route.element.type.name, "WorkerApplication");
+    assert.equal(
+      workerRoute[0].route.element.type().type.name,
+      "WorkerAuthProvider"
+    );
+    await render(
+      createElement(
+        MemoryRouter,
+        { initialEntries: ["/worker/login"] },
+        workerRoute[0].route.element
+      )
+    );
+    await flushReact();
+    assert.match(container.textContent, /Sign in to your workspace/);
+    assert.equal(adminTokenReads, 0);
+    assert.equal(originalGetItem.call(storage, "admin_token"), "admin-only-token");
+    await unmount();
+
+    storage.removeItem("admin_token");
+    const adminRoute = matchRoutes(ROOT_ROUTE_CONFIG, "/admin");
+    assert.equal(adminRoute[0].route.element.type.name, "AdminApplication");
+    assert.equal(
+      adminRoute[0].route.element.type().type.name,
+      "AuthProvider"
+    );
+    await render(
+      adminRoute[0].route.element
+    );
+    await flushReact();
+    assert.match(document.body.textContent, /Admin Login/);
+    await unmount();
+
+    const readsAfterAdminUnmount = adminTokenReads;
+    await render(
+      createElement(
+        MemoryRouter,
+        { initialEntries: ["/worker/login"] },
+        workerRoute[0].route.element
+      )
+    );
+    await flushReact();
+    assert.match(container.textContent, /Sign in to your workspace/);
+    assert.equal(adminTokenReads, readsAfterAdminUnmount);
+    assert.equal(originalGetItem.call(storage, "admin_token"), null);
+    await unmount();
+  } finally {
+    delete storage.getItem;
+    await unmount();
+    if (originalGlobalStorage) {
+      Object.defineProperty(
+        globalThis,
+        "localStorage",
+        originalGlobalStorage
+      );
+    } else {
+      delete globalThis.localStorage;
+    }
+  }
+});
