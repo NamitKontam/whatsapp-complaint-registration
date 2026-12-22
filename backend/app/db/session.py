@@ -15,6 +15,7 @@ if not settings.database_url:
 engine = create_engine(
     settings.database_url,
     pool_pre_ping=True,
+    hide_parameters=True,
 )
 
 # Create a factory for database sessions

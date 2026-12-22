@@ -1,5 +1,3 @@
-import logging
-
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
@@ -14,14 +12,12 @@ from app.schemas.worker_auth import (
     WorkerProfileResponse,
     WorkerTokenResponse,
 )
-from app.services.worker_otp_delivery import WorkerOtpDeliveryError
 from app.services.worker_otp_service import (
     request_worker_otp,
     verify_worker_otp,
 )
 
 router = APIRouter(prefix="/worker", tags=["Worker Authentication"])
-logger = logging.getLogger(__name__)
 
 _GENERIC_OTP_REQUEST_MESSAGE = (
     "If the phone number is registered and active, an OTP will be sent."
@@ -48,14 +44,11 @@ def post_worker_otp_request(
     request: Request,
     db: Session = Depends(get_db),
 ) -> WorkerOtpRequestResponse:
-    try:
-        request_worker_otp(
-            db,
-            phone_number=payload.phone_number,
-            client_ip=_client_ip(request),
-        )
-    except WorkerOtpDeliveryError:
-        logger.warning("Worker OTP delivery failed")
+    request_worker_otp(
+        db,
+        phone_number=payload.phone_number,
+        client_ip=_client_ip(request),
+    )
     return WorkerOtpRequestResponse(
         message=_GENERIC_OTP_REQUEST_MESSAGE,
     )

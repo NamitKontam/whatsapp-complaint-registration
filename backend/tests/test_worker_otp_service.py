@@ -1,3 +1,4 @@
+import base64
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -7,6 +8,7 @@ from sqlalchemy import func, select
 
 from app.core.config import Settings
 from app.models.department import Department
+from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.worker import Worker
 from app.models.worker_otp_challenge import (
     WorkerOtpChallenge,
@@ -15,32 +17,26 @@ from app.models.worker_otp_challenge import (
 )
 from app.models.worker_otp_rate_limit import WorkerOtpRateLimitBucket
 from app.services import worker_otp_service
-from app.services.worker_otp_delivery import (
-    DevelopmentConsoleWorkerOtpDeliveryProvider,
-    WorkerOtpDeliveryError,
+from app.services.worker_otp_encryption import (
+    decrypt_worker_otp_delivery_material,
 )
 
 _DIGEST_SECRET = "worker-otp-test-secret-value-at-least-32-bytes"
+_ENCRYPTION_KEY = base64.b64encode(b"w" * 32).decode()
 _PHONE_NUMBER = "+12025550123"
-
-
-class FakeOtpDeliveryProvider:
-    def __init__(self, *, failure: Exception | None = None):
-        self.calls = []
-        self.failure = failure
-
-    def deliver(self, *, phone_number: str, otp_code: str) -> None:
-        if self.failure is not None:
-            raise self.failure
-        self.calls.append(
-            {"phone_number": phone_number, "otp_code": otp_code}
-        )
 
 
 def _settings(**overrides) -> Settings:
     values = {
         "app_env": "test",
         "worker_otp_digest_secret": _DIGEST_SECRET,
+        "worker_otp_encryption_key": _ENCRYPTION_KEY,
+        "worker_otp_delivery_mode": "whatsapp_template",
+        "worker_otp_auth_template_name": "worker_login_otp",
+        "worker_otp_auth_template_language_code": "en_US",
+        "whatsapp_access_token": "test-access-token",
+        "whatsapp_phone_number_id": "test-phone-number-id",
+        "whatsapp_api_version": "v99.0",
         **overrides,
     }
     return Settings(_env_file=None, **values)
@@ -77,7 +73,6 @@ def _latest_challenge(db_session, worker_id):
 
 def _request(
     db_session,
-    provider,
     *,
     phone_number=_PHONE_NUMBER,
     client_ip="192.0.2.10",
@@ -87,9 +82,24 @@ def _request(
         db_session,
         phone_number=phone_number,
         client_ip=client_ip,
-        delivery_provider=provider,
         now=now,
     )
+
+
+def _otp_code(challenge, settings=None):
+    return decrypt_worker_otp_delivery_material(
+        challenge.delivery_ciphertext,
+        worker_id=challenge.worker_id,
+        challenge_id=challenge.id,
+        purpose=challenge.purpose,
+        settings=settings or _settings(),
+    )
+
+
+def _mark_api_accepted(db_session, challenge):
+    challenge.delivery_state = WorkerOtpDeliveryState.API_ACCEPTED
+    challenge.delivery_ciphertext = None
+    db_session.commit()
 
 
 def _verify(
@@ -161,22 +171,21 @@ def test_request_stores_only_hmac_and_normalizes_phone(
         lambda: _settings(),
     )
     worker = _create_worker(db_session)
-    provider = FakeOtpDeliveryProvider()
-
-    result = _request(
-        db_session,
-        provider,
-        phone_number="(1) 202-555-0123",
-    )
+    result = _request(db_session, phone_number="(1) 202-555-0123")
 
     challenge = _latest_challenge(db_session, worker.id)
+    outbound = db_session.query(OutboundWhatsAppMessage).filter_by(
+        worker_otp_challenge_id=challenge.id
+    ).one()
+    code = _otp_code(challenge)
     assert result.accepted is True
-    assert len(provider.calls) == 1
-    assert provider.calls[0]["phone_number"] == _PHONE_NUMBER
-    assert len(provider.calls[0]["otp_code"]) == 6
-    assert provider.calls[0]["otp_code"].isdigit()
-    assert challenge.otp_digest != provider.calls[0]["otp_code"]
-    assert challenge.delivery_state is WorkerOtpDeliveryState.DELIVERED
+    assert challenge.delivery_state is WorkerOtpDeliveryState.QUEUED
+    assert challenge.delivery_ciphertext is not None
+    assert challenge.otp_digest != code
+    assert outbound.recipient == _PHONE_NUMBER
+    assert outbound.body is None
+    assert outbound.interactive_buttons is None
+    assert code not in str(outbound.body)
     assert challenge.purpose is WorkerOtpPurpose.LOGIN
     assert not hasattr(challenge, "otp_code")
 
@@ -191,9 +200,11 @@ def test_correct_otp_is_consumed_once_and_wrong_attempt_is_counted(
         lambda: _settings(),
     )
     worker = _create_worker(db_session)
-    provider = FakeOtpDeliveryProvider()
-    _request(db_session, provider)
-    code = provider.calls[0]["otp_code"]
+    _request(db_session)
+    challenge = _latest_challenge(db_session, worker.id)
+    code = _otp_code(challenge)
+    assert _verify(db_session, otp_code=code) is None
+    _mark_api_accepted(db_session, challenge)
     wrong_code = "000000" if code != "000000" else "000001"
 
     assert _verify(db_session, otp_code=wrong_code) is None
@@ -218,17 +229,17 @@ def test_expired_otp_is_rejected(db_session, monkeypatch):
         lambda: _settings(),
     )
     worker = _create_worker(db_session)
-    provider = FakeOtpDeliveryProvider()
     current_time = datetime.now(UTC)
     _request(
         db_session,
-        provider,
         now=current_time - timedelta(minutes=10),
     )
+    challenge = _latest_challenge(db_session, worker.id)
+    code = _otp_code(challenge)
 
     assert _verify(
         db_session,
-        otp_code=provider.calls[0]["otp_code"],
+        otp_code=code,
         now=current_time,
     ) is None
     challenge = _latest_challenge(db_session, worker.id)
@@ -247,30 +258,27 @@ def test_resend_cooldown_and_resend_supersede_previous_challenge(
         lambda: settings,
     )
     worker = _create_worker(db_session)
-    provider = FakeOtpDeliveryProvider()
     first_issue_time = datetime.now(UTC)
 
-    _request(db_session, provider, now=first_issue_time)
+    _request(db_session, now=first_issue_time)
     first_challenge = _latest_challenge(db_session, worker.id)
-    first_code = provider.calls[0]["otp_code"]
+    first_code = _otp_code(first_challenge)
 
     _request(
         db_session,
-        provider,
         now=first_issue_time
         + timedelta(seconds=settings.worker_otp_resend_cooldown_seconds - 1),
     )
-    assert len(provider.calls) == 1
-
     second_issue_time = first_issue_time + timedelta(
         seconds=settings.worker_otp_resend_cooldown_seconds + 1
     )
-    _request(db_session, provider, now=second_issue_time)
+    _request(db_session, now=second_issue_time)
     db_session.refresh(first_challenge)
     second_challenge = _latest_challenge(db_session, worker.id)
+    second_code = _otp_code(second_challenge)
 
-    assert len(provider.calls) == 2
     assert first_challenge.superseded_at is not None
+    assert first_challenge.delivery_ciphertext is None
     assert second_challenge.id != first_challenge.id
     assert _verify(
         db_session,
@@ -279,7 +287,13 @@ def test_resend_cooldown_and_resend_supersede_previous_challenge(
     ) is None
     assert _verify(
         db_session,
-        otp_code=provider.calls[1]["otp_code"],
+        otp_code=second_code,
+        now=second_issue_time,
+    ) is None
+    _mark_api_accepted(db_session, second_challenge)
+    assert _verify(
+        db_session,
+        otp_code=second_code,
         now=second_issue_time,
     ).worker_id == worker.id
 
@@ -295,8 +309,9 @@ def test_maximum_failed_attempts_lock_the_challenge(
         lambda: settings,
     )
     worker = _create_worker(db_session)
-    provider = FakeOtpDeliveryProvider()
-    _request(db_session, provider)
+    _request(db_session)
+    challenge = _latest_challenge(db_session, worker.id)
+    _mark_api_accepted(db_session, challenge)
 
     for _ in range(settings.worker_otp_max_attempts):
         assert _verify(db_session, otp_code="999999") is None
@@ -306,7 +321,7 @@ def test_maximum_failed_attempts_lock_the_challenge(
     assert challenge.superseded_at is not None
     assert _verify(
         db_session,
-        otp_code=provider.calls[0]["otp_code"],
+        otp_code=_otp_code(challenge) if challenge.delivery_ciphertext else "000000",
     ) is None
 
 
@@ -320,18 +335,14 @@ def test_unknown_and_inactive_workers_receive_same_generic_result(
         lambda: _settings(),
     )
     _create_worker(db_session, is_active=False)
-    provider = FakeOtpDeliveryProvider()
-
     unknown_result = _request(
         db_session,
-        provider,
         phone_number="+12025550124",
     )
-    inactive_result = _request(db_session, provider)
+    inactive_result = _request(db_session)
 
     assert unknown_result == inactive_result
     assert unknown_result.accepted is True
-    assert provider.calls == []
     assert db_session.scalar(
         select(func.count(WorkerOtpChallenge.id))
     ) == 0
@@ -347,21 +358,22 @@ def test_worker_deactivation_invalidates_an_issued_otp(
         lambda: _settings(),
     )
     worker = _create_worker(db_session)
-    provider = FakeOtpDeliveryProvider()
-    _request(db_session, provider)
+    _request(db_session)
+    challenge = _latest_challenge(db_session, worker.id)
+    code = _otp_code(challenge)
     worker.is_active = False
     db_session.commit()
 
     assert _verify(
         db_session,
-        otp_code=provider.calls[0]["otp_code"],
+        otp_code=code,
     ) is None
     challenge = _latest_challenge(db_session, worker.id)
     assert challenge.consumed_at is None
     assert challenge.superseded_at is not None
 
 
-def test_failed_delivery_invalidates_the_challenge(
+def test_request_queues_delivery_without_synchronous_side_effects(
     db_session,
     monkeypatch,
 ):
@@ -371,19 +383,12 @@ def test_failed_delivery_invalidates_the_challenge(
         lambda: _settings(),
     )
     worker = _create_worker(db_session)
-    provider = FakeOtpDeliveryProvider(
-        failure=WorkerOtpDeliveryError("private provider failure")
-    )
-
-    with pytest.raises(
-        WorkerOtpDeliveryError,
-        match="Worker OTP delivery failed",
-    ):
-        _request(db_session, provider)
+    result = _request(db_session)
 
     challenge = _latest_challenge(db_session, worker.id)
-    assert challenge.delivery_state is WorkerOtpDeliveryState.FAILED
-    assert challenge.superseded_at is not None
+    assert result.accepted is True
+    assert challenge.delivery_state is WorkerOtpDeliveryState.QUEUED
+    assert challenge.delivery_ciphertext is not None
     assert _verify(db_session, otp_code="000000") is None
 
 
@@ -402,23 +407,21 @@ def test_request_limits_apply_to_phone_and_ip_without_disclosing_worker(
     )
     _create_worker(db_session)
     _create_worker(db_session, phone_number="+12025550124")
-    provider = FakeOtpDeliveryProvider()
-
-    first = _request(db_session, provider, client_ip="192.0.2.10")
+    first = _request(db_session, client_ip="192.0.2.10")
     phone_limited = _request(
         db_session,
-        provider,
         client_ip="192.0.2.11",
     )
     ip_limited = _request(
         db_session,
-        provider,
         phone_number="+12025550124",
         client_ip="192.0.2.10",
     )
 
     assert first == phone_limited == ip_limited
-    assert len(provider.calls) == 1
+    assert db_session.scalar(
+        select(func.count(OutboundWhatsAppMessage.id))
+    ) == 1
     assert db_session.scalar(
         select(func.count(WorkerOtpRateLimitBucket.id))
     ) == 4
@@ -438,15 +441,15 @@ def test_verification_limits_apply_without_counting_a_blocked_attempt(
         lambda: settings,
     )
     worker = _create_worker(db_session)
-    provider = FakeOtpDeliveryProvider()
-    _request(db_session, provider)
-
+    _request(db_session)
+    challenge = _latest_challenge(db_session, worker.id)
+    _mark_api_accepted(db_session, challenge)
     assert _verify(db_session, otp_code="999999") is None
     challenge = _latest_challenge(db_session, worker.id)
     assert challenge.failed_attempt_count == 1
     assert _verify(
         db_session,
-        otp_code=provider.calls[0]["otp_code"],
+        otp_code="999999",
         client_ip="192.0.2.11",
     ) is None
     db_session.refresh(challenge)
@@ -464,36 +467,14 @@ def test_invalid_phone_and_missing_digest_secret_are_rejected(
         lambda: settings,
     )
     with pytest.raises(ValueError, match="Invalid WhatsApp number"):
-        _request(db_session, FakeOtpDeliveryProvider(), phone_number="123")
+        _request(db_session, phone_number="123")
 
-    settings_without_secret = _settings(worker_otp_digest_secret=None)
-    monkeypatch.setattr(
-        worker_otp_service,
-        "get_settings",
-        lambda: settings_without_secret,
+    settings_without_secret = _settings(
+        worker_otp_digest_secret=None,
+        worker_otp_delivery_mode="disabled",
     )
     with pytest.raises(
         worker_otp_service.WorkerOtpConfigurationError,
         match="digest secret is not configured",
     ):
-        _request(db_session, FakeOtpDeliveryProvider())
-
-
-def test_development_console_provider_masks_phone_and_is_not_a_logger(
-    caplog,
-    capsys,
-):
-    provider = DevelopmentConsoleWorkerOtpDeliveryProvider(
-        app_env="development",
-    )
-
-    provider.deliver(
-        phone_number=_PHONE_NUMBER,
-        otp_code="123456",
-    )
-
-    output = capsys.readouterr().out
-    assert "***0123" in output
-    assert "123456" in output
-    assert _PHONE_NUMBER not in output
-    assert caplog.records == []
+        worker_otp_service._digest_secret(settings_without_secret)

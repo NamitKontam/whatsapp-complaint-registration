@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -19,10 +20,11 @@ from app.models.worker_otp_challenge import (
 )
 from app.models.worker_otp_rate_limit import WorkerOtpRateLimitBucket
 from app.services.user_service import normalize_whatsapp_number
-from app.services.worker_otp_delivery import (
-    WorkerOtpDeliveryError,
-    WorkerOtpDeliveryProvider,
-    create_worker_otp_delivery_provider,
+from app.services.whatsapp_outbox_service import (
+    enqueue_worker_otp_template_notification,
+)
+from app.services.worker_otp_encryption import (
+    encrypt_worker_otp_delivery_material,
 )
 
 
@@ -42,6 +44,10 @@ _GENERIC_REQUEST_RESULT = WorkerOtpRequestResult()
 
 class WorkerOtpConfigurationError(RuntimeError):
     """Raised when Worker OTP cannot be securely configured."""
+
+
+class WorkerOtpPersistenceError(RuntimeError):
+    """Raised when Worker OTP persistence fails without exposing DB details."""
 
 
 def generate_worker_otp() -> str:
@@ -208,35 +214,15 @@ def _check_rate_limits(
             window_seconds=settings.worker_otp_rate_limit_window_seconds,
         ) and within_limits
         db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise WorkerOtpPersistenceError(
+            "Worker OTP rate limiting could not be persisted."
+        ) from None
     except Exception:
         db.rollback()
         raise
     return within_limits
-
-
-def _mark_delivery_state(
-    db: Session,
-    *,
-    challenge_id: uuid.UUID,
-    state: WorkerOtpDeliveryState,
-    now: datetime,
-) -> None:
-    try:
-        challenge = db.scalar(
-            select(WorkerOtpChallenge)
-            .where(WorkerOtpChallenge.id == challenge_id)
-            .with_for_update()
-        )
-        if challenge is None:
-            db.commit()
-            return
-        challenge.delivery_state = state
-        if state is WorkerOtpDeliveryState.FAILED:
-            challenge.superseded_at = now
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
 
 
 def request_worker_otp(
@@ -244,17 +230,15 @@ def request_worker_otp(
     *,
     phone_number: str,
     client_ip: str,
-    delivery_provider: WorkerOtpDeliveryProvider | None = None,
     now: datetime | None = None,
 ) -> WorkerOtpRequestResult:
-    """Issue and deliver a login OTP for an existing active Worker."""
+    """Atomically enqueue a login OTP for an existing active Worker."""
     settings = get_settings()
+    if settings.worker_otp_delivery_mode != "whatsapp_template":
+        return _GENERIC_REQUEST_RESULT
     secret = _digest_secret(settings)
     normalized_phone = normalize_whatsapp_number(phone_number)
     normalized_ip = _normalize_client_ip(client_ip)
-    provider = delivery_provider or create_worker_otp_delivery_provider(
-        settings
-    )
 
     if not _check_rate_limits(
         db,
@@ -265,6 +249,13 @@ def request_worker_otp(
         client_ip=normalized_ip,
     ):
         return _GENERIC_REQUEST_RESULT
+    if (
+        settings.worker_otp_auth_template_name is None
+        or settings.worker_otp_auth_template_language_code is None
+    ):
+        raise WorkerOtpConfigurationError(
+            "Worker OTP Authentication template is not configured"
+        )
 
     issued_at = _database_now(db, now)
     try:
@@ -277,6 +268,21 @@ def request_worker_otp(
         if worker is None or not worker.is_active:
             db.commit()
             return _GENERIC_REQUEST_RESULT
+
+        active_challenges = db.scalars(
+            select(WorkerOtpChallenge)
+            .where(
+                WorkerOtpChallenge.worker_id == worker.id,
+                WorkerOtpChallenge.purpose == WorkerOtpPurpose.LOGIN,
+                WorkerOtpChallenge.consumed_at.is_(None),
+                WorkerOtpChallenge.superseded_at.is_(None),
+            )
+            .with_for_update()
+        ).all()
+        for challenge in active_challenges:
+            if challenge.expires_at <= issued_at:
+                challenge.superseded_at = issued_at
+                challenge.delivery_ciphertext = None
 
         latest_challenge = db.scalar(
             select(WorkerOtpChallenge)
@@ -293,72 +299,74 @@ def request_worker_otp(
         )
         if (
             latest_challenge is not None
+            and latest_challenge.delivery_state is WorkerOtpDeliveryState.SENDING
+            and latest_challenge.expires_at > issued_at
+            and latest_challenge.superseded_at is None
+        ):
+            db.commit()
+            return _GENERIC_REQUEST_RESULT
+        if (
+            latest_challenge is not None
             and latest_challenge.created_at > cooldown_edge
         ):
             db.commit()
             return _GENERIC_REQUEST_RESULT
 
-        active_challenges = db.scalars(
-            select(WorkerOtpChallenge)
-            .where(
-                WorkerOtpChallenge.worker_id == worker.id,
-                WorkerOtpChallenge.purpose == WorkerOtpPurpose.LOGIN,
-                WorkerOtpChallenge.consumed_at.is_(None),
-                WorkerOtpChallenge.superseded_at.is_(None),
-            )
-            .with_for_update()
-        ).all()
         for challenge in active_challenges:
             challenge.superseded_at = issued_at
+            challenge.delivery_ciphertext = None
 
         otp_code = generate_worker_otp()
         challenge_id = uuid.uuid4()
         expires_at = issued_at + timedelta(
             seconds=settings.worker_otp_expiry_seconds
         )
-        challenge = WorkerOtpChallenge(
-            id=challenge_id,
-            worker_id=worker.id,
-            purpose=WorkerOtpPurpose.LOGIN,
-            otp_digest=_otp_digest(
-                secret,
+        try:
+            challenge = WorkerOtpChallenge(
+                id=challenge_id,
                 worker_id=worker.id,
-                challenge_id=challenge_id,
                 purpose=WorkerOtpPurpose.LOGIN,
-                otp_code=otp_code,
-            ),
-            created_at=issued_at,
-            expires_at=expires_at,
-            failed_attempt_count=0,
-            max_attempts=settings.worker_otp_max_attempts,
-            delivery_state=WorkerOtpDeliveryState.PENDING,
-        )
+                otp_digest=_otp_digest(
+                    secret,
+                    worker_id=worker.id,
+                    challenge_id=challenge_id,
+                    purpose=WorkerOtpPurpose.LOGIN,
+                    otp_code=otp_code,
+                ),
+                delivery_ciphertext=encrypt_worker_otp_delivery_material(
+                    otp_code,
+                    worker_id=worker.id,
+                    challenge_id=challenge_id,
+                    purpose=WorkerOtpPurpose.LOGIN,
+                    settings=settings,
+                ),
+                created_at=issued_at,
+                expires_at=expires_at,
+                failed_attempt_count=0,
+                max_attempts=settings.worker_otp_max_attempts,
+                delivery_state=WorkerOtpDeliveryState.QUEUED,
+            )
+        finally:
+            otp_code = ""
+
         db.add(challenge)
+        enqueue_worker_otp_template_notification(
+            db,
+            challenge=challenge,
+            recipient=normalized_phone,
+            template_name=settings.worker_otp_auth_template_name,
+            language_code=settings.worker_otp_auth_template_language_code,
+        )
         db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise WorkerOtpPersistenceError(
+            "Worker OTP request could not be persisted."
+        ) from None
     except Exception:
         db.rollback()
         raise
 
-    try:
-        provider.deliver(
-            phone_number=normalized_phone,
-            otp_code=otp_code,
-        )
-    except WorkerOtpDeliveryError:
-        _mark_delivery_state(
-            db,
-            challenge_id=challenge_id,
-            state=WorkerOtpDeliveryState.FAILED,
-            now=_database_now(db, now),
-        )
-        raise WorkerOtpDeliveryError("Worker OTP delivery failed") from None
-
-    _mark_delivery_state(
-        db,
-        challenge_id=challenge_id,
-        state=WorkerOtpDeliveryState.DELIVERED,
-        now=_database_now(db, now),
-    )
     return _GENERIC_REQUEST_RESULT
 
 
@@ -415,16 +423,18 @@ def verify_worker_otp(
 
         if not worker.is_active:
             challenge.superseded_at = verification_time
+            challenge.delivery_ciphertext = None
             db.commit()
             return None
 
         if (
-            challenge.delivery_state is not WorkerOtpDeliveryState.DELIVERED
+            challenge.delivery_state is not WorkerOtpDeliveryState.API_ACCEPTED
             or challenge.expires_at <= verification_time
             or challenge.failed_attempt_count >= challenge.max_attempts
         ):
             if challenge.expires_at <= verification_time:
                 challenge.superseded_at = verification_time
+                challenge.delivery_ciphertext = None
             db.commit()
             return None
 
@@ -439,6 +449,7 @@ def verify_worker_otp(
             challenge.failed_attempt_count += 1
             if challenge.failed_attempt_count >= challenge.max_attempts:
                 challenge.superseded_at = verification_time
+                challenge.delivery_ciphertext = None
             db.commit()
             return None
 
@@ -447,8 +458,14 @@ def verify_worker_otp(
             token_version=worker.token_version,
         )
         challenge.consumed_at = verification_time
+        challenge.delivery_ciphertext = None
         db.commit()
         return authentication_result
+    except SQLAlchemyError:
+        db.rollback()
+        raise WorkerOtpPersistenceError(
+            "Worker OTP verification could not be persisted."
+        ) from None
     except Exception:
         db.rollback()
         raise

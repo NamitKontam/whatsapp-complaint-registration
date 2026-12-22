@@ -231,36 +231,6 @@ async def test_dispatch_sends_template_and_persists_provider_message_id(
 
 
 @pytest.mark.anyio
-async def test_dispatch_does_not_send_worker_otp_templates(
-    db,
-    outbound_message,
-    monkeypatch,
-):
-    outbound_message.message_type = OutboundMessageType.TEMPLATE
-    outbound_message.template_name = "worker_otp"
-    outbound_message.template_language_code = "en_US"
-    outbound_message.worker_otp_challenge_id = uuid4()
-    db.scalar.return_value = outbound_message
-    template_send = AsyncMock()
-    monkeypatch.setattr(
-        "app.services.whatsapp_outbox_service.send_whatsapp_template_message",
-        template_send,
-    )
-
-    result = await dispatch_outbound_message(
-        db,
-        outbound_message.id,
-        now=NOW,
-    )
-
-    assert result is False
-    assert outbound_message.status == OutboundMessageStatus.PENDING
-    assert outbound_message.attempts == 0
-    template_send.assert_not_awaited()
-    db.commit.assert_not_called()
-
-
-@pytest.mark.anyio
 async def test_dispatch_rejects_incomplete_template_metadata_before_send(
     db,
     outbound_message,

@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Uuid,
     func,
@@ -24,8 +25,10 @@ class WorkerOtpPurpose(str, Enum):
 
 
 class WorkerOtpDeliveryState(str, Enum):
-    PENDING = "PENDING"
-    DELIVERED = "DELIVERED"
+    QUEUED = "QUEUED"
+    SENDING = "SENDING"
+    API_ACCEPTED = "API_ACCEPTED"
+    UNCERTAIN = "UNCERTAIN"
     FAILED = "FAILED"
 
 
@@ -102,6 +105,11 @@ class WorkerOtpChallenge(Base):
         nullable=False,
     )
 
+    delivery_ciphertext: Mapped[bytes | None] = mapped_column(
+        LargeBinary,
+        nullable=True,
+    )
+
     expires_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -135,8 +143,8 @@ class WorkerOtpChallenge(Base):
             name="worker_otp_delivery_state",
         ),
         nullable=False,
-        default=WorkerOtpDeliveryState.PENDING,
-        server_default=text("'PENDING'"),
+        default=WorkerOtpDeliveryState.QUEUED,
+        server_default=text("'QUEUED'"),
     )
 
     created_at: Mapped[datetime] = mapped_column(

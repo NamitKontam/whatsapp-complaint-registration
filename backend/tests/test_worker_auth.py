@@ -1,3 +1,4 @@
+import base64
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -14,30 +15,24 @@ from app.db.session import get_db
 from app.main import app
 from app.models.admin import Admin, AdminRole
 from app.models.department import Department
+from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.worker import Worker
-from app.models.worker_otp_challenge import WorkerOtpChallenge
+from app.models.worker_otp_challenge import (
+    WorkerOtpChallenge,
+    WorkerOtpDeliveryState,
+)
 from app.schemas.worker_auth import WorkerOtpVerifyRequest
 from app.services import worker_otp_service
-from app.services.worker_otp_delivery import WorkerOtpDeliveryError
+from app.services.worker_otp_encryption import (
+    decrypt_worker_otp_delivery_material,
+)
 
 _ADMIN_SECRET = "worker-auth-admin-secret-value-at-least-32-bytes"
 _WORKER_SECRET = "worker-auth-signing-secret-value-at-least-32-bytes"
 _OTP_SECRET = "worker-auth-otp-digest-secret-at-least-32-bytes"
+_OTP_ENCRYPTION_KEY = base64.b64encode(b"a" * 32).decode()
 _PHONE = "+12025550123"
 _CLIENT_IP = "198.51.100.20"
-
-
-class FakeDeliveryProvider:
-    def __init__(self):
-        self.calls = []
-        self.failure = False
-
-    def deliver(self, *, phone_number: str, otp_code: str) -> None:
-        if self.failure:
-            raise WorkerOtpDeliveryError("delivery failure")
-        self.calls.append(
-            {"phone_number": phone_number, "otp_code": otp_code}
-        )
 
 
 @pytest.fixture
@@ -48,8 +43,14 @@ def worker_auth_context(db_session, monkeypatch):
         jwt_secret_key=_ADMIN_SECRET,
         worker_jwt_secret_key=_WORKER_SECRET,
         worker_otp_digest_secret=_OTP_SECRET,
+        worker_otp_encryption_key=_OTP_ENCRYPTION_KEY,
+        worker_otp_delivery_mode="whatsapp_template",
+        worker_otp_auth_template_name="worker_login_otp",
+        worker_otp_auth_template_language_code="en_US",
+        whatsapp_access_token="test-token",
+        whatsapp_phone_number_id="test-phone-id",
+        whatsapp_api_version="v99.0",
     )
-    provider = FakeDeliveryProvider()
     monkeypatch.setattr(admin_jwt, "get_settings", lambda: settings)
     monkeypatch.setattr(worker_jwt, "get_settings", lambda: settings)
     monkeypatch.setattr(
@@ -57,12 +58,6 @@ def worker_auth_context(db_session, monkeypatch):
         "get_settings",
         lambda: settings,
     )
-    monkeypatch.setattr(
-        worker_otp_service,
-        "create_worker_otp_delivery_provider",
-        lambda _settings: provider,
-    )
-
     original_overrides = app.dependency_overrides.copy()
     app.dependency_overrides[get_db] = lambda: db_session
     try:
@@ -73,7 +68,6 @@ def worker_auth_context(db_session, monkeypatch):
         yield SimpleNamespace(
             client=client,
             db=db_session,
-            provider=provider,
             settings=settings,
         )
     finally:
@@ -138,6 +132,31 @@ def _verify_otp(context, otp):
     )
 
 
+def _challenge(context, worker):
+    return (
+        context.db.query(WorkerOtpChallenge)
+        .filter_by(worker_id=worker.id)
+        .one()
+    )
+
+
+def _otp_code(context, worker):
+    challenge = _challenge(context, worker)
+    return decrypt_worker_otp_delivery_material(
+        challenge.delivery_ciphertext,
+        worker_id=challenge.worker_id,
+        challenge_id=challenge.id,
+        purpose=challenge.purpose,
+        settings=context.settings,
+    )
+
+
+def _mark_api_accepted(context, challenge):
+    challenge.delivery_state = WorkerOtpDeliveryState.API_ACCEPTED
+    challenge.delivery_ciphertext = None
+    context.db.commit()
+
+
 def test_unknown_and_inactive_workers_get_same_generic_otp_response(
     worker_auth_context,
 ):
@@ -149,7 +168,7 @@ def test_unknown_and_inactive_workers_get_same_generic_otp_response(
 
     assert unknown.status_code == inactive.status_code == 202
     assert unknown.json() == inactive.json()
-    assert context.provider.calls == []
+    assert context.db.query(WorkerOtpChallenge).count() == 0
 
 
 def test_otp_request_never_returns_code_and_rate_limit_is_generic(
@@ -174,18 +193,26 @@ def test_otp_request_never_returns_code_and_rate_limit_is_generic(
 
     assert first.status_code == limited.status_code == 202
     assert first.json() == limited.json()
-    assert len(context.provider.calls) == 1
-    otp = context.provider.calls[0]["otp_code"]
+    worker = context.db.query(Worker).filter_by(phone_number=_PHONE).one()
+    challenge = _challenge(context, worker)
+    otp = _otp_code(context, worker)
+    outbound = (
+        context.db.query(OutboundWhatsAppMessage)
+        .filter_by(worker_otp_challenge_id=challenge.id)
+        .one()
+    )
     assert otp not in first.text
     assert otp not in limited.text
+    assert challenge.delivery_state is WorkerOtpDeliveryState.QUEUED
+    assert outbound.body is None
+    assert outbound.interactive_buttons is None
 
 
-def test_otp_request_delivery_failure_remains_generic(
+def test_otp_request_remains_generic_while_delivery_is_queued(
     worker_auth_context,
 ):
     context = worker_auth_context
-    _create_worker(context.db)
-    context.provider.failure = True
+    worker = _create_worker(context.db)
 
     response = _request_otp(context)
 
@@ -196,6 +223,7 @@ def test_otp_request_delivery_failure_remains_generic(
             "an OTP will be sent."
         ),
     }
+    assert _challenge(context, worker).delivery_state is WorkerOtpDeliveryState.QUEUED
 
 
 def test_otp_schema_preserves_leading_zeroes():
@@ -213,7 +241,8 @@ def test_verification_issues_separate_worker_token_and_safe_profile(
     context = worker_auth_context
     worker = _create_worker(context.db)
     requested = _request_otp(context)
-    otp = context.provider.calls[0]["otp_code"]
+    otp = _otp_code(context, worker)
+    _mark_api_accepted(context, _challenge(context, worker))
 
     assert requested.status_code == 202
     verified = _verify_otp(context, otp)
@@ -255,12 +284,11 @@ def test_invalid_or_unusable_otp_never_issues_a_token(
     context = worker_auth_context
     worker = _create_worker(context.db)
     _request_otp(context)
-    otp = context.provider.calls[0]["otp_code"]
+    otp = _otp_code(context, worker)
+    challenge = _challenge(context, worker)
+    _mark_api_accepted(context, challenge)
 
     if failure == "expired":
-        challenge = context.db.query(WorkerOtpChallenge).filter_by(
-            worker_id=worker.id
-        ).one()
         now = datetime.now(UTC)
         challenge.created_at = now - timedelta(hours=1)
         challenge.expires_at = now - timedelta(seconds=1)
@@ -283,6 +311,33 @@ def test_invalid_or_unusable_otp_never_issues_a_token(
     assert response.json()["detail"] == "Invalid phone number or OTP"
     assert "access_token" not in response.json()
     assert otp not in response.text
+
+
+@pytest.mark.parametrize(
+    "delivery_state",
+    [
+        WorkerOtpDeliveryState.QUEUED,
+        WorkerOtpDeliveryState.FAILED,
+        WorkerOtpDeliveryState.UNCERTAIN,
+    ],
+)
+def test_nonaccepted_delivery_states_cannot_authenticate(
+    worker_auth_context,
+    delivery_state,
+):
+    context = worker_auth_context
+    worker = _create_worker(context.db)
+    _request_otp(context)
+    challenge = _challenge(context, worker)
+    challenge.delivery_state = delivery_state
+    if delivery_state is not WorkerOtpDeliveryState.QUEUED:
+        challenge.delivery_ciphertext = None
+    context.db.commit()
+
+    response = _verify_otp(context, "123456")
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid phone number or OTP"
 
 
 def test_malformed_otp_validation_does_not_echo_submitted_value(
@@ -517,7 +572,8 @@ def test_token_issued_from_consumption_snapshot_is_rejected_after_race(
     context = worker_auth_context
     worker = _create_worker(context.db)
     _request_otp(context)
-    otp = context.provider.calls[0]["otp_code"]
+    otp = _otp_code(context, worker)
+    _mark_api_accepted(context, _challenge(context, worker))
     issue_token = worker_auth_route.create_worker_access_token
 
     def mutate_worker_then_issue(worker_id, token_version):
@@ -558,7 +614,7 @@ def test_inactive_worker_cannot_authenticate_or_verify(
     verified = _verify_otp(context, "123456")
 
     assert requested.status_code == 202
-    assert context.provider.calls == []
+    assert context.db.query(WorkerOtpChallenge).count() == 0
     assert verified.status_code == 401
     assert context.client.get(
         "/api/worker/me",

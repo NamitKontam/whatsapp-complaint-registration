@@ -1,3 +1,5 @@
+import base64
+import binascii
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -47,10 +49,21 @@ class Settings(BaseSettings):
         le=86400,
     )
     worker_otp_digest_secret: SecretStr | None = None
+    worker_otp_encryption_key: SecretStr | None = None
     worker_otp_delivery_mode: Literal[
         "disabled",
-        "development_console",
+        "whatsapp_template",
     ] = "disabled"
+    worker_otp_auth_template_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=512,
+        pattern=r"^[a-z0-9_]+$",
+    )
+    worker_otp_auth_template_language_code: str | None = Field(
+        default=None,
+        pattern=r"^[a-z]{2,3}(_[A-Z0-9]{2,4})?$",
+    )
     worker_otp_rate_limit_window_seconds: int = Field(
         default=900,
         gt=0,
@@ -187,6 +200,45 @@ class Settings(BaseSettings):
             raise ValueError(
                 "WORKER_OTP_DIGEST_SECRET must contain at least 32 bytes"
             )
+        encryption_secret = self.worker_otp_encryption_key
+        encryption_key = None
+        if encryption_secret is not None:
+            try:
+                encryption_key = base64.b64decode(
+                    encryption_secret.get_secret_value(),
+                    validate=True,
+                )
+            except (binascii.Error, ValueError):
+                raise ValueError(
+                    "WORKER_OTP_ENCRYPTION_KEY must be valid Base64"
+                ) from None
+            if len(encryption_key) != 32:
+                raise ValueError(
+                    "WORKER_OTP_ENCRYPTION_KEY must decode to exactly 32 bytes"
+                )
+            configured_secret_values = [
+                value
+                for value in (
+                    self.jwt_secret_key,
+                    worker_jwt_secret.get_secret_value()
+                    if worker_jwt_secret is not None
+                    else None,
+                    digest_secret.get_secret_value()
+                    if digest_secret is not None
+                    else None,
+                )
+                if value is not None
+            ]
+            if (
+                encryption_key
+                in [value.encode("utf-8") for value in configured_secret_values]
+                or encryption_secret.get_secret_value()
+                in configured_secret_values
+            ):
+                raise ValueError(
+                    "WORKER_OTP_ENCRYPTION_KEY must differ from all "
+                    "authentication and digest secrets"
+                )
         if (
             worker_jwt_secret is not None
             and digest_secret is not None
@@ -198,6 +250,35 @@ class Settings(BaseSettings):
                 "WORKER_OTP_DIGEST_SECRET"
             )
 
+        if self.worker_otp_delivery_mode == "whatsapp_template":
+            if digest_secret is None:
+                raise ValueError(
+                    "WORKER_OTP_DIGEST_SECRET is required for Worker OTP"
+                )
+            if encryption_secret is None:
+                raise ValueError(
+                    "WORKER_OTP_ENCRYPTION_KEY is required for Worker OTP"
+                )
+            if (
+                self.worker_otp_auth_template_name is None
+                or self.worker_otp_auth_template_language_code is None
+            ):
+                raise ValueError(
+                    "Worker OTP Authentication template name and language "
+                    "are required"
+                )
+            if not all(
+                (
+                    self.whatsapp_access_token,
+                    self.whatsapp_phone_number_id,
+                    self.whatsapp_api_version,
+                )
+            ):
+                raise ValueError(
+                    "WhatsApp Cloud API configuration is required for "
+                    "Worker OTP delivery"
+                )
+
         if (
             self.worker_otp_resend_cooldown_seconds
             >= self.worker_otp_expiry_seconds
@@ -205,16 +286,6 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Worker OTP resend cooldown must be shorter than its expiry"
             )
-
-        if self.worker_otp_delivery_mode == "development_console":
-            if self.app_env.casefold() != "development":
-                raise ValueError(
-                    "Development console OTP delivery requires APP_ENV=development"
-                )
-            if digest_secret is None:
-                raise ValueError(
-                    "WORKER_OTP_DIGEST_SECRET is required for Worker OTP"
-                )
 
         return self
 

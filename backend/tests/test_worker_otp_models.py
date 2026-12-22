@@ -50,7 +50,8 @@ def test_worker_otp_challenge_defaults_and_worker_relationship(db_session):
     assert challenge.id is not None
     assert challenge.worker is worker
     assert challenge.purpose is WorkerOtpPurpose.LOGIN
-    assert challenge.delivery_state is WorkerOtpDeliveryState.PENDING
+    assert challenge.delivery_state is WorkerOtpDeliveryState.QUEUED
+    assert challenge.delivery_ciphertext is None
     assert challenge.failed_attempt_count == 0
     assert challenge.consumed_at is None
     assert challenge.superseded_at is None

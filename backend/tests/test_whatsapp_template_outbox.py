@@ -1,5 +1,4 @@
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -21,7 +20,6 @@ from app.models.worker_otp_challenge import (
     WorkerOtpPurpose,
 )
 from app.services.whatsapp_outbox_service import (
-    dispatch_due_outbound_messages,
     enqueue_worker_otp_template_notification,
 )
 
@@ -113,11 +111,14 @@ def test_worker_otp_template_enqueue_is_idempotent_and_uses_caller_transaction(
     assert first.template_language_code == "en_US"
     assert first.status is OutboundMessageStatus.PENDING
     assert commits == []
-    assert db_session.scalar(
-        select(func.count(OutboundWhatsAppMessage.id)).where(
-            OutboundWhatsAppMessage.worker_otp_challenge_id == challenge.id
+    assert (
+        db_session.scalar(
+            select(func.count(OutboundWhatsAppMessage.id)).where(
+                OutboundWhatsAppMessage.worker_otp_challenge_id == challenge.id
+            )
         )
-    ) == 1
+        == 1
+    )
 
 
 def test_worker_template_enqueue_rejects_conflicting_duplicate_metadata(
@@ -166,11 +167,14 @@ def test_worker_template_enqueue_validates_metadata_without_storing_a_row(
             language_code=language_code,
         )
 
-    assert db_session.scalar(
-        select(OutboundWhatsAppMessage.id).where(
-            OutboundWhatsAppMessage.worker_otp_challenge_id == challenge.id
+    assert (
+        db_session.scalar(
+            select(OutboundWhatsAppMessage.id).where(
+                OutboundWhatsAppMessage.worker_otp_challenge_id == challenge.id
+            )
         )
-    ) is None
+        is None
+    )
 
 
 def test_worker_otp_challenge_is_a_valid_outbox_source(db_session):
@@ -219,9 +223,7 @@ def test_outbox_requires_exactly_one_source(
         _create_inbound_message(db_session) if include_inbound_source else None
     )
     outbound = OutboundWhatsAppMessage(
-        worker_otp_challenge_id=(
-            challenge.id if include_worker_source else None
-        ),
+        worker_otp_challenge_id=(challenge.id if include_worker_source else None),
         inbound_message_id=(
             inbound_message.id if inbound_message is not None else None
         ),
@@ -261,31 +263,3 @@ def test_database_rejects_invalid_template_metadata(
     with pytest.raises(IntegrityError), db_session.begin_nested():
         db_session.add(outbound)
         db_session.flush()
-
-
-@pytest.mark.anyio
-async def test_due_dispatcher_skips_worker_otp_templates(
-    db_session,
-    monkeypatch,
-):
-    challenge = _create_challenge(db_session)
-    outbound = enqueue_worker_otp_template_notification(
-        db_session,
-        challenge=challenge,
-        recipient="+12025550123",
-        template_name="worker_otp",
-        language_code="en_US",
-    )
-    send_mock = AsyncMock()
-    monkeypatch.setattr(
-        "app.services.whatsapp_outbox_service.send_whatsapp_template_message",
-        send_mock,
-    )
-    dispatched = await dispatch_due_outbound_messages(
-        db_session,
-        now=datetime.now(UTC),
-    )
-
-    assert dispatched == 0
-    assert outbound.status is OutboundMessageStatus.PENDING
-    send_mock.assert_not_awaited()
