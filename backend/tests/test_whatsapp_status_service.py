@@ -10,6 +10,7 @@ from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_message import ComplaintMessage, MessageType
 from app.models.outbound_whatsapp_message import (
     OutboundMessageStatus,
+    OutboundMessageType,
     OutboundWhatsAppMessage,
 )
 from app.models.pending_whatsapp_status import PendingWhatsAppStatus
@@ -103,6 +104,30 @@ def test_status_callback_updates_matching_outbox_and_is_idempotent(db_session):
         )
         is None
     )
+
+
+def test_template_outbox_message_uses_existing_status_callback_correlation(
+    db_session,
+):
+    outbound_message = create_outbound_message(
+        db_session,
+        whatsapp_message_id="wamid.template-callback",
+    )
+    outbound_message.message_type = OutboundMessageType.TEMPLATE
+    outbound_message.body = None
+    outbound_message.template_name = "worker_notice"
+    outbound_message.template_language_code = "en_US"
+    db_session.flush()
+
+    callback = make_status(
+        "delivered",
+        whatsapp_message_id=outbound_message.whatsapp_message_id,
+        recipient_id=outbound_message.recipient,
+    )
+
+    assert process_whatsapp_status_callback(db_session, callback)
+    db_session.refresh(outbound_message)
+    assert outbound_message.provider_status == "delivered"
 
 
 def test_status_callback_does_not_change_customer_profile_name(db_session):

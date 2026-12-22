@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy import Enum as SQLAlchemyEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -29,6 +30,11 @@ class OutboundMessageStatus(str, Enum):
     UNCERTAIN = "UNCERTAIN"
 
 
+class OutboundMessageType(str, Enum):
+    TEXT = "TEXT"
+    TEMPLATE = "TEMPLATE"
+
+
 class OutboundWhatsAppMessage(Base):
     __tablename__ = "outbound_whatsapp_messages"
     __table_args__ = (
@@ -36,13 +42,30 @@ class OutboundWhatsAppMessage(Base):
             "(CASE WHEN inbound_message_id IS NOT NULL THEN 1 ELSE 0 END + "
             "CASE WHEN unsupported_inbound_message_id IS NOT NULL THEN 1 ELSE 0 END + "
             "CASE WHEN inbound_event_id IS NOT NULL THEN 1 ELSE 0 END + "
-            "CASE WHEN complaint_status_history_id IS NOT NULL THEN 1 ELSE 0 END) = 1",
+            "CASE WHEN complaint_status_history_id IS NOT NULL THEN 1 ELSE 0 END + "
+            "CASE WHEN worker_otp_challenge_id IS NOT NULL THEN 1 ELSE 0 END) = 1",
             name="ck_outbox_one_inbound_source",
+        ),
+        CheckConstraint(
+            "(message_type = 'TEXT' AND body IS NOT NULL AND "
+            "template_name IS NULL AND template_language_code IS NULL) OR "
+            "(message_type = 'TEMPLATE' AND body IS NULL AND "
+            "(interactive_buttons IS NULL OR interactive_buttons::text = 'null') "
+            "AND template_name IS NOT NULL AND "
+            "template_name ~ '^[a-z0-9_]+$' AND length(template_name) <= 512 AND "
+            "template_language_code IS NOT NULL AND "
+            "template_language_code ~ '^[a-z]{2,3}(_[A-Z0-9]{2,4})?$')",
+            name="ck_outbound_whatsapp_messages_message_content",
         ),
         Index(
             "ix_outbound_whatsapp_messages_status_next_attempt_at",
             "status",
             "next_attempt_at",
+        ),
+        Index(
+            "ix_outbound_whatsapp_messages_worker_otp_challenge_id",
+            "worker_otp_challenge_id",
+            unique=True,
         ),
     )
 
@@ -83,6 +106,15 @@ class OutboundWhatsAppMessage(Base):
         index=True,
     )
 
+    worker_otp_challenge_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(
+            "worker_otp_challenges.id",
+            name="fk_outbound_whatsapp_messages_worker_otp_challenge_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    )
+
     complaint_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("complaints.id"),
         nullable=True,
@@ -94,15 +126,35 @@ class OutboundWhatsAppMessage(Base):
         nullable=False,
     )
 
-    body: Mapped[str] = mapped_column(
+    body: Mapped[str | None] = mapped_column(
         Text,
-        nullable=False,
+        nullable=True,
     )
 
     interactive_buttons: Mapped[
         list[dict[str, str]] | dict[str, Any] | None
     ] = mapped_column(
         JSON,
+        nullable=True,
+    )
+
+    message_type: Mapped[OutboundMessageType] = mapped_column(
+        SQLAlchemyEnum(
+            OutboundMessageType,
+            name="outbound_message_type",
+        ),
+        nullable=False,
+        default=OutboundMessageType.TEXT,
+        server_default=text("'TEXT'"),
+    )
+
+    template_name: Mapped[str | None] = mapped_column(
+        String(512),
+        nullable=True,
+    )
+
+    template_language_code: Mapped[str | None] = mapped_column(
+        String(16),
         nullable=True,
     )
 
@@ -168,3 +220,4 @@ class OutboundWhatsAppMessage(Base):
     complaint_status_history = relationship("ComplaintStatusHistory")
     unsupported_inbound_message = relationship("UnsupportedWhatsAppMessage")
     inbound_event = relationship("InboundWhatsAppEvent")
+    worker_otp_challenge = relationship("WorkerOtpChallenge")

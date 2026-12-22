@@ -3,20 +3,26 @@ from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from math import isfinite
 
+from pydantic import ValidationError
 from sqlalchemy import and_, or_, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.outbound_whatsapp_message import (
     OutboundMessageStatus,
+    OutboundMessageType,
     OutboundWhatsAppMessage,
 )
+from app.models.worker_otp_challenge import WorkerOtpChallenge
+from app.schemas.whatsapp_template import WhatsAppTemplateSendRequest
 from app.services.whatsapp_sender_service import (
     WhatsAppRetryableSendError,
     WhatsAppSendError,
     WhatsAppUncertainSendError,
     send_whatsapp_interactive_message,
     send_whatsapp_list_message,
+    send_whatsapp_template_message,
     send_whatsapp_text_message,
 )
 
@@ -106,6 +112,88 @@ def _set_safe_retry(
     outbound_message.status = OutboundMessageStatus.RETRY_SCHEDULED
 
 
+def enqueue_worker_otp_template_notification(
+    db: Session,
+    *,
+    challenge: WorkerOtpChallenge,
+    recipient: str,
+    template_name: str,
+    language_code: str,
+) -> OutboundWhatsAppMessage:
+    """Enqueue Worker OTP template metadata without storing the OTP value."""
+
+    try:
+        request = WhatsAppTemplateSendRequest(
+            recipient=recipient,
+            template_name=template_name,
+            language_code=language_code,
+        )
+    except ValidationError:
+        raise ValueError("Invalid Worker template notification metadata.") from None
+
+    db.flush()
+    existing = db.scalar(
+        select(OutboundWhatsAppMessage).where(
+            OutboundWhatsAppMessage.worker_otp_challenge_id == challenge.id
+        )
+    )
+    if existing is not None:
+        if (
+            existing.message_type is not OutboundMessageType.TEMPLATE
+            or existing.recipient != request.recipient
+            or existing.template_name != request.template_name
+            or existing.template_language_code != request.language_code
+        ):
+            raise ValueError(
+                "Worker OTP challenge already has a different outbox message."
+            )
+        return existing
+
+    statement = (
+        postgresql_insert(OutboundWhatsAppMessage)
+        .values(
+            id=uuid.uuid4(),
+            worker_otp_challenge_id=challenge.id,
+            recipient=request.recipient,
+            body=None,
+            interactive_buttons=None,
+            message_type=OutboundMessageType.TEMPLATE,
+            template_name=request.template_name,
+            template_language_code=request.language_code,
+            status=OutboundMessageStatus.PENDING,
+            attempts=0,
+        )
+        .on_conflict_do_nothing(
+            index_elements=[OutboundWhatsAppMessage.worker_otp_challenge_id]
+        )
+        .returning(OutboundWhatsAppMessage.id)
+    )
+    outbound_message_id = db.scalar(statement)
+    if outbound_message_id is None:
+        existing = db.scalar(
+            select(OutboundWhatsAppMessage).where(
+                OutboundWhatsAppMessage.worker_otp_challenge_id == challenge.id
+            )
+        )
+        if existing is None:
+            raise RuntimeError("Worker template outbox enqueue did not persist.")
+        if (
+            existing.message_type is not OutboundMessageType.TEMPLATE
+            or existing.recipient != request.recipient
+            or existing.template_name != request.template_name
+            or existing.template_language_code != request.language_code
+        ):
+            raise ValueError(
+                "Worker OTP challenge already has a different outbox message."
+            )
+        return existing
+
+    outbound_message = db.get(OutboundWhatsAppMessage, outbound_message_id)
+    if outbound_message is None:
+        raise RuntimeError("Worker template outbox enqueue did not persist.")
+    return outbound_message
+
+
 async def dispatch_outbound_message(
     db: Session,
     outbound_message_id: uuid.UUID,
@@ -133,6 +221,28 @@ async def dispatch_outbound_message(
         OutboundMessageStatus.RETRY_SCHEDULED,
     }:
         return False
+
+    if (
+        outbound_message.message_type is OutboundMessageType.TEMPLATE
+        and outbound_message.worker_otp_challenge_id is not None
+    ):
+        return False
+
+    if outbound_message.message_type is OutboundMessageType.TEMPLATE:
+        try:
+            WhatsAppTemplateSendRequest(
+                recipient=outbound_message.recipient,
+                template_name=outbound_message.template_name,
+                language_code=outbound_message.template_language_code,
+            )
+        except ValidationError:
+            outbound_message.status = OutboundMessageStatus.FAILED
+            outbound_message.next_attempt_at = None
+            outbound_message.last_error = (
+                "Template message has invalid or incomplete metadata."
+            )
+            db.commit()
+            return False
 
     if (
         outbound_message.status == OutboundMessageStatus.PENDING
@@ -174,54 +284,63 @@ async def dispatch_outbound_message(
     db.commit()
 
     try:
-        if outbound_message.interactive_buttons is None:
-            response = await send_whatsapp_text_message(
+        if outbound_message.message_type is OutboundMessageType.TEMPLATE:
+            response = await send_whatsapp_template_message(
                 recipient=outbound_message.recipient,
-                text=outbound_message.body,
+                template_name=outbound_message.template_name,
+                language_code=outbound_message.template_language_code,
             )
-        else:
-            interactive_payload = outbound_message.interactive_buttons
-            if isinstance(interactive_payload, list):
-                response = await send_whatsapp_interactive_message(
+        elif outbound_message.message_type is OutboundMessageType.TEXT:
+            if outbound_message.interactive_buttons is None:
+                response = await send_whatsapp_text_message(
                     recipient=outbound_message.recipient,
                     text=outbound_message.body,
-                    buttons=interactive_payload,
-                )
-            elif (
-                isinstance(interactive_payload, dict)
-                and interactive_payload.get("type") == "list"
-            ):
-                rows = interactive_payload.get("rows")
-                if not isinstance(rows, list) or not all(
-                    isinstance(row, dict) for row in rows
-                ):
-                    raise WhatsAppSendError(
-                        "Stored WhatsApp list message has invalid rows."
-                    )
-
-                header_title = interactive_payload.get("header_title")
-                button_title = interactive_payload.get("button_title")
-                section_title = interactive_payload.get("section_title")
-                if not all(
-                    isinstance(value, str)
-                    for value in (header_title, button_title, section_title)
-                ):
-                    raise WhatsAppSendError(
-                        "Stored WhatsApp list message is missing required labels."
-                    )
-
-                response = await send_whatsapp_list_message(
-                    recipient=outbound_message.recipient,
-                    text=outbound_message.body,
-                    rows=rows,
-                    header_title=header_title,
-                    button_title=button_title,
-                    section_title=section_title,
                 )
             else:
-                raise WhatsAppSendError(
-                    "Stored WhatsApp interactive message has an unsupported format."
-                )
+                interactive_payload = outbound_message.interactive_buttons
+                if isinstance(interactive_payload, list):
+                    response = await send_whatsapp_interactive_message(
+                        recipient=outbound_message.recipient,
+                        text=outbound_message.body,
+                        buttons=interactive_payload,
+                    )
+                elif (
+                    isinstance(interactive_payload, dict)
+                    and interactive_payload.get("type") == "list"
+                ):
+                    rows = interactive_payload.get("rows")
+                    if not isinstance(rows, list) or not all(
+                        isinstance(row, dict) for row in rows
+                    ):
+                        raise WhatsAppSendError(
+                            "Stored WhatsApp list message has invalid rows."
+                        )
+
+                    header_title = interactive_payload.get("header_title")
+                    button_title = interactive_payload.get("button_title")
+                    section_title = interactive_payload.get("section_title")
+                    if not all(
+                        isinstance(value, str)
+                        for value in (header_title, button_title, section_title)
+                    ):
+                        raise WhatsAppSendError(
+                            "Stored WhatsApp list message is missing required labels."
+                        )
+
+                    response = await send_whatsapp_list_message(
+                        recipient=outbound_message.recipient,
+                        text=outbound_message.body,
+                        rows=rows,
+                        header_title=header_title,
+                        button_title=button_title,
+                        section_title=section_title,
+                    )
+                else:
+                    raise WhatsAppSendError(
+                        "Stored WhatsApp interactive message has an unsupported format."
+                    )
+        else:
+            raise WhatsAppSendError("Unsupported outbound WhatsApp message type.")
 
         if not isinstance(response, dict):
             raise WhatsAppUncertainSendError(
@@ -294,7 +413,10 @@ async def dispatch_due_outbound_messages(
     message_ids = list(
         db.scalars(
             select(OutboundWhatsAppMessage.id)
-            .where(due_filter)
+            .where(
+                due_filter,
+                OutboundWhatsAppMessage.worker_otp_challenge_id.is_(None),
+            )
             .order_by(OutboundWhatsAppMessage.created_at)
             .limit(limit)
         )

@@ -8,6 +8,7 @@ import pytest
 
 from app.models.outbound_whatsapp_message import (
     OutboundMessageStatus,
+    OutboundMessageType,
 )
 from app.services.whatsapp_outbox_service import (
     dispatch_outbound_message,
@@ -33,6 +34,10 @@ def outbound_message():
         recipient="919999999999",
         body="Your complaint has been registered.",
         interactive_buttons=None,
+        message_type=OutboundMessageType.TEXT,
+        template_name=None,
+        template_language_code=None,
+        worker_otp_challenge_id=None,
         status=OutboundMessageStatus.PENDING,
         attempts=0,
         last_error=None,
@@ -172,6 +177,193 @@ async def test_dispatch_marks_message_sent_on_success(
     )
     assert db.commit.call_count == 2
     assert call_order == ["commit", "http", "commit"]
+
+
+@pytest.mark.anyio
+async def test_dispatch_sends_template_and_persists_provider_message_id(
+    db,
+    outbound_message,
+    monkeypatch,
+):
+    outbound_message.message_type = OutboundMessageType.TEMPLATE
+    outbound_message.body = None
+    outbound_message.template_name = "worker_notice"
+    outbound_message.template_language_code = "en_US"
+    db.scalar.return_value = outbound_message
+    call_order = []
+    db.commit.side_effect = lambda: call_order.append("commit")
+
+    async def send_and_confirm(**kwargs):
+        call_order.append("http")
+        assert outbound_message.status == OutboundMessageStatus.UNCERTAIN
+        assert outbound_message.attempts == 1
+        assert kwargs == {
+            "recipient": outbound_message.recipient,
+            "template_name": "worker_notice",
+            "language_code": "en_US",
+        }
+        return {"messages": [{"id": "wamid.template-outbox-id"}]}
+
+    template_send = AsyncMock(side_effect=send_and_confirm)
+    text_send = AsyncMock()
+    monkeypatch.setattr(
+        "app.services.whatsapp_outbox_service.send_whatsapp_template_message",
+        template_send,
+    )
+    monkeypatch.setattr(
+        "app.services.whatsapp_outbox_service.send_whatsapp_text_message",
+        text_send,
+    )
+
+    result = await dispatch_outbound_message(
+        db,
+        outbound_message.id,
+        now=NOW,
+    )
+
+    assert result is True
+    assert outbound_message.status == OutboundMessageStatus.SENT
+    assert outbound_message.whatsapp_message_id == "wamid.template-outbox-id"
+    assert outbound_message.sent_at == NOW
+    assert call_order == ["commit", "http", "commit"]
+    template_send.assert_awaited_once()
+    text_send.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_dispatch_does_not_send_worker_otp_templates(
+    db,
+    outbound_message,
+    monkeypatch,
+):
+    outbound_message.message_type = OutboundMessageType.TEMPLATE
+    outbound_message.template_name = "worker_otp"
+    outbound_message.template_language_code = "en_US"
+    outbound_message.worker_otp_challenge_id = uuid4()
+    db.scalar.return_value = outbound_message
+    template_send = AsyncMock()
+    monkeypatch.setattr(
+        "app.services.whatsapp_outbox_service.send_whatsapp_template_message",
+        template_send,
+    )
+
+    result = await dispatch_outbound_message(
+        db,
+        outbound_message.id,
+        now=NOW,
+    )
+
+    assert result is False
+    assert outbound_message.status == OutboundMessageStatus.PENDING
+    assert outbound_message.attempts == 0
+    template_send.assert_not_awaited()
+    db.commit.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_dispatch_rejects_incomplete_template_metadata_before_send(
+    db,
+    outbound_message,
+    monkeypatch,
+):
+    outbound_message.message_type = OutboundMessageType.TEMPLATE
+    outbound_message.body = None
+    outbound_message.template_name = None
+    outbound_message.template_language_code = "en_US"
+    db.scalar.return_value = outbound_message
+    template_send = AsyncMock()
+    monkeypatch.setattr(
+        "app.services.whatsapp_outbox_service.send_whatsapp_template_message",
+        template_send,
+    )
+
+    result = await dispatch_outbound_message(
+        db,
+        outbound_message.id,
+        now=NOW,
+    )
+
+    assert result is False
+    assert outbound_message.status == OutboundMessageStatus.FAILED
+    assert outbound_message.attempts == 0
+    assert outbound_message.last_error == (
+        "Template message has invalid or incomplete metadata."
+    )
+    template_send.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_template_dispatch_retries_only_known_pre_send_failures(
+    db,
+    outbound_message,
+    monkeypatch,
+):
+    outbound_message.message_type = OutboundMessageType.TEMPLATE
+    outbound_message.body = None
+    outbound_message.template_name = "worker_notice"
+    outbound_message.template_language_code = "en_US"
+    db.scalar.return_value = outbound_message
+    template_send = AsyncMock(
+        side_effect=WhatsAppRetryableSendError(
+            "The WhatsApp request failed before it was sent."
+        )
+    )
+    monkeypatch.setattr(
+        "app.services.whatsapp_outbox_service.send_whatsapp_template_message",
+        template_send,
+    )
+
+    result = await dispatch_outbound_message(
+        db,
+        outbound_message.id,
+        now=NOW,
+    )
+
+    assert result is False
+    assert outbound_message.status == OutboundMessageStatus.RETRY_SCHEDULED
+    assert outbound_message.attempts == 1
+    assert outbound_message.next_attempt_at == NOW + timedelta(seconds=10)
+    template_send.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_uncertain_template_dispatch_is_never_automatically_retried(
+    db,
+    outbound_message,
+    monkeypatch,
+):
+    outbound_message.message_type = OutboundMessageType.TEMPLATE
+    outbound_message.body = None
+    outbound_message.template_name = "worker_notice"
+    outbound_message.template_language_code = "en_US"
+    db.scalar.return_value = outbound_message
+    template_send = AsyncMock(
+        side_effect=WhatsAppUncertainSendError(
+            "The request outcome is unknown."
+        )
+    )
+    monkeypatch.setattr(
+        "app.services.whatsapp_outbox_service.send_whatsapp_template_message",
+        template_send,
+    )
+
+    first_result = await dispatch_outbound_message(
+        db,
+        outbound_message.id,
+        now=NOW,
+    )
+    second_result = await dispatch_outbound_message(
+        db,
+        outbound_message.id,
+        now=NOW + timedelta(days=1),
+    )
+
+    assert first_result is False
+    assert second_result is False
+    assert outbound_message.status == OutboundMessageStatus.UNCERTAIN
+    assert outbound_message.attempts == 1
+    assert outbound_message.next_attempt_at is None
+    template_send.assert_awaited_once()
 
 
 @pytest.mark.anyio
