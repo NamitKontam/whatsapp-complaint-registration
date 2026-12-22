@@ -1,4 +1,3 @@
-
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -7,6 +6,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_admin
+from app.core.client_ip import resolve_client_ip
+from app.core.config import get_settings
 from app.core.jwt import create_access_token
 from app.db.session import get_db
 from app.models.admin import Admin
@@ -37,11 +38,7 @@ async def admin_auth_validation_exception_handler(
         "/api/worker/auth/verify-otp",
     }:
         sanitized_errors = [
-            {
-                key: value
-                for key, value in error.items()
-                if key != "input"
-            }
+            {key: value for key, value in error.items() if key != "input"}
             for error in exc.errors()
         ]
         return JSONResponse(
@@ -63,17 +60,14 @@ def admin_login(
 ) -> AdminLoginResponse:
     """Authenticate an admin and return an access token."""
 
-    if request.client is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unable to determine client address",
-        )
-
     admin: Admin | None = authenticate_admin(
         db=db,
         email=str(login_data.email),
         password=login_data.password,
-        client_ip=request.client.host,
+        client_ip=resolve_client_ip(
+            request,
+            get_settings().trusted_proxy_ips,
+        ),
     )
 
     if admin is None:
@@ -91,6 +85,7 @@ def admin_login(
     return AdminLoginResponse(
         access_token=access_token,
     )
+
 
 @router.get("/me", response_model=AdminSelfProfileResponse)
 def get_admin_profile(

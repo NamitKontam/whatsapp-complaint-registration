@@ -2,6 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.worker_dependencies import get_current_worker
+from app.core.client_ip import resolve_client_ip
+from app.core.config import get_settings
 from app.core.worker_jwt import create_worker_access_token
 from app.db.session import get_db
 from app.models.worker import Worker
@@ -25,15 +27,6 @@ _GENERIC_OTP_REQUEST_MESSAGE = (
 _GENERIC_AUTHENTICATION_ERROR = "Invalid phone number or OTP"
 
 
-def _client_ip(request: Request) -> str:
-    if request.client is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unable to determine client address",
-        )
-    return request.client.host
-
-
 @router.post(
     "/auth/request-otp",
     response_model=WorkerOtpRequestResponse,
@@ -47,7 +40,10 @@ def post_worker_otp_request(
     request_worker_otp(
         db,
         phone_number=payload.phone_number,
-        client_ip=_client_ip(request),
+        client_ip=resolve_client_ip(
+            request,
+            get_settings().trusted_proxy_ips,
+        ),
     )
     return WorkerOtpRequestResponse(
         message=_GENERIC_OTP_REQUEST_MESSAGE,
@@ -67,7 +63,10 @@ def post_worker_otp_verification(
         db,
         phone_number=payload.phone_number,
         otp_code=payload.otp,
-        client_ip=_client_ip(request),
+        client_ip=resolve_client_ip(
+            request,
+            get_settings().trusted_proxy_ips,
+        ),
     )
     if authentication is None:
         raise HTTPException(

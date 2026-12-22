@@ -1,5 +1,6 @@
 import base64
 import binascii
+import ipaddress
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +20,7 @@ class Settings(BaseSettings):
     # Application settings
     app_name: str = "WhatsApp Complaint Registration System"
     app_env: str = "development"
+    trusted_proxy_ips: str = ""
 
     # Admin authentication / JWT configuration
     jwt_secret_key: str | None = None
@@ -220,6 +222,27 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_app_environment(cls, value: str) -> str:
         return value.strip().casefold()
+
+    @field_validator("trusted_proxy_ips")
+    @classmethod
+    def validate_trusted_proxy_ips(cls, value: str) -> str:
+        if not value.strip():
+            return ""
+
+        entries = [entry.strip() for entry in value.split(",")]
+        if any(not entry for entry in entries):
+            raise ValueError(
+                "TRUSTED_PROXY_IPS must be a comma-separated list of IP addresses or CIDR networks"
+            )
+
+        try:
+            networks = [ipaddress.ip_network(entry, strict=True) for entry in entries]
+        except ValueError:
+            raise ValueError(
+                "TRUSTED_PROXY_IPS must contain only valid IP addresses or CIDR networks"
+            ) from None
+
+        return ",".join(str(network) for network in networks)
 
     @field_validator("worker_portal_entry_url")
     @classmethod

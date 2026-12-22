@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
+from app.api.routes import admin_auth as admin_auth_route
 from app.api.routes.admin_auth import router as admin_auth_router
 from app.core.config import Settings
 from app.core.security import hash_password
@@ -548,3 +549,62 @@ def test_admin_login_failures_do_not_touch_worker_otp_rate_limit_buckets(
 def test_production_requires_a_non_default_rate_limit_secret():
     with pytest.raises(ValueError, match="ADMIN_LOGIN_RATE_LIMIT_SECRET"):
         Settings(_env_file=None, app_env="production")
+
+
+def test_admin_login_uses_resolved_ip_for_ip_and_account_ip_buckets(
+    db_session,
+    configured_rate_limiter,
+    monkeypatch,
+):
+    admin = _create_admin(db_session)
+    route_settings = _settings()
+    route_settings.trusted_proxy_ips = "10.0.0.0/8"
+    monkeypatch.setattr(
+        admin_auth_route,
+        "get_settings",
+        lambda: route_settings,
+    )
+    monkeypatch.setattr(
+        admin_auth_service,
+        "verify_password",
+        lambda *_args: False,
+    )
+    test_app = FastAPI()
+    test_app.include_router(admin_auth_router, prefix="/api/admin/auth")
+    test_app.dependency_overrides[get_db] = lambda: db_session
+    client = TestClient(test_app, client=("10.0.0.2", 54321))
+
+    response = client.post(
+        "/api/admin/auth/login",
+        json={"email": admin.email, "password": "incorrect"},
+        headers={"X-Forwarded-For": "203.0.113.10, 10.0.0.1"},
+    )
+
+    assert response.status_code == 401
+    resolved_ip = "203.0.113.10"
+    secret = _RATE_LIMIT_SECRET.encode()
+    expected_digests = {
+        (
+            "ACCOUNT_IP",
+            admin_auth_service._admin_login_key_digest(
+                secret,
+                scope="ACCOUNT_IP",
+                value=(
+                    f"{admin_auth_service.normalize_admin_email(admin.email)}"
+                    f"\0{resolved_ip}"
+                ),
+            ),
+        ),
+        (
+            "IP",
+            admin_auth_service._admin_login_key_digest(
+                secret,
+                scope="IP",
+                value=resolved_ip,
+            ),
+        ),
+    }
+
+    assert {
+        (row.scope, row.key_digest) for row in _rate_limit_rows(db_session)
+    } == expected_digests

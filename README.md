@@ -38,6 +38,34 @@ Phase 1 - Meta and WhatsApp setup.
 
 See docs/PROJECT_PLAN.md for the complete specification.
 
+## Trusted proxies and rate-limit client IPs
+
+The backend uses the resolved client IP for Admin login and Worker OTP IP rate
+limits. `TRUSTED_PROXY_IPS` is an empty-by-default, comma-separated list of
+proxy IP addresses or CIDR ranges. The application considers
+`X-Forwarded-For` only when the immediate socket peer matches this list; it
+walks the chain from right to left, skips trusted proxies, and selects the
+first untrusted address. `X-Real-IP` and RFC `Forwarded` are not used.
+
+### Deployment requirements
+
+- **Directly exposed application:** leave `TRUSTED_PROXY_IPS` empty.
+- **Behind a reverse proxy:** configure only the actual proxy IP addresses or
+  CIDR ranges in `TRUSTED_PROXY_IPS`. The reverse proxy must overwrite or
+  sanitize incoming `X-Forwarded-For`.
+- **Uvicorn:** start the backend from `backend` with
+  `uvicorn app.main:app --no-proxy-headers`, or configure the equivalent
+  `proxy_headers=False` setting in the process manager. Uvicorn enables proxy
+  headers by default; disabling that middleware prevents it from independently
+  rewriting the socket peer before the application resolver runs.
+- Never trust a broad private network unless every host in that range is a
+  controlled proxy.
+
+If a trusted proxy omits `X-Forwarded-For`, its socket IP is used for rate
+limiting. A malformed forwarded chain, invalid/missing socket IP, or a chain
+containing only trusted addresses is rejected with HTTP 400 before
+authentication. Forwarding headers from untrusted peers are ignored.
+
 ## Development Principles
 
 - Incremental implementation.

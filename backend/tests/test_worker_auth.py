@@ -71,6 +71,11 @@ def worker_auth_context(db_session, monkeypatch):
         "get_settings",
         lambda: settings,
     )
+    monkeypatch.setattr(
+        worker_auth_route,
+        "get_settings",
+        lambda: settings,
+    )
     original_overrides = app.dependency_overrides.copy()
     app.dependency_overrides[get_db] = lambda: db_session
     try:
@@ -798,3 +803,57 @@ def test_inactive_worker_cannot_authenticate_or_verify(
         ).status_code
         == 401
     )
+
+
+def test_worker_otp_request_passes_resolved_proxy_ip_to_rate_limiter(
+    worker_auth_context,
+    monkeypatch,
+):
+    context = worker_auth_context
+    context.settings.trusted_proxy_ips = "10.0.0.0/8"
+    resolved_ips = []
+    monkeypatch.setattr(
+        worker_auth_route,
+        "request_worker_otp",
+        lambda _db, **kwargs: resolved_ips.append(kwargs["client_ip"]),
+    )
+    trusted_proxy_client = TestClient(
+        app,
+        client=("10.0.0.2", 54322),
+    )
+
+    response = trusted_proxy_client.post(
+        "/api/worker/auth/request-otp",
+        json={"phone_number": _PHONE},
+        headers={"X-Forwarded-For": "203.0.113.8, 10.0.0.1"},
+    )
+
+    assert response.status_code == 202
+    assert resolved_ips == ["203.0.113.8"]
+
+
+def test_worker_otp_verification_passes_resolved_proxy_ip_to_rate_limiter(
+    worker_auth_context,
+    monkeypatch,
+):
+    context = worker_auth_context
+    context.settings.trusted_proxy_ips = "10.0.0.0/8"
+    resolved_ips = []
+    monkeypatch.setattr(
+        worker_auth_route,
+        "verify_worker_otp",
+        lambda _db, **kwargs: resolved_ips.append(kwargs["client_ip"]),
+    )
+    trusted_proxy_client = TestClient(
+        app,
+        client=("10.0.0.2", 54323),
+    )
+
+    response = trusted_proxy_client.post(
+        "/api/worker/auth/verify-otp",
+        json={"phone_number": _PHONE, "otp": "123456"},
+        headers={"X-Forwarded-For": "203.0.113.9, 10.0.0.1"},
+    )
+
+    assert response.status_code == 401
+    assert resolved_ips == ["203.0.113.9"]
