@@ -38,6 +38,9 @@ Phase 1 - Meta and WhatsApp setup.
 
 See docs/PROJECT_PLAN.md for the complete specification.
 
+For deployment, migration, media-storage, and recovery procedures, see
+[docs/OPERATIONS.md](docs/OPERATIONS.md).
+
 ## Trusted proxies and rate-limit client IPs
 
 The backend uses the resolved client IP for Admin login and Worker OTP IP rate
