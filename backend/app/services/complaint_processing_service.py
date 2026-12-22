@@ -127,17 +127,17 @@ def _get_user_complaint_statuses(
         .limit(5)
     ).all()
 
-    return _get_complaint_status_summaries(db, complaints)
+    return get_complaint_status_summaries(db, complaints)
 
 
 def _get_user_complaint_status_summary(
     db: Session,
     complaint: Complaint,
 ) -> ComplaintStatusSummary:
-    return _get_complaint_status_summaries(db, [complaint])[0]
+    return get_complaint_status_summaries(db, [complaint])[0]
 
 
-def _get_complaint_status_summaries(
+def get_complaint_status_summaries(
     db: Session,
     complaints: list[Complaint],
 ) -> list[ComplaintStatusSummary]:
