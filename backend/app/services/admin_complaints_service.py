@@ -140,8 +140,20 @@ def list_complaints(
     )
     rows = db.execute(
         access_scope.apply(
-            select(Complaint, User)
+            select(
+                Complaint,
+                User,
+                Department.name,
+                ComplaintCategory.name,
+                Admin.name,
+            )
             .join(User, Complaint.user_id == User.id)
+            .outerjoin(Department, Complaint.department_id == Department.id)
+            .outerjoin(
+                ComplaintCategory,
+                Complaint.category_id == ComplaintCategory.id,
+            )
+            .outerjoin(Admin, Complaint.assigned_admin_id == Admin.id)
             .where(*filters)
         )
         .order_by(primary_order, Complaint.id.asc())
@@ -158,8 +170,20 @@ def list_complaints(
             whatsapp_number=user.whatsapp_number,
             status=complaint.status,
             created_at=complaint.created_at,
+            department_id=complaint.department_id,
+            department_name=department_name,
+            category_id=complaint.category_id,
+            category_name=category_name,
+            assigned_admin_id=complaint.assigned_admin_id,
+            assigned_admin_name=assigned_admin_name,
         )
-        for complaint, user in rows
+        for (
+            complaint,
+            user,
+            department_name,
+            category_name,
+            assigned_admin_name,
+        ) in rows
     ]
 
     return ComplaintListResponse(
@@ -179,8 +203,20 @@ def get_complaint_detail(
     """Retrieve a single complaint with its customer info and messages."""
     row = db.execute(
         access_scope.apply(
-            select(Complaint, User)
+            select(
+                Complaint,
+                User,
+                Department.name,
+                ComplaintCategory.name,
+                Admin.name,
+            )
             .join(User, Complaint.user_id == User.id)
+            .outerjoin(Department, Complaint.department_id == Department.id)
+            .outerjoin(
+                ComplaintCategory,
+                Complaint.category_id == ComplaintCategory.id,
+            )
+            .outerjoin(Admin, Complaint.assigned_admin_id == Admin.id)
             .where(Complaint.id == complaint_id)
         )
     ).one_or_none()
@@ -191,7 +227,13 @@ def get_complaint_detail(
             detail="Complaint not found",
         )
 
-    complaint, user = row
+    (
+        complaint,
+        user,
+        department_name,
+        category_name,
+        assigned_admin_name,
+    ) = row
     messages = db.scalars(
         select(ComplaintMessage)
         .where(ComplaintMessage.complaint_id == complaint.id)
@@ -315,6 +357,12 @@ def get_complaint_detail(
         whatsapp_number=user.whatsapp_number,
         status=complaint.status,
         created_at=complaint.created_at,
+        department_id=complaint.department_id,
+        department_name=department_name,
+        category_id=complaint.category_id,
+        category_name=category_name,
+        assigned_admin_id=complaint.assigned_admin_id,
+        assigned_admin_name=assigned_admin_name,
         messages=[
             ComplaintMessageItem(
                 id=msg.id,

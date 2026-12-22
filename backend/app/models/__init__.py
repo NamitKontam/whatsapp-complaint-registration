@@ -20,6 +20,7 @@ from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.pending_whatsapp_status import PendingWhatsAppStatus
 from app.models.unsupported_whatsapp_message import UnsupportedWhatsAppMessage
 from app.models.user import User
+from app.models.worker import Worker
 
 __all__ = [
     "Admin",
@@ -41,4 +42,5 @@ __all__ = [
     "PendingWhatsAppStatus",
     "UnsupportedWhatsAppMessage",
     "User",
+    "Worker",
 ]

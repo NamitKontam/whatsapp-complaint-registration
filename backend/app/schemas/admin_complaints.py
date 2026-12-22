@@ -18,6 +18,12 @@ class ComplaintListItem(BaseModel):
     whatsapp_number: str
     status: ComplaintStatus
     created_at: datetime
+    department_id: uuid.UUID | None = None
+    department_name: str | None = None
+    category_id: uuid.UUID | None = None
+    category_name: str | None = None
+    assigned_admin_id: uuid.UUID | None = None
+    assigned_admin_name: str | None = None
 
 
 class ComplaintListResponse(BaseModel):
@@ -85,6 +91,12 @@ class ComplaintDetailResponse(BaseModel):
     whatsapp_number: str
     status: ComplaintStatus
     created_at: datetime
+    department_id: uuid.UUID | None = None
+    department_name: str | None = None
+    category_id: uuid.UUID | None = None
+    category_name: str | None = None
+    assigned_admin_id: uuid.UUID | None = None
+    assigned_admin_name: str | None = None
     messages: list[ComplaintMessageItem]
     timeline: list[ConversationTimelineItem] = Field(default_factory=list)
 

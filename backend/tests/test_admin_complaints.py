@@ -304,6 +304,38 @@ def test_missing_profile_name_falls_back_to_whatsapp_number(db_session):
 
     assert complaints.items[0].customer_name == user.whatsapp_number
     assert detail.customer_name == user.whatsapp_number
+    for item in (complaints.items[0], detail):
+        assert item.department_id is None
+        assert item.department_name is None
+        assert item.category_id is None
+        assert item.category_name is None
+        assert item.assigned_admin_id is None
+        assert item.assigned_admin_name is None
+
+
+def test_complaint_list_and_detail_include_routing_display_fields(db_session):
+    department = _create_department(db_session)
+    category = _create_category(db_session)
+    _create_department_category(db_session, department, category)
+    assigned_admin = _create_media_admin(db_session, role=AdminRole.ADMIN)
+    _create_membership(db_session, department, assigned_admin)
+    complaint = _create_routed_complaint(
+        db_session,
+        department,
+        category,
+        assigned_admin=assigned_admin,
+    )
+
+    listed = list_complaints(db_session)
+    detail = get_complaint_detail(db_session, complaint_id=complaint.id)
+
+    for item in (listed.items[0], detail):
+        assert item.department_id == department.id
+        assert item.department_name == department.name
+        assert item.category_id == category.id
+        assert item.category_name == category.name
+        assert item.assigned_admin_id == assigned_admin.id
+        assert item.assigned_admin_name == assigned_admin.name
 
 
 def test_list_complaints_sorts_before_pagination_with_stable_ties(db_session):
