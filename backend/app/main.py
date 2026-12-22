@@ -22,6 +22,9 @@ from app.api.routes.admin_workers import router as admin_workers_router
 from app.api.routes.department_management import (
     router as department_management_router,
 )
+from app.api.routes.webhooks import (
+    development_router as development_webhook_router,
+)
 from app.api.routes.webhooks import router as webhook_router
 from app.api.routes.worker_assignments import (
     router as worker_assignments_router,
@@ -70,7 +73,17 @@ app.add_exception_handler(
     admin_auth_validation_exception_handler,
 )
 
-app.include_router(webhook_router, prefix="/api/webhooks")
+
+def register_webhook_routes(target_app: FastAPI, app_env: str) -> None:
+    target_app.include_router(webhook_router, prefix="/api/webhooks")
+    if app_env.strip().casefold() in {"development", "test"}:
+        target_app.include_router(
+            development_webhook_router,
+            prefix="/api/webhooks",
+        )
+
+
+register_webhook_routes(app, get_settings().app_env)
 app.include_router(worker_auth_router, prefix="/api")
 app.include_router(worker_assignments_router, prefix="/api")
 

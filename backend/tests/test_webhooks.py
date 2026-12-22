@@ -5,12 +5,13 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.api.routes import webhooks
 from app.db.session import get_db
-from app.main import app
+from app.main import app, register_webhook_routes
 from app.models.complaint import Complaint
 from app.models.complaint_message import ComplaintMessage
 from app.models.inbound_whatsapp_event import InboundWhatsAppEvent
@@ -202,3 +203,65 @@ def test_verification_challenge_behavior_is_preserved(webhook_client):
 
     assert response.status_code == 200
     assert response.text == "challenge-value"
+
+
+@pytest.mark.parametrize("app_env", ["development", "test", " Development "])
+def test_development_webhook_testing_routes_are_registered(app_env):
+    test_app = FastAPI()
+    register_webhook_routes(test_app, app_env)
+    client = TestClient(test_app)
+
+    sample_response = client.get(
+        "/api/webhooks/whatsapp/sample-payload/text",
+    )
+    parser_response = client.post(
+        "/api/webhooks/whatsapp/test-parser",
+        json=PAYLOAD,
+    )
+
+    assert sample_response.status_code == 200
+    assert parser_response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "app_env",
+    ["production", "prod", " Production ", " PrOd "],
+)
+def test_production_webhook_app_excludes_development_routes(app_env, monkeypatch):
+    test_app = FastAPI()
+    register_webhook_routes(test_app, app_env)
+    test_app.dependency_overrides[get_db] = lambda: None
+    monkeypatch.setattr(
+        webhooks,
+        "get_settings",
+        lambda: SimpleNamespace(
+            meta_app_secret=META_APP_SECRET,
+            whatsapp_verify_token=WHATSAPP_VERIFY_TOKEN,
+        ),
+    )
+    client = TestClient(test_app)
+
+    assert client.get("/api/webhooks/whatsapp/sample-payload/text").status_code == 404
+    assert (
+        client.post("/api/webhooks/whatsapp/test-parser", json=PAYLOAD).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            "/api/webhooks/whatsapp",
+            params={
+                "hub.mode": "subscribe",
+                "hub.verify_token": WHATSAPP_VERIFY_TOKEN,
+                "hub.challenge": "production-challenge",
+            },
+        ).text
+        == "production-challenge"
+    )
+    assert (
+        client.post(
+            "/api/webhooks/whatsapp",
+            content=json.dumps(PAYLOAD),
+            headers={"Content-Type": "application/json"},
+        ).status_code
+        == 401
+    )

@@ -17,6 +17,7 @@ from app.services.whatsapp_payload_service import (
 )
 
 router = APIRouter()
+development_router = APIRouter()
 
 
 @router.get("/whatsapp", response_class=PlainTextResponse)
@@ -129,14 +130,14 @@ async def receive_whatsapp_webhook(
 # ==============================================================================
 
 
-@router.post(
+@development_router.post(
     "/whatsapp/test-parser",
     response_model=ParsedWebhookPayload,
     summary="[TEST] Parse raw WhatsApp payload",
     description="Test endpoint for Swagger: parses any WhatsApp webhook payload using the Pydantic parser and returns normalized messages and status receipts.",
 )
 def test_parse_whatsapp_payload(
-    payload: dict = Body( 
+    payload: dict = Body(
         ...,
         openapi_examples={
             "Text Message": {
@@ -308,7 +309,7 @@ def test_parse_whatsapp_payload(
         ) from err
 
 
-@router.get(
+@development_router.get(
     "/whatsapp/sample-payload/{message_type}",
     summary="[TEST] Get sample WhatsApp webhook payloads",
     description="Returns pre-built Meta webhook JSON payloads for 'text', 'image', 'audio', 'location', 'interactive', or 'status'.",
