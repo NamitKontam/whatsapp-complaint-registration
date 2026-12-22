@@ -31,10 +31,15 @@ def _create_complaint(db_session):
     return complaint
 
 
-def _create_worker(db_session):
+def _create_department(db_session):
     department = Department(name=f"Assignment Department {uuid4()}")
     db_session.add(department)
     db_session.flush()
+    return department
+
+
+def _create_worker(db_session, department=None):
+    department = department or _create_department(db_session)
     worker = Worker(
         name="Assignment Test Worker",
         phone_number=f"+1202555{uuid4().int % 10**4:04d}",
@@ -64,6 +69,7 @@ def _assignment_values(db_session):
     return {
         "complaint_id": complaint.id,
         "worker_id": worker.id,
+        "department_id": worker.department_id,
         "assigned_by_admin_id": admin.id,
     }
 
@@ -75,6 +81,7 @@ def test_create_worker_assignment_with_defaults(db_session):
     assignment = WorkerAssignment(
         complaint_id=complaint.id,
         worker_id=worker.id,
+        department_id=worker.department_id,
         assigned_by_admin_id=admin.id,
     )
 
@@ -84,6 +91,7 @@ def test_create_worker_assignment_with_defaults(db_session):
 
     assert assignment.id is not None
     assert assignment.status is WorkerAssignmentStatus.ASSIGNED
+    assert assignment.is_current is True
     assert assignment.assigned_at is not None
     assert assignment.accepted_at is None
     assert assignment.started_at is None
@@ -117,7 +125,12 @@ def test_worker_assignment_accepts_each_status(db_session, status):
 
 @pytest.mark.parametrize(
     "required_field",
-    ["complaint_id", "worker_id", "assigned_by_admin_id"],
+    [
+        "complaint_id",
+        "worker_id",
+        "department_id",
+        "assigned_by_admin_id",
+    ],
 )
 def test_worker_assignment_requires_all_foreign_keys(
     db_session,
@@ -136,9 +149,11 @@ def test_worker_assignment_relationships(db_session):
     complaint = _create_complaint(db_session)
     worker = _create_worker(db_session)
     admin = _create_admin(db_session)
+    department = worker.department
     assignment = WorkerAssignment(
         complaint=complaint,
         worker=worker,
+        department=department,
         assigned_by_admin=admin,
     )
 
@@ -150,12 +165,18 @@ def test_worker_assignment_relationships(db_session):
     assert assignment in admin.worker_assignments
     assert assignment.complaint is complaint
     assert assignment.worker is worker
+    assert assignment.department is department
     assert assignment.assigned_by_admin is admin
 
 
 @pytest.mark.parametrize(
     "foreign_key",
-    ["complaint_id", "worker_id", "assigned_by_admin_id"],
+    [
+        "complaint_id",
+        "worker_id",
+        "department_id",
+        "assigned_by_admin_id",
+    ],
 )
 def test_worker_assignment_rejects_unknown_foreign_keys(
     db_session,
@@ -175,6 +196,7 @@ def test_worker_assignment_rejects_unknown_foreign_keys(
     [
         ("complaint", "complaint"),
         ("worker", "worker"),
+        ("department", "department"),
         ("admin", "assigned_by_admin"),
     ],
 )
@@ -185,10 +207,12 @@ def test_worker_assignment_restricts_parent_deletion(
 ):
     complaint = _create_complaint(db_session)
     worker = _create_worker(db_session)
+    department = _create_department(db_session)
     admin = _create_admin(db_session)
     assignment = WorkerAssignment(
         complaint=complaint,
         worker=worker,
+        department=department,
         assigned_by_admin=admin,
     )
     db_session.add(assignment)
@@ -197,6 +221,7 @@ def test_worker_assignment_restricts_parent_deletion(
     parent = {
         "complaint": complaint,
         "worker": worker,
+        "department": department,
         "admin": admin,
     }[parent_type]
 

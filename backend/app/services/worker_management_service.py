@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.models.admin import Admin
 from app.models.department import Department
 from app.models.worker import Worker
+from app.models.worker_assignment import WorkerAssignment
 from app.schemas.worker_management import (
     WorkerCreateRequest,
     WorkerListResponse,
@@ -132,6 +133,23 @@ def _ensure_phone_available(
         )
 
 
+def _worker_has_current_assignments(
+    db: Session,
+    worker_id: uuid.UUID,
+) -> bool:
+    return (
+        db.scalar(
+            select(WorkerAssignment.id)
+            .where(
+                WorkerAssignment.worker_id == worker_id,
+                WorkerAssignment.is_current.is_(True),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def _worker_response(worker: Worker) -> WorkerResponse:
     return WorkerResponse.model_validate(worker)
 
@@ -250,6 +268,17 @@ def update_worker(
             department_id=values["department_id"],
             admin=admin,
         )
+        if (
+            department.id != worker.department_id
+            and _worker_has_current_assignments(db, worker.id)
+        ):
+            _abort(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Worker has current assignments; reassign them before "
+                    "changing the department"
+                ),
+            )
         target_department = department
 
     phone_number = values.get("phone_number")
@@ -284,6 +313,14 @@ def update_worker_status(
         admin=admin,
         lock=True,
     )
+    if not is_active and _worker_has_current_assignments(db, worker.id):
+        _abort(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Worker has current assignments; reassign them before "
+                "deactivation"
+            ),
+        )
     worker.is_active = is_active
     _commit_worker_changes(db)
     db.refresh(worker)

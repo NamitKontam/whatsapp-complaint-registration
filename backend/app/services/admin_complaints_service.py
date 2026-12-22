@@ -26,6 +26,7 @@ from app.models.inbound_whatsapp_event import (
 )
 from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.user import User
+from app.models.worker_assignment import WorkerAssignment
 from app.schemas.admin_complaints import (
     ComplaintAssignmentResponse,
     ComplaintClassificationResponse,
@@ -560,8 +561,23 @@ def classify_complaint(
 
     old_department_id = complaint.department_id
     old_category_id = complaint.category_id
+    current_worker_assignment = None
+    if old_department_id != department_id:
+        current_worker_assignment = db.scalar(
+            select(WorkerAssignment)
+            .where(
+                WorkerAssignment.complaint_id == complaint.id,
+                WorkerAssignment.is_current.is_(True),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
     complaint.department_id = department_id
     complaint.category_id = category_id
+    if current_worker_assignment is not None:
+        current_worker_assignment.is_current = False
+
     history = ComplaintRoutingHistory(
         complaint_id=complaint.id,
         old_department_id=old_department_id,

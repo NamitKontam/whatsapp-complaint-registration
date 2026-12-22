@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from enum import Enum
 
-from sqlalchemy import DateTime, ForeignKey, Index, Uuid, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Uuid, func, text
 from sqlalchemy import Enum as SQLAlchemyEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -23,7 +23,14 @@ class WorkerAssignment(Base):
     __table_args__ = (
         Index("ix_worker_assignments_complaint_id", "complaint_id"),
         Index("ix_worker_assignments_worker_id", "worker_id"),
+        Index("ix_worker_assignments_department_id", "department_id"),
         Index("ix_worker_assignments_status", "status"),
+        Index(
+            "uq_worker_assignments_current_complaint",
+            "complaint_id",
+            unique=True,
+            postgresql_where=text("is_current = TRUE"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -52,6 +59,16 @@ class WorkerAssignment(Base):
         nullable=False,
     )
 
+    department_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "departments.id",
+            name="fk_worker_assignments_department_id_departments",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+
     assigned_by_admin_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey(
@@ -69,6 +86,13 @@ class WorkerAssignment(Base):
         ),
         nullable=False,
         default=WorkerAssignmentStatus.ASSIGNED,
+    )
+
+    is_current: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="true",
     )
 
     assigned_at: Mapped[datetime] = mapped_column(
@@ -113,6 +137,12 @@ class WorkerAssignment(Base):
     worker = relationship(
         "Worker",
         back_populates="assignments",
+    )
+
+    department = relationship(
+        "Department",
+        back_populates="worker_assignments",
+        passive_deletes="all",
     )
 
     assigned_by_admin = relationship(

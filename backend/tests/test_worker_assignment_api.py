@@ -1,0 +1,985 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from threading import Barrier
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core import jwt as jwt_module
+from app.core.jwt import create_access_token
+from app.db.session import get_db
+from app.main import app
+from app.models.admin import Admin, AdminRole
+from app.models.complaint import (
+    Complaint,
+    ComplaintStatus,
+    ConversationState,
+)
+from app.models.complaint_category import ComplaintCategory
+from app.models.department import Department
+from app.models.department_category import DepartmentCategory
+from app.models.department_membership import DepartmentMembership
+from app.models.user import User
+from app.models.worker import Worker
+from app.models.worker_assignment import (
+    WorkerAssignment,
+    WorkerAssignmentStatus,
+)
+from app.services.worker_assignment_service import assign_worker_to_complaint
+
+
+@pytest.fixture
+def worker_assignment_client(db_session, monkeypatch):
+    settings = SimpleNamespace(
+        jwt_secret_key="test-worker-assignment-secret-value-32-bytes",
+        jwt_algorithm="HS256",
+        access_token_expire_minutes=30,
+    )
+    monkeypatch.setattr(jwt_module, "get_settings", lambda: settings)
+
+    original_overrides = app.dependency_overrides.copy()
+    app.dependency_overrides[get_db] = lambda: db_session
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(original_overrides)
+
+
+def _create_admin(
+    db_session,
+    *,
+    role=AdminRole.ADMIN,
+):
+    admin = Admin(
+        name=f"Worker Assignment Admin {uuid4()}",
+        email=f"{uuid4()}@example.com",
+        password_hash="worker-assignment-test-password-hash",
+        role=role,
+    )
+    db_session.add(admin)
+    db_session.flush()
+    return admin
+
+
+def _auth_headers(admin):
+    token = create_access_token(str(admin.id), admin.token_version)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _create_department(db_session, *, is_active=True):
+    department = Department(
+        name=f"Worker Assignment Department {uuid4()}",
+        is_active=is_active,
+    )
+    db_session.add(department)
+    db_session.flush()
+    return department
+
+
+def _create_category(db_session):
+    category = ComplaintCategory(
+        name=f"Worker Assignment Category {uuid4()}",
+        slug=f"worker-assignment-{uuid4()}",
+    )
+    db_session.add(category)
+    db_session.flush()
+    return category
+
+
+def _create_classified_complaint(
+    db_session,
+    department,
+    *,
+    category=None,
+    complaint_status=ComplaintStatus.SUBMITTED,
+):
+    category = category or _create_category(db_session)
+    mapping = DepartmentCategory(
+        department_id=department.id,
+        category_id=category.id,
+    )
+    db_session.add(mapping)
+    user = User(whatsapp_number=f"91{uuid4().int % 10**12:012d}")
+    db_session.add(user)
+    db_session.flush()
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number=f"CMP-WORKER-{uuid4().hex[:12]}",
+        department_id=department.id,
+        category_id=category.id,
+        status=complaint_status,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+    return complaint
+
+
+def _create_unclassified_complaint(db_session):
+    user = User(whatsapp_number=f"91{uuid4().int % 10**12:012d}")
+    db_session.add(user)
+    db_session.flush()
+    complaint = Complaint(
+        user_id=user.id,
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    db_session.add(complaint)
+    db_session.flush()
+    return complaint
+
+
+def _create_worker(db_session, department, *, is_active=True):
+    worker = Worker(
+        name=f"Assignment Worker {uuid4()}",
+        phone_number=f"+1{uuid4().int % 10**14:014d}",
+        department_id=department.id,
+        is_active=is_active,
+    )
+    db_session.add(worker)
+    db_session.flush()
+    return worker
+
+
+def _create_membership(
+    db_session,
+    admin,
+    department,
+    *,
+    is_active=True,
+):
+    membership = DepartmentMembership(
+        admin_id=admin.id,
+        department_id=department.id,
+        is_active=is_active,
+    )
+    db_session.add(membership)
+    db_session.flush()
+    return membership
+
+
+def _assignment_path(complaint_id):
+    return f"/api/admin/complaints/{complaint_id}/worker-assignments"
+
+
+def _assign(client, admin, complaint_id, worker_id):
+    return client.post(
+        _assignment_path(complaint_id),
+        json={"worker_id": str(worker_id)},
+        headers=_auth_headers(admin),
+    )
+
+
+def _classify(client, admin, complaint, department_id, category_id):
+    return client.patch(
+        f"/api/admin/complaints/{complaint.id}/classification",
+        json={
+            "department_id": str(department_id),
+            "category_id": str(category_id),
+        },
+        headers=_auth_headers(admin),
+    )
+
+
+def test_worker_assignment_endpoints_require_authentication(
+    worker_assignment_client,
+):
+    complaint_history = worker_assignment_client.get(
+        _assignment_path(uuid4())
+    )
+    department_list = worker_assignment_client.get(
+        "/api/admin/worker-assignments"
+    )
+
+    assert complaint_history.status_code == 401
+    assert department_list.status_code == 401
+
+
+def test_initial_assignment_reassignment_idempotency_and_history(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, department)
+    first_worker = _create_worker(db_session, department)
+    second_worker = _create_worker(db_session, department)
+
+    initial = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        first_worker.id,
+    )
+    assert initial.status_code == 201
+    first_assignment = initial.json()
+    assert first_assignment["worker_id"] == str(first_worker.id)
+    assert first_assignment["worker_name"] == first_worker.name
+    assert first_assignment["worker_phone_number"] == first_worker.phone_number
+    assert first_assignment["department_id"] == str(department.id)
+    assert first_assignment["department_name"] == department.name
+    assert first_assignment["assigned_by_admin_id"] == str(admin.id)
+    assert first_assignment["assigned_by_admin_name"] == admin.name
+    assert first_assignment["status"] == WorkerAssignmentStatus.ASSIGNED.value
+    assert first_assignment["is_current"] is True
+    assert first_assignment["assigned_at"] is not None
+    assert first_assignment["created_at"] is not None
+    assert first_assignment["updated_at"] is not None
+
+    repeated = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        first_worker.id,
+    )
+    assert repeated.status_code == 200
+    assert repeated.json()["id"] == first_assignment["id"]
+    assert db_session.scalar(
+        select(func.count(WorkerAssignment.id)).where(
+            WorkerAssignment.complaint_id == complaint.id
+        )
+    ) == 1
+
+    first_record = db_session.get(
+        WorkerAssignment,
+        first_assignment["id"],
+    )
+    original_assigned_at = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    original_accepted_at = datetime(2026, 12, 21, 12, tzinfo=UTC)
+    original_started_at = datetime(2026, 12, 21, 13, tzinfo=UTC)
+    first_record.status = WorkerAssignmentStatus.IN_PROGRESS
+    first_record.assigned_at = original_assigned_at
+    first_record.accepted_at = original_accepted_at
+    first_record.started_at = original_started_at
+    db_session.commit()
+
+    reassigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        second_worker.id,
+    )
+    assert reassigned.status_code == 201
+    assert reassigned.json()["worker_id"] == str(second_worker.id)
+    assert reassigned.json()["is_current"] is True
+
+    history = worker_assignment_client.get(
+        _assignment_path(complaint.id),
+        headers=_auth_headers(admin),
+    )
+    assert history.status_code == 200
+    assert history.json()["total"] == 2
+    current, old = history.json()["items"]
+    assert old["id"] == first_assignment["id"]
+    assert old["worker_id"] == str(first_worker.id)
+    assert old["status"] == WorkerAssignmentStatus.IN_PROGRESS.value
+    assert old["is_current"] is False
+    assert datetime.fromisoformat(old["assigned_at"]) == original_assigned_at
+    assert datetime.fromisoformat(old["accepted_at"]) == original_accepted_at
+    assert datetime.fromisoformat(old["started_at"]) == original_started_at
+    assert current["worker_id"] == str(second_worker.id)
+    assert current["is_current"] is True
+
+
+def test_reclassification_deactivates_assignment_and_preserves_department_snapshot(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    old_department = _create_department(db_session)
+    new_department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, old_department)
+    worker = _create_worker(db_session, old_department)
+    response = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    assert response.status_code == 201
+
+    assignment = db_session.get(WorkerAssignment, response.json()["id"])
+    assigned_at = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    accepted_at = datetime(2026, 12, 21, 12, tzinfo=UTC)
+    started_at = datetime(2026, 12, 21, 13, tzinfo=UTC)
+    assignment.status = WorkerAssignmentStatus.IN_PROGRESS
+    assignment.assigned_at = assigned_at
+    assignment.accepted_at = accepted_at
+    assignment.started_at = started_at
+    db_session.commit()
+
+    new_category = _create_category(db_session)
+    db_session.add(
+        DepartmentCategory(
+            department_id=new_department.id,
+            category_id=new_category.id,
+        )
+    )
+    db_session.flush()
+    reclassified = _classify(
+        worker_assignment_client,
+        admin,
+        complaint,
+        new_department.id,
+        new_category.id,
+    )
+
+    assert reclassified.status_code == 200
+    db_session.refresh(assignment)
+    assert assignment.is_current is False
+    assert assignment.status is WorkerAssignmentStatus.IN_PROGRESS
+    assert assignment.assigned_at == assigned_at
+    assert assignment.accepted_at == accepted_at
+    assert assignment.started_at == started_at
+    assert assignment.department_id == old_department.id
+
+    history = worker_assignment_client.get(
+        _assignment_path(complaint.id),
+        headers=_auth_headers(admin),
+    )
+    old_department_list = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"department_id": str(old_department.id)},
+        headers=_auth_headers(admin),
+    )
+    assert history.status_code == old_department_list.status_code == 200
+    assert history.json()["items"][0]["department_id"] == str(
+        old_department.id
+    )
+    assert history.json()["items"][0]["department_name"] == old_department.name
+    assert old_department_list.json()["total"] == 1
+
+
+def test_reclassification_with_same_department_keeps_assignment_current(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+    assignment_response = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    new_category = _create_category(db_session)
+    db_session.add(
+        DepartmentCategory(
+            department_id=department.id,
+            category_id=new_category.id,
+        )
+    )
+    db_session.flush()
+
+    reclassified = _classify(
+        worker_assignment_client,
+        admin,
+        complaint,
+        department.id,
+        new_category.id,
+    )
+
+    assert assignment_response.status_code == 201
+    assert reclassified.status_code == 200
+    assignment = db_session.get(
+        WorkerAssignment,
+        assignment_response.json()["id"],
+    )
+    assert assignment.is_current is True
+
+
+def test_worker_with_current_assignment_cannot_move_or_deactivate(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    target_department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    headers = _auth_headers(admin)
+
+    moved = worker_assignment_client.patch(
+        f"/api/admin/workers/{worker.id}",
+        json={"department_id": str(target_department.id)},
+        headers=headers,
+    )
+    deactivated = worker_assignment_client.patch(
+        f"/api/admin/workers/{worker.id}/status",
+        json={"is_active": False},
+        headers=headers,
+    )
+
+    assert assigned.status_code == 201
+    assert moved.status_code == 409
+    assert "current assignments" in moved.json()["detail"]
+    assert deactivated.status_code == 409
+    assert "current assignments" in deactivated.json()["detail"]
+    db_session.refresh(worker)
+    assert worker.department_id == department.id
+    assert worker.is_active is True
+
+
+def test_worker_with_only_historical_assignments_can_move_and_deactivate(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    target_department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+    assignment = WorkerAssignment(
+        complaint_id=complaint.id,
+        worker_id=worker.id,
+        department_id=department.id,
+        assigned_by_admin_id=admin.id,
+        status=WorkerAssignmentStatus.WORK_COMPLETED,
+        is_current=False,
+    )
+    db_session.add(assignment)
+    db_session.flush()
+    headers = _auth_headers(admin)
+
+    moved = worker_assignment_client.patch(
+        f"/api/admin/workers/{worker.id}",
+        json={"department_id": str(target_department.id)},
+        headers=headers,
+    )
+    deactivated = worker_assignment_client.patch(
+        f"/api/admin/workers/{worker.id}/status",
+        json={"is_active": False},
+        headers=headers,
+    )
+
+    assert moved.status_code == deactivated.status_code == 200
+    assert moved.json()["department_id"] == str(target_department.id)
+    assert deactivated.json()["is_active"] is False
+    db_session.refresh(assignment)
+    assert assignment.is_current is False
+    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
+    assert assignment.department_id == department.id
+
+
+def test_department_admin_can_assign_in_an_active_member_department(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+
+    response = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["worker_id"] == str(worker.id)
+
+
+def test_under_review_complaint_can_be_assigned(
+    worker_assignment_client,
+    db_session,
+):
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    complaint = _create_classified_complaint(
+        db_session,
+        department,
+        complaint_status=ComplaintStatus.UNDER_REVIEW,
+    )
+    worker = _create_worker(db_session, department)
+
+    response = _assign(
+        worker_assignment_client,
+        superadmin,
+        complaint.id,
+        worker.id,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["status"] == WorkerAssignmentStatus.ASSIGNED.value
+
+
+def test_superadmin_can_assign_in_another_department(
+    worker_assignment_client,
+    db_session,
+):
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+
+    response = _assign(
+        worker_assignment_client,
+        superadmin,
+        complaint.id,
+        worker.id,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["department_id"] == str(department.id)
+
+
+def test_department_admin_cannot_assign_or_read_another_department(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    own_department = _create_department(db_session)
+    other_department = _create_department(db_session)
+    _create_membership(db_session, admin, own_department)
+    other_complaint = _create_classified_complaint(db_session, other_department)
+    other_worker = _create_worker(db_session, other_department)
+    headers = _auth_headers(admin)
+
+    assignment = _assign(
+        worker_assignment_client,
+        admin,
+        other_complaint.id,
+        other_worker.id,
+    )
+    history = worker_assignment_client.get(
+        _assignment_path(other_complaint.id),
+        headers=headers,
+    )
+    explicit_department_filter = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"department_id": str(other_department.id)},
+        headers=headers,
+    )
+
+    assert assignment.status_code == 404
+    assert history.status_code == 404
+    assert explicit_department_filter.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "restriction",
+    ["inactive_membership", "inactive_department"],
+)
+def test_inactive_department_access_is_denied(
+    worker_assignment_client,
+    db_session,
+    restriction,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(
+        db_session,
+        is_active=restriction != "inactive_department",
+    )
+    _create_membership(
+        db_session,
+        admin,
+        department,
+        is_active=restriction != "inactive_membership",
+    )
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+
+    assignment = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    history = worker_assignment_client.get(
+        _assignment_path(complaint.id),
+        headers=_auth_headers(admin),
+    )
+
+    assert assignment.status_code == 404
+    assert history.status_code == 404
+
+
+def test_assignment_rejects_inactive_worker_and_wrong_department_worker(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    other_department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, department)
+    inactive_worker = _create_worker(
+        db_session,
+        department,
+        is_active=False,
+    )
+    other_worker = _create_worker(db_session, other_department)
+
+    inactive = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        inactive_worker.id,
+    )
+    wrong_department = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        other_worker.id,
+    )
+
+    assert inactive.status_code == 409
+    assert wrong_department.status_code == 422
+
+
+def test_assignment_rejects_unclassified_complaint(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    complaint = _create_unclassified_complaint(db_session)
+    department = _create_department(db_session)
+    worker = _create_worker(db_session, department)
+
+    response = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+
+    assert response.status_code == 409
+
+
+@pytest.mark.parametrize(
+    "complaint_status",
+    [ComplaintStatus.RESOLVED, ComplaintStatus.REJECTED],
+)
+def test_assignment_rejects_resolved_and_rejected_complaints(
+    worker_assignment_client,
+    db_session,
+    complaint_status,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    complaint = _create_classified_complaint(
+        db_session,
+        department,
+        complaint_status=complaint_status,
+    )
+    worker = _create_worker(db_session, department)
+
+    response = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+
+    assert response.status_code == 409
+
+
+def test_worker_assignment_history_returns_404_for_missing_complaint(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+
+    response = worker_assignment_client.get(
+        _assignment_path(uuid4()),
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 404
+
+
+def test_worker_assignment_list_filters_and_paginates(
+    worker_assignment_client,
+    db_session,
+):
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    first_department = _create_department(db_session)
+    second_department = _create_department(db_session)
+    first_worker = _create_worker(db_session, first_department)
+    second_worker = _create_worker(db_session, first_department)
+    other_worker = _create_worker(db_session, second_department)
+    first_complaint = _create_classified_complaint(
+        db_session,
+        first_department,
+    )
+    second_complaint = _create_classified_complaint(
+        db_session,
+        first_department,
+    )
+    third_complaint = _create_classified_complaint(
+        db_session,
+        first_department,
+    )
+    other_complaint = _create_classified_complaint(
+        db_session,
+        second_department,
+    )
+    assignments = [
+        WorkerAssignment(
+            complaint_id=first_complaint.id,
+            worker_id=first_worker.id,
+            department_id=first_department.id,
+            assigned_by_admin_id=superadmin.id,
+            status=WorkerAssignmentStatus.ASSIGNED,
+            is_current=True,
+        ),
+        WorkerAssignment(
+            complaint_id=second_complaint.id,
+            worker_id=second_worker.id,
+            department_id=first_department.id,
+            assigned_by_admin_id=superadmin.id,
+            status=WorkerAssignmentStatus.ACCEPTED,
+            is_current=True,
+        ),
+        WorkerAssignment(
+            complaint_id=third_complaint.id,
+            worker_id=first_worker.id,
+            department_id=first_department.id,
+            assigned_by_admin_id=superadmin.id,
+            status=WorkerAssignmentStatus.WORK_COMPLETED,
+            is_current=False,
+        ),
+        WorkerAssignment(
+            complaint_id=other_complaint.id,
+            worker_id=other_worker.id,
+            department_id=second_department.id,
+            assigned_by_admin_id=superadmin.id,
+            status=WorkerAssignmentStatus.ASSIGNED,
+            is_current=True,
+        ),
+    ]
+    db_session.add_all(assignments)
+    db_session.flush()
+    headers = _auth_headers(superadmin)
+
+    first_page = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"page_size": 2},
+        headers=headers,
+    )
+    second_page = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"page": 2, "page_size": 2},
+        headers=headers,
+    )
+    department_filter = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"department_id": str(first_department.id)},
+        headers=headers,
+    )
+    worker_filter = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"worker_id": str(first_worker.id)},
+        headers=headers,
+    )
+    status_filter = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"status": WorkerAssignmentStatus.ACCEPTED.value},
+        headers=headers,
+    )
+    current_filter = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"is_current": "false"},
+        headers=headers,
+    )
+
+    assert first_page.status_code == second_page.status_code == 200
+    assert first_page.json()["total"] == 4
+    assert first_page.json()["page"] == 1
+    assert first_page.json()["page_size"] == 2
+    assert len(first_page.json()["items"]) == 2
+    assert second_page.json()["page"] == 2
+    assert len(second_page.json()["items"]) == 2
+    assert department_filter.json()["total"] == 3
+    assert worker_filter.json()["total"] == 2
+    assert status_filter.json()["total"] == 1
+    assert status_filter.json()["items"][0]["status"] == "ACCEPTED"
+    assert current_filter.json()["total"] == 1
+    assert current_filter.json()["items"][0]["is_current"] is False
+
+
+def test_department_admin_assignment_list_is_scoped(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    own_department = _create_department(db_session)
+    other_department = _create_department(db_session)
+    _create_membership(db_session, admin, own_department)
+    own_worker = _create_worker(db_session, own_department)
+    other_worker = _create_worker(db_session, other_department)
+    own_complaint = _create_classified_complaint(db_session, own_department)
+    other_complaint = _create_classified_complaint(db_session, other_department)
+    db_session.add_all(
+        [
+            WorkerAssignment(
+                complaint_id=own_complaint.id,
+                worker_id=own_worker.id,
+                department_id=own_department.id,
+                assigned_by_admin_id=admin.id,
+            ),
+            WorkerAssignment(
+                complaint_id=other_complaint.id,
+                worker_id=other_worker.id,
+                department_id=other_department.id,
+                assigned_by_admin_id=admin.id,
+            ),
+        ]
+    )
+    db_session.flush()
+    headers = _auth_headers(admin)
+
+    all_assignments = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        headers=headers,
+    )
+    own_department_filter = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"department_id": str(own_department.id)},
+        headers=headers,
+    )
+    unauthorized_department_filter = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        params={"department_id": str(other_department.id)},
+        headers=headers,
+    )
+
+    assert all_assignments.status_code == 200
+    assert all_assignments.json()["total"] == 1
+    assert all_assignments.json()["items"][0]["complaint_id"] == str(
+        own_complaint.id
+    )
+    assert own_department_filter.json()["total"] == 1
+    assert unauthorized_department_filter.status_code == 404
+
+
+def test_partial_unique_index_allows_only_one_current_assignment(
+    db_session,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+    first = WorkerAssignment(
+        complaint_id=complaint.id,
+        worker_id=worker.id,
+        department_id=department.id,
+        assigned_by_admin_id=admin.id,
+        is_current=True,
+    )
+    db_session.add(first)
+    db_session.flush()
+
+    duplicate_current = WorkerAssignment(
+        complaint_id=complaint.id,
+        worker_id=worker.id,
+        department_id=department.id,
+        assigned_by_admin_id=admin.id,
+        is_current=True,
+    )
+    with pytest.raises(IntegrityError), db_session.begin_nested():
+        db_session.add(duplicate_current)
+        db_session.flush()
+
+    historical = WorkerAssignment(
+        complaint_id=complaint.id,
+        worker_id=worker.id,
+        department_id=department.id,
+        assigned_by_admin_id=admin.id,
+        is_current=False,
+    )
+    db_session.add(historical)
+    db_session.flush()
+
+    assert historical.id is not None
+
+
+def test_concurrent_worker_assignments_leave_one_current_record(test_engine):
+    with Session(test_engine) as setup:
+        admin = _create_admin(setup, role=AdminRole.SUPER_ADMIN)
+        department = _create_department(setup)
+        complaint = _create_classified_complaint(setup, department)
+        first_worker = _create_worker(setup, department)
+        second_worker = _create_worker(setup, department)
+        setup.commit()
+
+        admin_id = admin.id
+        complaint_id = complaint.id
+        worker_ids = [first_worker.id, second_worker.id]
+        department_id = department.id
+        user_id = complaint.user_id
+        category_id = complaint.category_id
+
+    barrier = Barrier(2)
+
+    def assign_concurrently(worker_id):
+        with Session(test_engine) as session:
+            actor = session.get(Admin, admin_id)
+            barrier.wait(timeout=10)
+            return assign_worker_to_complaint(
+                session,
+                complaint_id=complaint_id,
+                worker_id=worker_id,
+                admin=actor,
+            )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(assign_concurrently, worker_ids))
+
+        assert all(created for _, created in results)
+        with Session(test_engine) as verify:
+            assignments = list(
+                verify.scalars(
+                    select(WorkerAssignment).where(
+                        WorkerAssignment.complaint_id == complaint_id
+                    )
+                )
+            )
+            assert len(assignments) == 2
+            assert sum(assignment.is_current for assignment in assignments) == 1
+    finally:
+        with Session(test_engine) as cleanup:
+            cleanup.execute(
+                delete(WorkerAssignment).where(
+                    WorkerAssignment.complaint_id == complaint_id
+                )
+            )
+            cleanup.execute(
+                delete(Complaint).where(Complaint.id == complaint_id)
+            )
+            cleanup.execute(delete(User).where(User.id == user_id))
+            cleanup.execute(
+                delete(Worker).where(Worker.id.in_(worker_ids))
+            )
+            cleanup.execute(
+                delete(DepartmentCategory).where(
+                    DepartmentCategory.department_id == department_id
+                )
+            )
+            cleanup.execute(
+                delete(ComplaintCategory).where(
+                    ComplaintCategory.id == category_id
+                )
+            )
+            cleanup.execute(
+                delete(Department).where(Department.id == department_id)
+            )
+            cleanup.execute(delete(Admin).where(Admin.id == admin_id))
+            cleanup.commit()

@@ -79,3 +79,9 @@ class Department(Base):
         back_populates="department",
         passive_deletes="all",
     )
+
+    worker_assignments = relationship(
+        "WorkerAssignment",
+        back_populates="department",
+        passive_deletes="all",
+    )
