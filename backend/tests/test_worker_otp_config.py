@@ -157,6 +157,18 @@ def test_worker_otp_encryption_key_rejects_reuse_of_its_encoded_value():
 @pytest.mark.parametrize(
     "overrides",
     [
+        {"worker_otp_auth_template_name": "Worker Login"},
+        {"worker_otp_auth_template_language_code": "en-us"},
+    ],
+)
+def test_worker_otp_template_configuration_rejects_invalid_values(overrides):
+    with pytest.raises(ValidationError):
+        _whatsapp_settings(**overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
         {"worker_otp_encryption_key": None},
         {"worker_otp_auth_template_name": None},
         {"worker_otp_auth_template_language_code": None},

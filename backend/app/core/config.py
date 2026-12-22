@@ -464,6 +464,11 @@ class Settings(BaseSettings):
                 + ", ".join(missing)
             )
 
+        if self.worker_otp_delivery_mode != "whatsapp_template":
+            raise ValueError(
+                "WORKER_OTP_DELIVERY_MODE must be whatsapp_template in production"
+            )
+
         admin_jwt_secret = self.jwt_secret_key
         worker_jwt_secret = self.worker_jwt_secret_key.get_secret_value()
         if len(admin_jwt_secret.encode("utf-8")) < 32:

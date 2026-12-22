@@ -20,6 +20,8 @@ _WORKER_JWT_SECRET = "worker-jwt-production-secret-unique-32-bytes"
 _ADMIN_RATE_SECRET = "admin-rate-production-secret-unique-32-bytes"
 _OTP_DIGEST_SECRET = "otp-digest-production-secret-unique-32-bytes"
 _OTP_ENCRYPTION_KEY = base64.b64encode(b"e" * 32).decode()
+_OTP_TEMPLATE_NAME = "worker_login"
+_OTP_TEMPLATE_LANGUAGE = "en"
 _META_APP_SECRET = "meta-app-production-secret-unique-32-bytes"
 _WHATSAPP_VERIFY_TOKEN = "webhook-verification-production-token-32"
 
@@ -38,6 +40,11 @@ def _production_settings(**overrides):
         "whatsapp_api_version": "v23.0",
         "meta_app_secret": _META_APP_SECRET,
         "whatsapp_verify_token": _WHATSAPP_VERIFY_TOKEN,
+        "worker_otp_delivery_mode": "whatsapp_template",
+        "worker_otp_digest_secret": _OTP_DIGEST_SECRET,
+        "worker_otp_encryption_key": _OTP_ENCRYPTION_KEY,
+        "worker_otp_auth_template_name": _OTP_TEMPLATE_NAME,
+        "worker_otp_auth_template_language_code": _OTP_TEMPLATE_LANGUAGE,
         "media_storage_dir": Path.cwd() / "persistent-media",
     }
     values.update(overrides)
@@ -109,6 +116,8 @@ def test_production_requires_worker_otp_templates_when_enabled():
             worker_otp_delivery_mode="whatsapp_template",
             worker_otp_digest_secret=_OTP_DIGEST_SECRET,
             worker_otp_encryption_key=_OTP_ENCRYPTION_KEY,
+            worker_otp_auth_template_name=None,
+            worker_otp_auth_template_language_code=None,
         )
 
 
@@ -185,12 +194,12 @@ def test_production_allows_only_hmac_jwt_algorithms():
         _production_settings(jwt_algorithm="none")
 
 
-def test_production_otp_disabled_does_not_require_otp_delivery_secrets():
-    settings = _production_settings()
-
-    assert settings.worker_otp_delivery_mode == "disabled"
-    assert settings.worker_otp_digest_secret is None
-    assert settings.worker_otp_encryption_key is None
+def test_production_requires_worker_otp_delivery():
+    with pytest.raises(
+        ValidationError,
+        match="WORKER_OTP_DELIVERY_MODE must be whatsapp_template",
+    ):
+        _production_settings(worker_otp_delivery_mode="disabled")
 
 
 def test_production_accepts_enabled_worker_otp_with_independent_secrets():
@@ -212,6 +221,12 @@ def test_production_rejects_development_only_otp_delivery_mode():
 
 def test_development_and_test_settings_remain_partial_and_practical():
     assert Settings(_env_file=None).app_env == "development"
+    development_settings = Settings(
+        _env_file=None,
+        app_env="development",
+        worker_otp_delivery_mode="disabled",
+    )
+    assert development_settings.worker_otp_delivery_mode == "disabled"
     test_settings = Settings(_env_file=None, app_env="test")
     assert test_settings.worker_otp_delivery_mode == "disabled"
     assert test_settings.app_env == "test"

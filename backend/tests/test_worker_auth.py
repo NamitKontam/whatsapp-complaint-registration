@@ -222,6 +222,94 @@ def test_otp_request_never_returns_code_and_rate_limit_is_generic(
     assert outbound.interactive_buttons is None
 
 
+def test_disabled_otp_request_returns_503_without_persisting_otp(
+    worker_auth_context,
+):
+    context = worker_auth_context
+    _create_worker(context.db)
+    context.settings.worker_otp_delivery_mode = "disabled"
+
+    response = _request_otp(context)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Worker login is temporarily unavailable",
+    }
+    assert context.db.query(WorkerOtpChallenge).count() == 0
+    assert context.db.query(OutboundWhatsAppMessage).count() == 0
+
+
+def test_disabled_otp_verification_returns_503_without_issuing_token(
+    worker_auth_context,
+):
+    context = worker_auth_context
+    worker = _create_worker(context.db)
+    assert _request_otp(context).status_code == 202
+    challenge = _challenge(context, worker)
+    otp = _otp_code(context, worker)
+    _mark_api_accepted(context, challenge)
+    context.settings.worker_otp_delivery_mode = "disabled"
+
+    response = _verify_otp(context, otp)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Worker login is temporarily unavailable",
+    }
+    context.db.refresh(challenge)
+    assert challenge.consumed_at is None
+    assert response.headers.get("authorization") is None
+
+
+def test_missing_otp_digest_secret_returns_generic_503(
+    worker_auth_context,
+):
+    context = worker_auth_context
+    context.settings.worker_otp_digest_secret = None
+
+    response = _request_otp(context)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Worker login is temporarily unavailable",
+    }
+    assert _OTP_SECRET not in response.text
+    assert context.db.query(WorkerOtpChallenge).count() == 0
+    assert context.db.query(OutboundWhatsAppMessage).count() == 0
+
+
+def test_missing_otp_template_configuration_returns_503_without_lookup(
+    worker_auth_context,
+):
+    context = worker_auth_context
+    context.settings.worker_otp_auth_template_name = None
+
+    response = _verify_otp(context, "000042")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Worker login is temporarily unavailable",
+    }
+    assert context.db.query(WorkerOtpChallenge).count() == 0
+
+
+def test_missing_otp_encryption_key_returns_503_without_persisting_otp(
+    worker_auth_context,
+):
+    context = worker_auth_context
+    _create_worker(context.db)
+    context.settings.worker_otp_encryption_key = None
+
+    response = _request_otp(context)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Worker login is temporarily unavailable",
+    }
+    assert context.db.query(WorkerOtpChallenge).count() == 0
+    assert context.db.query(OutboundWhatsAppMessage).count() == 0
+
+
 def test_otp_request_remains_generic_while_delivery_is_queued(
     worker_auth_context,
 ):

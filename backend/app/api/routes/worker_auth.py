@@ -14,7 +14,9 @@ from app.schemas.worker_auth import (
     WorkerProfileResponse,
     WorkerTokenResponse,
 )
+from app.services.worker_otp_encryption import WorkerOtpEncryptionError
 from app.services.worker_otp_service import (
+    WorkerOtpConfigurationError,
     request_worker_otp,
     verify_worker_otp,
 )
@@ -25,6 +27,7 @@ _GENERIC_OTP_REQUEST_MESSAGE = (
     "If the phone number is registered and active, an OTP will be sent."
 )
 _GENERIC_AUTHENTICATION_ERROR = "Invalid phone number or OTP"
+_WORKER_LOGIN_UNAVAILABLE_MESSAGE = "Worker login is temporarily unavailable"
 
 
 @router.post(
@@ -37,14 +40,20 @@ def post_worker_otp_request(
     request: Request,
     db: Session = Depends(get_db),
 ) -> WorkerOtpRequestResponse:
-    request_worker_otp(
-        db,
-        phone_number=payload.phone_number,
-        client_ip=resolve_client_ip(
-            request,
-            get_settings().trusted_proxy_ips,
-        ),
-    )
+    try:
+        request_worker_otp(
+            db,
+            phone_number=payload.phone_number,
+            client_ip=resolve_client_ip(
+                request,
+                get_settings().trusted_proxy_ips,
+            ),
+        )
+    except (WorkerOtpConfigurationError, WorkerOtpEncryptionError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_WORKER_LOGIN_UNAVAILABLE_MESSAGE,
+        ) from None
     return WorkerOtpRequestResponse(
         message=_GENERIC_OTP_REQUEST_MESSAGE,
     )
@@ -59,15 +68,21 @@ def post_worker_otp_verification(
     request: Request,
     db: Session = Depends(get_db),
 ) -> WorkerTokenResponse:
-    authentication = verify_worker_otp(
-        db,
-        phone_number=payload.phone_number,
-        otp_code=payload.otp,
-        client_ip=resolve_client_ip(
-            request,
-            get_settings().trusted_proxy_ips,
-        ),
-    )
+    try:
+        authentication = verify_worker_otp(
+            db,
+            phone_number=payload.phone_number,
+            otp_code=payload.otp,
+            client_ip=resolve_client_ip(
+                request,
+                get_settings().trusted_proxy_ips,
+            ),
+        )
+    except WorkerOtpConfigurationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_WORKER_LOGIN_UNAVAILABLE_MESSAGE,
+        ) from None
     if authentication is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

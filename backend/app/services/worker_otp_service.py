@@ -70,6 +70,25 @@ def _digest_secret(settings: Settings) -> bytes:
     return encoded
 
 
+def _require_otp_delivery_configuration(settings: Settings) -> bytes:
+    if settings.worker_otp_delivery_mode != "whatsapp_template":
+        raise WorkerOtpConfigurationError("Worker OTP delivery is unavailable")
+
+    required_settings = (
+        settings.worker_otp_encryption_key,
+        settings.worker_otp_auth_template_name,
+        settings.worker_otp_auth_template_language_code,
+        settings.whatsapp_access_token,
+        settings.whatsapp_phone_number_id,
+        settings.whatsapp_api_version,
+    )
+    if any(value is None or not str(value).strip() for value in required_settings):
+        raise WorkerOtpConfigurationError(
+            "Worker OTP delivery configuration is incomplete"
+        )
+    return _digest_secret(settings)
+
+
 def _otp_digest(
     secret: bytes,
     *,
@@ -234,9 +253,7 @@ def request_worker_otp(
 ) -> WorkerOtpRequestResult:
     """Atomically enqueue a login OTP for an existing active Worker."""
     settings = get_settings()
-    if settings.worker_otp_delivery_mode != "whatsapp_template":
-        return _GENERIC_REQUEST_RESULT
-    secret = _digest_secret(settings)
+    secret = _require_otp_delivery_configuration(settings)
     normalized_phone = normalize_whatsapp_number(phone_number)
     normalized_ip = _normalize_client_ip(client_ip)
 
@@ -249,14 +266,6 @@ def request_worker_otp(
         client_ip=normalized_ip,
     ):
         return _GENERIC_REQUEST_RESULT
-    if (
-        settings.worker_otp_auth_template_name is None
-        or settings.worker_otp_auth_template_language_code is None
-    ):
-        raise WorkerOtpConfigurationError(
-            "Worker OTP Authentication template is not configured"
-        )
-
     issued_at = _database_now(db, now)
     try:
         worker = db.scalar(
@@ -380,7 +389,7 @@ def verify_worker_otp(
 ) -> WorkerOtpAuthenticationResult | None:
     """Consume a valid login OTP and return its locked Worker snapshot."""
     settings = get_settings()
-    secret = _digest_secret(settings)
+    secret = _require_otp_delivery_configuration(settings)
     normalized_phone = normalize_whatsapp_number(phone_number)
     normalized_ip = _normalize_client_ip(client_ip)
 
