@@ -167,6 +167,8 @@ export default function WorkerAssignmentDetailPage() {
       ? "ACCEPTED"
       : currentStatus === "ACCEPTED"
         ? "IN_PROGRESS"
+        : currentStatus === "NEEDS_REWORK"
+          ? "IN_PROGRESS"
         : currentStatus === "IN_PROGRESS"
           ? "WORK_COMPLETED"
           : null;
@@ -336,7 +338,9 @@ export default function WorkerAssignmentDetailPage() {
                     >
                       {busyAction === primaryAction
                         ? "Updating..."
-                        : ACTIONS[primaryAction].label}
+                        : currentStatus === "NEEDS_REWORK"
+                          ? "Resume work"
+                          : ACTIONS[primaryAction].label}
                     </button>
                   )}
                   {canReportIssue && (

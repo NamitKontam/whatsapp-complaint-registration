@@ -552,3 +552,21 @@ export function assignWorkerToComplaint(token, complaintId, workerId) {
     }
   );
 }
+
+export function requestWorkerAssignmentRework(
+  token,
+  complaintId,
+  assignmentId
+) {
+  return apiRequest(
+    buildAdminResourceUrl([
+      "complaints",
+      complaintId,
+      "worker-assignments",
+      assignmentId,
+      "request-rework",
+    ]),
+    token,
+    { method: "PATCH" }
+  );
+}

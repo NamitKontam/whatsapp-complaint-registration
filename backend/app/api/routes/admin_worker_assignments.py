@@ -17,6 +17,7 @@ from app.services.worker_assignment_service import (
     assign_worker_to_complaint,
     list_complaint_worker_assignments,
     list_worker_assignments,
+    request_worker_assignment_rework,
 )
 
 router = APIRouter(prefix="/admin", tags=["Worker Assignments"])
@@ -57,6 +58,24 @@ def read_complaint_worker_assignments(
     return list_complaint_worker_assignments(
         db,
         complaint_id=complaint_id,
+        admin=current_admin,
+    )
+
+
+@router.patch(
+    "/complaints/{complaint_id}/worker-assignments/{assignment_id}/request-rework",
+    response_model=WorkerAssignmentResponse,
+)
+def patch_worker_assignment_request_rework(
+    complaint_id: uuid.UUID,
+    assignment_id: uuid.UUID,
+    current_admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> WorkerAssignmentResponse:
+    return request_worker_assignment_rework(
+        db,
+        complaint_id=complaint_id,
+        assignment_id=assignment_id,
         admin=current_admin,
     )
 

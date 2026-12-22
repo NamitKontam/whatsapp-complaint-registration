@@ -594,6 +594,8 @@ def test_location_invalid_coordinate_format():
         {"entry": "not_a_list"},
         {"entry": [{"changes": "not_a_list"}]},
         {"entry": [{"changes": [{"value": "not_a_dict"}]}]},
+        {"entry": [{"changes": [{"value": {"messages": "not_a_list"}}]}]},
+        {"entry": [{"changes": [{"value": {"statuses": "not_a_list"}}]}]},
     ],
 )
 def test_malformed_payloads_raise_validation_error(malformed_payload):

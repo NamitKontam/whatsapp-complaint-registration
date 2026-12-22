@@ -222,6 +222,8 @@ export function ComplaintRoutingInformation({ complaint }) {
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout } = useAuth();
   const [detail, setDetail] = useState(null);
+  const [detailError, setDetailError] = useState("");
+  const [detailRequestVersion, setDetailRequestVersion] = useState(0);
   const [loading, setLoading] = useState(true);
   const [statusHistory, setStatusHistory] = useState([]);
   const [statusHistoryLoading, setStatusHistoryLoading] = useState(true);
@@ -229,6 +231,7 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
   const [statusSelection, setStatusSelection] = useState(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [statusUpdateError, setStatusUpdateError] = useState("");
   const [toast, setToast] = useState("");
   const savingRef = useRef(false);
   const activeComplaintViewRef = useRef(null);
@@ -255,9 +258,12 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
 
   useEffect(() => {
     let active = true;
+    setDetail(null);
+    setDetailError("");
     setLoading(true);
     setStatusSelection(null);
     setConfirmOpen(false);
+    setStatusUpdateError("");
     fetchComplaintDetail(token, complaintId)
       .then((res) => {
         if (active) {
@@ -266,7 +272,12 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
         }
       })
       .catch((err) => {
-        if (err.message === "UNAUTHORIZED") logout();
+        if (!active) return;
+        if (err.message === "UNAUTHORIZED") {
+          logout();
+        } else {
+          setDetailError("Unable to load complaint details. Please retry.");
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -274,7 +285,7 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
     return () => {
       active = false;
     };
-  }, [token, complaintId, logout]);
+  }, [token, complaintId, detailRequestVersion, logout]);
 
   useEffect(() => {
     if (!detail) return undefined;
@@ -313,6 +324,7 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
     activeStatusRequestRef.current = request;
     savingRef.current = true;
     setSaving(true);
+    setStatusUpdateError("");
     try {
       const updated = await updateComplaintStatus(
         token,
@@ -344,6 +356,22 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
           setToast("");
         }
       }, 3000);
+    } catch (error) {
+      if (
+        isCurrentStatusUpdateRequest(
+          request,
+          activeStatusRequestRef.current,
+          activeComplaintViewRef.current
+        )
+      ) {
+        if (error.message === "UNAUTHORIZED") {
+          logout();
+        } else {
+          setStatusUpdateError(
+            "Unable to update complaint status. Please try again."
+          );
+        }
+      }
     } finally {
       savingRef.current = false;
       if (
@@ -358,11 +386,31 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
     }
   }
 
-  if (loading || !detail) {
+  if (loading) {
     return (
       <div className="animate-pulse space-y-4">
         <div className="h-16 rounded-xl bg-white dark:bg-[#111B21]" />
         <div className="h-96 rounded-xl bg-white dark:bg-[#111B21]" />
+      </div>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <div
+        role="alert"
+        className="rounded-xl border border-red-200 bg-red-50 p-5 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-200"
+      >
+        <p>{detailError || "Complaint details are unavailable."}</p>
+        <button
+          type="button"
+          onClick={() =>
+            setDetailRequestVersion((version) => version + 1)
+          }
+          className="mt-3 rounded-lg border border-current px-3 py-2 font-semibold"
+        >
+          Retry complaint details
+        </button>
       </div>
     );
   }
@@ -401,10 +449,14 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
           status={detail.status}
           selectedStatus={selectedStatus}
           saving={saving}
-          onStatusChange={(status) =>
+          onStatusChange={(status) => {
+            setStatusUpdateError("");
             setStatusSelection({ complaintId, status })
-          }
-          onRequestUpdate={() => setConfirmOpen(true)}
+          }}
+          onRequestUpdate={() => {
+            setStatusUpdateError("");
+            setConfirmOpen(true);
+          }}
         />
       </div>
 
@@ -598,10 +650,21 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
               </span>
               ?
             </p>
+            {statusUpdateError && (
+              <p
+                role="alert"
+                className="mt-3 text-sm text-red-700 dark:text-red-300"
+              >
+                {statusUpdateError}
+              </p>
+            )}
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setConfirmOpen(false)}
+                onClick={() => {
+                  setConfirmOpen(false);
+                  setStatusUpdateError("");
+                }}
                 className="rounded-lg border border-line bg-white px-4 py-2 text-sm font-medium text-body transition duration-150 hover:bg-gray-50 dark:bg-[#182229] dark:hover:bg-white/10"
               >
                 Cancel

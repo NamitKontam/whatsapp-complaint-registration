@@ -294,7 +294,10 @@ def start_worker_assignment(
         worker_id=worker_id,
         expected_token_version=expected_token_version,
         assignment_id=assignment_id,
-        allowed_statuses={WorkerAssignmentStatus.ACCEPTED},
+        allowed_statuses={
+            WorkerAssignmentStatus.ACCEPTED,
+            WorkerAssignmentStatus.NEEDS_REWORK,
+        },
         target_status=WorkerAssignmentStatus.IN_PROGRESS,
         timestamp_field="started_at",
     )

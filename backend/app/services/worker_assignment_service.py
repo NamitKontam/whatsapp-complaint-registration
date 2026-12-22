@@ -67,6 +67,8 @@ def _assignment_response(row) -> WorkerAssignmentResponse:
         accepted_at=assignment.accepted_at,
         started_at=assignment.started_at,
         completed_at=assignment.completed_at,
+        issue_reported_at=assignment.issue_reported_at,
+        issue_description=assignment.issue_description,
         created_at=assignment.created_at,
         updated_at=assignment.updated_at,
     )
@@ -234,6 +236,54 @@ def list_complaint_worker_assignments(
         items=[_assignment_response(row) for row in rows],
         total=len(rows),
     )
+
+
+def request_worker_assignment_rework(
+    db: Session,
+    *,
+    complaint_id: uuid.UUID,
+    assignment_id: uuid.UUID,
+    admin: Admin,
+) -> WorkerAssignmentResponse:
+    access_scope = get_complaint_access_scope(db, admin)
+    _load_authorized_complaint(
+        db,
+        complaint_id=complaint_id,
+        access_scope=access_scope,
+        lock=True,
+    )
+    assignment = db.scalar(
+        select(WorkerAssignment)
+        .where(
+            WorkerAssignment.id == assignment_id,
+            WorkerAssignment.complaint_id == complaint_id,
+            WorkerAssignment.is_current.is_(True),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if assignment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Current Worker assignment not found",
+        )
+    if assignment.status is not WorkerAssignmentStatus.ISSUE_REPORTED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only reported Worker issues can be sent for rework",
+        )
+
+    assignment.status = WorkerAssignmentStatus.NEEDS_REWORK
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    row = db.execute(
+        _assignment_response_query().where(WorkerAssignment.id == assignment_id)
+    ).one()
+    return _assignment_response(row)
 
 
 def list_worker_assignments(

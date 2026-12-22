@@ -761,6 +761,44 @@ test("assignment actions update status and work completion does not resolve comp
   await unmount();
 });
 
+test("Worker can resume an assignment after Admin requests rework", async () => {
+  dom.window.sessionStorage.clear();
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return jsonResponse(assignment({ status: "NEEDS_REWORK" }));
+    }
+    calls.push({ path: url.pathname, method });
+    return jsonResponse(
+      assignment({
+        status: "IN_PROGRESS",
+        started_at: "2026-01-03T03:04:05Z",
+      })
+    );
+  };
+
+  await render(createDetailHarness());
+  await flushReact();
+  const resumeButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Resume work")
+  );
+
+  assert.ok(resumeButton);
+  await act(async () => resumeButton.click());
+  await flushReact();
+
+  assert.deepEqual(calls, [
+    {
+      path: "/api/worker/assignments/assignment-1/start",
+      method: "PATCH",
+    },
+  ]);
+  assert.match(container.textContent, /Work started/);
+  await unmount();
+});
+
 test("issue reporting trims a valid reason and rejects whitespace-only input", async () => {
   dom.window.sessionStorage.clear();
   const calls = [];

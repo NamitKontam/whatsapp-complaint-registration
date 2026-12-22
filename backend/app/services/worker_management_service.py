@@ -12,6 +12,7 @@ from app.models.admin import Admin
 from app.models.department import Department
 from app.models.worker import Worker
 from app.models.worker_assignment import WorkerAssignment
+from app.models.worker_otp_challenge import WorkerOtpChallenge
 from app.schemas.department_management import (
     DepartmentListResponse,
     DepartmentResponse,
@@ -402,9 +403,22 @@ def update_worker(
     for field in ("name", "phone_number"):
         if field in values:
             setattr(worker, field, values[field])
+    consent_time = datetime.now(UTC)
     if phone_number_changed:
         worker.token_version += 1
-    consent_time = datetime.now(UTC)
+        active_challenges = db.scalars(
+            select(WorkerOtpChallenge)
+            .where(
+                WorkerOtpChallenge.worker_id == worker.id,
+                WorkerOtpChallenge.consumed_at.is_(None),
+                WorkerOtpChallenge.superseded_at.is_(None),
+            )
+            .with_for_update()
+        ).all()
+        for challenge in active_challenges:
+            challenge.superseded_at = consent_time
+            challenge.delivery_ciphertext = None
+
     if new_consent_grant:
         worker.whatsapp_notification_consent = True
         worker.whatsapp_notification_consent_at = consent_time

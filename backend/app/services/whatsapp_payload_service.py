@@ -429,30 +429,31 @@ def parse_webhook_payload(
 
             # Process inbound messages
             raw_messages = value.get("messages", [])
-            if isinstance(raw_messages, list):
-                profile_names = _contact_profile_names(value)
-                for raw_msg in raw_messages:
-                    sender = (
-                        raw_msg.get("from")
-                        if isinstance(raw_msg, dict)
-                        else None
-                    )
-                    normalized_msg = extract_single_message(
-                        raw_msg,
-                        raise_on_unsupported=raise_on_unsupported,
-                        whatsapp_profile_name=_profile_name_for_sender(
-                            sender,
-                            profile_names,
-                        ),
-                    )
-                    messages.append(normalized_msg)
+            if not isinstance(raw_messages, list):
+                raise PayloadValidationError(
+                    "Malformed payload: 'messages' must be a list"
+                )
+            profile_names = _contact_profile_names(value)
+            for raw_msg in raw_messages:
+                sender = raw_msg.get("from") if isinstance(raw_msg, dict) else None
+                normalized_msg = extract_single_message(
+                    raw_msg,
+                    raise_on_unsupported=raise_on_unsupported,
+                    whatsapp_profile_name=_profile_name_for_sender(
+                        sender, profile_names
+                    ),
+                )
+                messages.append(normalized_msg)
 
             # Process status receipts (delivered, read, failed, etc.)
             raw_statuses = value.get("statuses", [])
-            if isinstance(raw_statuses, list):
-                for raw_status in raw_statuses:
-                    normalized_status = extract_single_status(raw_status)
-                    statuses.append(normalized_status)
+            if not isinstance(raw_statuses, list):
+                raise PayloadValidationError(
+                    "Malformed payload: 'statuses' must be a list"
+                )
+            for raw_status in raw_statuses:
+                normalized_status = extract_single_status(raw_status)
+                statuses.append(normalized_status)
 
     return ParsedWebhookPayload(messages=messages, statuses=statuses)
 

@@ -145,6 +145,23 @@ def test_duplicate_webhook_is_acknowledged_without_duplicate_inbox_job(
     assert len(list(db.scalars(select(InboundWhatsAppEvent)))) == 1
 
 
+@pytest.mark.parametrize("field", ["messages", "statuses"])
+def test_webhook_rejects_non_list_event_fields_without_persisting(
+    webhook_client,
+    field,
+):
+    client, db = webhook_client
+    payload = deepcopy(PAYLOAD)
+    value = payload["entry"][0]["changes"][0]["value"]
+    value.pop("messages", None)
+    value[field] = "not-a-list"
+
+    response = send_webhook(client, payload)
+
+    assert response.status_code == 400
+    assert db.scalar(select(InboundWhatsAppEvent)) is None
+
+
 def test_webhook_persists_status_callbacks_for_worker_processing(webhook_client):
     client, db = webhook_client
     status_payload = {

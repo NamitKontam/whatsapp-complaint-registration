@@ -168,6 +168,10 @@ def _assignment_path(complaint_id):
     return f"/api/admin/complaints/{complaint_id}/worker-assignments"
 
 
+def _rework_path(complaint_id, assignment_id):
+    return f"{_assignment_path(complaint_id)}/{assignment_id}/request-rework"
+
+
 def _assign(client, admin, complaint_id, worker_id):
     return client.post(
         _assignment_path(complaint_id),
@@ -702,6 +706,84 @@ def test_worker_assignment_history_returns_404_for_missing_complaint(
     )
 
     assert response.status_code == 404
+
+
+def test_admin_can_review_worker_issue_and_request_rework(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    assignment = db_session.get(WorkerAssignment, assigned.json()["id"])
+    reported_at = datetime(2026, 12, 22, 12, tzinfo=UTC)
+    assignment.status = WorkerAssignmentStatus.ISSUE_REPORTED
+    assignment.issue_reported_at = reported_at
+    assignment.issue_description = "A replacement part is needed."
+    db_session.commit()
+
+    history = worker_assignment_client.get(
+        _assignment_path(complaint.id),
+        headers=_auth_headers(admin),
+    )
+    rework = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        headers=_auth_headers(admin),
+    )
+
+    assert history.status_code == 200
+    history_item = history.json()["items"][0]
+    assert history_item["issue_description"] == "A replacement part is needed."
+    assert datetime.fromisoformat(history_item["issue_reported_at"]) == reported_at
+    assert rework.status_code == 200
+    assert rework.json()["status"] == WorkerAssignmentStatus.NEEDS_REWORK.value
+    assert rework.json()["issue_description"] == "A replacement part is needed."
+    repeated_rework = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        headers=_auth_headers(admin),
+    )
+    db_session.refresh(complaint)
+    assert complaint.status is ComplaintStatus.SUBMITTED
+    assert repeated_rework.status_code == 409
+
+
+def test_department_admin_cannot_request_rework_outside_department(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    visible_department = _create_department(db_session)
+    target_department = _create_department(db_session)
+    _create_membership(db_session, admin, visible_department)
+    complaint = _create_classified_complaint(db_session, target_department)
+    worker = _create_worker(db_session, target_department)
+    assignment = WorkerAssignment(
+        complaint_id=complaint.id,
+        worker_id=worker.id,
+        department_id=target_department.id,
+        assigned_by_admin_id=admin.id,
+        status=WorkerAssignmentStatus.ISSUE_REPORTED,
+        is_current=True,
+        issue_description="A replacement part is needed.",
+    )
+    db_session.add(assignment)
+    db_session.commit()
+
+    response = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 404
+    db_session.refresh(assignment)
+    assert assignment.status is WorkerAssignmentStatus.ISSUE_REPORTED
 
 
 def test_worker_assignment_list_filters_and_paginates(

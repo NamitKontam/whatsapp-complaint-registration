@@ -30,6 +30,8 @@ class WorkerAssignmentResponse(BaseModel):
     accepted_at: datetime | None
     started_at: datetime | None
     completed_at: datetime | None
+    issue_reported_at: datetime | None
+    issue_description: str | None
     created_at: datetime
     updated_at: datetime
 

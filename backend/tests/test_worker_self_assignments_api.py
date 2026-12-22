@@ -375,7 +375,6 @@ def test_worker_accept_start_and_complete_lifecycle_without_complaint_changes(
         (WorkerAssignmentStatus.ACCEPTED, "complete"),
         (WorkerAssignmentStatus.IN_PROGRESS, "accept"),
         (WorkerAssignmentStatus.WORK_COMPLETED, "start"),
-        (WorkerAssignmentStatus.NEEDS_REWORK, "start"),
         (WorkerAssignmentStatus.WORK_COMPLETED, "report-issue"),
         (WorkerAssignmentStatus.NEEDS_REWORK, "report-issue"),
         (WorkerAssignmentStatus.ISSUE_REPORTED, "report-issue"),
@@ -433,6 +432,26 @@ def test_worker_can_report_issue_from_allowed_states_without_changing_complaint(
     assert case.complaint.status is ComplaintStatus.SUBMITTED
     assert case.complaint.department_id == case.department.id
     assert case.complaint.category_id == case.category.id
+
+
+def test_worker_can_resume_after_admin_requests_rework(
+    worker_self_assignment_context,
+):
+    context = worker_self_assignment_context
+    case = _create_case(
+        context.db,
+        status=WorkerAssignmentStatus.NEEDS_REWORK,
+    )
+
+    response = context.client.patch(
+        f"{_assignment_url(case.assignment.id)}/start",
+        headers=_worker_headers(case.worker),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == WorkerAssignmentStatus.IN_PROGRESS.value
+    context.db.refresh(case.complaint)
+    assert case.complaint.status is ComplaintStatus.SUBMITTED
 
 
 @pytest.mark.parametrize(

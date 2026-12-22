@@ -26,6 +26,7 @@ import {
   fetchComplaintMedia,
   fetchComplaintStatusHistory,
   fetchComplaintWorkerAssignments,
+  requestWorkerAssignmentRework,
   fetchDepartmentCategories,
   fetchDepartmentMembers,
   fetchDepartments,
@@ -254,6 +255,16 @@ test(
         path: "/api/admin/complaints/complaint-1/worker-assignments",
         method: "POST",
         body: { worker_id: "worker-1" },
+      },
+      {
+        invoke: () =>
+          requestWorkerAssignmentRework(
+            "admin-token",
+            "complaint-1",
+            "assignment-1"
+          ),
+        path: "/api/admin/complaints/complaint-1/worker-assignments/assignment-1/request-rework",
+        method: "PATCH",
       },
     ];
 

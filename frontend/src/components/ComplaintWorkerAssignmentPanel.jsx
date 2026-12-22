@@ -10,6 +10,7 @@ import {
   assignWorkerToComplaint,
   fetchComplaintWorkerAssignments,
   fetchWorkers,
+  requestWorkerAssignmentRework,
 } from "../services/adminApi";
 import {
   getWorkerAssignmentAvailability,
@@ -187,6 +188,43 @@ export default function ComplaintWorkerAssignmentPanel({ complaint }) {
         getWorkerManagementErrorMessage(
           requestError,
           "Unable to assign this Worker."
+        )
+      );
+    } finally {
+      assignmentLock.current = false;
+      if (activeViewRef.current === view) setSaving(false);
+    }
+  }
+
+  async function requestRework(assignmentId) {
+    if (assignmentLock.current) return;
+    const view = activeViewRef.current;
+    if (!view) return;
+    assignmentLock.current = true;
+    setSaving(true);
+    setActionError("");
+    setSuccess("");
+    try {
+      await requestWorkerAssignmentRework(
+        token,
+        complaint.id,
+        assignmentId
+      );
+      if (activeViewRef.current !== view) return;
+      setSuccess("Rework requested for the Worker.");
+      setHistoryVersion((version) => version + 1);
+    } catch (requestError) {
+      if (activeViewRef.current !== view) return;
+      if (
+        requestError.status === 401 ||
+        requestError.message === "UNAUTHORIZED"
+      ) {
+        logout();
+      }
+      setActionError(
+        getWorkerManagementErrorMessage(
+          requestError,
+          "Unable to request Worker rework."
         )
       );
     } finally {
@@ -455,12 +493,48 @@ export default function ComplaintWorkerAssignmentPanel({ complaint }) {
                   <AssignmentTimestamp label="Started" value={assignment.started_at} />
                   <AssignmentTimestamp label="Completed" value={assignment.completed_at} />
                 </dl>
+                <WorkerIssueReport
+                  assignment={assignment}
+                  saving={saving}
+                  onRequestRework={() => requestRework(assignment.id)}
+                />
               </li>
             ))}
           </ol>
         )}
       </div>
     </section>
+  );
+}
+
+export function WorkerIssueReport({
+  assignment,
+  saving,
+  onRequestRework,
+}) {
+  if (!assignment.issue_description) return null;
+
+  return (
+    <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50/70 p-3 text-sm text-rose-950 dark:border-rose-900/60 dark:bg-rose-950/20 dark:text-rose-100">
+      <h5 className="font-semibold">Worker-reported issue</h5>
+      {assignment.issue_reported_at && (
+        <p className="mt-1 text-xs">
+          Reported {formatTimestamp(assignment.issue_reported_at)}
+        </p>
+      )}
+      <p className="mt-2 whitespace-pre-wrap">{assignment.issue_description}</p>
+      {assignment.is_current &&
+        assignment.status === "ISSUE_REPORTED" && (
+          <button
+            type="button"
+            onClick={onRequestRework}
+            disabled={saving}
+            className="mt-3 rounded-lg bg-wa-teal px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+          >
+            {saving ? "Requesting rework..." : "Request rework"}
+          </button>
+        )}
+    </div>
   );
 }
 

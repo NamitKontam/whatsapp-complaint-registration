@@ -143,10 +143,10 @@ def _request_otp(context, phone_number=_PHONE):
     )
 
 
-def _verify_otp(context, otp):
+def _verify_otp(context, otp, phone_number=_PHONE):
     return context.client.post(
         "/api/worker/auth/verify-otp",
-        json={"phone_number": _PHONE, "otp": otp},
+        json={"phone_number": phone_number, "otp": otp},
     )
 
 
@@ -826,6 +826,36 @@ def test_phone_change_revokes_worker_token_transactionally(
         ).status_code
         == 401
     )
+
+
+def test_phone_change_invalidates_an_outstanding_otp(
+    worker_auth_context,
+):
+    context = worker_auth_context
+    worker = _create_worker(context.db)
+    _request_otp(context)
+    challenge = _challenge(context, worker)
+    otp = _otp_code(context, worker)
+    _mark_api_accepted(context, challenge)
+    admin = _create_admin(context.db)
+
+    changed = context.client.patch(
+        f"/api/admin/workers/{worker.id}",
+        json={"phone_number": "+1 (202) 555-0199"},
+        headers=_auth_header(
+            admin_jwt.create_access_token(
+                str(admin.id),
+                admin.token_version,
+            )
+        ),
+    )
+    verified = _verify_otp(context, otp, phone_number="+12025550199")
+
+    context.db.refresh(challenge)
+    assert changed.status_code == 200
+    assert verified.status_code == 401
+    assert challenge.superseded_at is not None
+    assert challenge.delivery_ciphertext is None
 
 
 @pytest.mark.parametrize("race", ["phone_change", "deactivation"])
