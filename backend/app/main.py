@@ -27,6 +27,7 @@ from app.api.routes.worker_assignments import (
     router as worker_assignments_router,
 )
 from app.api.routes.worker_auth import router as worker_auth_router
+from app.core.config import get_settings
 from app.services.whatsapp_inbox_worker import run_inbound_inbox_worker
 from app.services.whatsapp_outbox_worker import run_outbox_retry_worker
 
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    get_settings().validate_production_settings()
     workers = [
         asyncio.create_task(run_outbox_retry_worker()),
         asyncio.create_task(run_inbound_inbox_worker()),

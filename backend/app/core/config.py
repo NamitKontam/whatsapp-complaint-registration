@@ -1,11 +1,14 @@
 import base64
 import binascii
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
 from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 _DEVELOPMENT_ADMIN_LOGIN_RATE_LIMIT_SECRET = (
     "development-only-admin-login-rate-limit-key"
@@ -210,7 +213,13 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
+
+    @field_validator("app_env")
+    @classmethod
+    def normalize_app_environment(cls, value: str) -> str:
+        return value.strip().casefold()
 
     @field_validator("worker_portal_entry_url")
     @classmethod
@@ -247,33 +256,22 @@ class Settings(BaseSettings):
                 "ADMIN_LOGIN_RATE_LIMIT_SECRET must differ from "
                 "authentication and Worker OTP digest secrets"
             )
-        if self.app_env.strip().casefold() in {"production", "prod"} and (
-            admin_rate_limit_secret == _DEVELOPMENT_ADMIN_LOGIN_RATE_LIMIT_SECRET
-        ):
-            raise ValueError(
-                "ADMIN_LOGIN_RATE_LIMIT_SECRET must be explicitly configured "
-                "in production"
-            )
-
         worker_jwt_secret = self.worker_jwt_secret_key
         if worker_jwt_secret is not None:
             worker_jwt_value = worker_jwt_secret.get_secret_value()
             if len(worker_jwt_value.encode("utf-8")) < 32:
-                raise ValueError(
-                    "WORKER_JWT_SECRET_KEY must contain at least 32 bytes"
-                )
+                raise ValueError("WORKER_JWT_SECRET_KEY must contain at least 32 bytes")
             if worker_jwt_value == self.jwt_secret_key:
                 raise ValueError(
                     "WORKER_JWT_SECRET_KEY must differ from JWT_SECRET_KEY"
                 )
 
         digest_secret = self.worker_otp_digest_secret
-        if digest_secret is not None and len(
-            digest_secret.get_secret_value().encode("utf-8")
-        ) < 32:
-            raise ValueError(
-                "WORKER_OTP_DIGEST_SECRET must contain at least 32 bytes"
-            )
+        if (
+            digest_secret is not None
+            and len(digest_secret.get_secret_value().encode("utf-8")) < 32
+        ):
+            raise ValueError("WORKER_OTP_DIGEST_SECRET must contain at least 32 bytes")
         encryption_secret = self.worker_otp_encryption_key
         encryption_key = None
         if encryption_secret is not None:
@@ -306,8 +304,7 @@ class Settings(BaseSettings):
             if (
                 encryption_key
                 in [value.encode("utf-8") for value in configured_secret_values]
-                or encryption_secret.get_secret_value()
-                in configured_secret_values
+                or encryption_secret.get_secret_value() in configured_secret_values
             ):
                 raise ValueError(
                     "WORKER_OTP_ENCRYPTION_KEY must differ from all "
@@ -316,52 +313,222 @@ class Settings(BaseSettings):
         if (
             worker_jwt_secret is not None
             and digest_secret is not None
-            and worker_jwt_secret.get_secret_value()
-            == digest_secret.get_secret_value()
+            and worker_jwt_secret.get_secret_value() == digest_secret.get_secret_value()
         ):
             raise ValueError(
-                "WORKER_JWT_SECRET_KEY must differ from "
-                "WORKER_OTP_DIGEST_SECRET"
+                "WORKER_JWT_SECRET_KEY must differ from WORKER_OTP_DIGEST_SECRET"
             )
+        if encryption_key is not None:
+            configured_secret_values = [
+                value
+                for value in (
+                    self.jwt_secret_key,
+                    worker_jwt_secret.get_secret_value()
+                    if worker_jwt_secret is not None
+                    else None,
+                    digest_secret.get_secret_value()
+                    if digest_secret is not None
+                    else None,
+                    admin_rate_limit_secret,
+                )
+                if value is not None
+            ]
+            if (
+                encryption_key
+                in [value.encode("utf-8") for value in configured_secret_values]
+                or self.worker_otp_encryption_key.get_secret_value()
+                in configured_secret_values
+            ):
+                raise ValueError(
+                    "WORKER_OTP_ENCRYPTION_KEY must differ from all "
+                    "authentication and digest secrets"
+                )
 
         if self.worker_otp_delivery_mode == "whatsapp_template":
             if digest_secret is None:
                 raise ValueError(
-                    "WORKER_OTP_DIGEST_SECRET is required for Worker OTP"
+                    "WORKER_OTP_DIGEST_SECRET is required when "
+                    "WORKER_OTP_DELIVERY_MODE=whatsapp_template"
                 )
             if encryption_secret is None:
                 raise ValueError(
-                    "WORKER_OTP_ENCRYPTION_KEY is required for Worker OTP"
+                    "WORKER_OTP_ENCRYPTION_KEY is required when "
+                    "WORKER_OTP_DELIVERY_MODE=whatsapp_template"
                 )
             if (
                 self.worker_otp_auth_template_name is None
                 or self.worker_otp_auth_template_language_code is None
             ):
                 raise ValueError(
-                    "Worker OTP Authentication template name and language "
-                    "are required"
+                    "WORKER_OTP_AUTH_TEMPLATE_NAME and "
+                    "WORKER_OTP_AUTH_TEMPLATE_LANGUAGE_CODE are required"
                 )
-            if not all(
-                (
-                    self.whatsapp_access_token,
-                    self.whatsapp_phone_number_id,
-                    self.whatsapp_api_version,
+            missing_whatsapp_settings = [
+                name
+                for name, value in (
+                    ("WHATSAPP_ACCESS_TOKEN", self.whatsapp_access_token),
+                    ("WHATSAPP_PHONE_NUMBER_ID", self.whatsapp_phone_number_id),
+                    ("WHATSAPP_API_VERSION", self.whatsapp_api_version),
                 )
-            ):
+                if value is None or not value.strip()
+            ]
+            if missing_whatsapp_settings:
                 raise ValueError(
-                    "WhatsApp Cloud API configuration is required for "
-                    "Worker OTP delivery"
+                    "Worker OTP delivery requires: "
+                    + ", ".join(missing_whatsapp_settings)
                 )
 
-        if (
-            self.worker_otp_resend_cooldown_seconds
-            >= self.worker_otp_expiry_seconds
-        ):
+        if self.worker_otp_resend_cooldown_seconds >= self.worker_otp_expiry_seconds:
             raise ValueError(
                 "Worker OTP resend cooldown must be shorter than its expiry"
             )
 
+        self.validate_production_settings()
         return self
+
+    def validate_production_settings(self) -> None:
+        """Validate configuration required by enabled production features."""
+        if self.app_env not in {"production", "prod"}:
+            return
+
+        missing = []
+        if self.jwt_secret_key is None or not self.jwt_secret_key.strip():
+            missing.append("JWT_SECRET_KEY")
+        if (
+            self.worker_jwt_secret_key is None
+            or not self.worker_jwt_secret_key.get_secret_value().strip()
+        ):
+            missing.append("WORKER_JWT_SECRET_KEY")
+        if self.database_url is None or not self.database_url.strip():
+            missing.append("DATABASE_URL")
+        if self.whatsapp_access_token is None or not self.whatsapp_access_token.strip():
+            missing.append("WHATSAPP_ACCESS_TOKEN")
+        if (
+            self.whatsapp_phone_number_id is None
+            or not self.whatsapp_phone_number_id.strip()
+        ):
+            missing.append("WHATSAPP_PHONE_NUMBER_ID")
+        if self.whatsapp_api_version is None or not self.whatsapp_api_version.strip():
+            missing.append("WHATSAPP_API_VERSION")
+        if self.meta_app_secret is None or not self.meta_app_secret.strip():
+            missing.append("META_APP_SECRET")
+        if self.whatsapp_verify_token is None or not self.whatsapp_verify_token.strip():
+            missing.append("WHATSAPP_VERIFY_TOKEN")
+        admin_rate_limit_secret = self.admin_login_rate_limit_secret.get_secret_value()
+        if (
+            not admin_rate_limit_secret.strip()
+            or admin_rate_limit_secret == _DEVELOPMENT_ADMIN_LOGIN_RATE_LIMIT_SECRET
+        ):
+            missing.append("ADMIN_LOGIN_RATE_LIMIT_SECRET")
+        if missing:
+            raise ValueError(
+                "Production configuration is missing required settings: "
+                + ", ".join(missing)
+            )
+
+        admin_jwt_secret = self.jwt_secret_key
+        worker_jwt_secret = self.worker_jwt_secret_key.get_secret_value()
+        if len(admin_jwt_secret.encode("utf-8")) < 32:
+            raise ValueError("JWT_SECRET_KEY must contain at least 32 bytes")
+        if len(worker_jwt_secret.encode("utf-8")) < 32:
+            raise ValueError("WORKER_JWT_SECRET_KEY must contain at least 32 bytes")
+        if self.jwt_algorithm not in {"HS256", "HS384", "HS512"}:
+            raise ValueError(
+                "JWT_ALGORITHM must be one of HS256, HS384, or HS512 in production"
+            )
+
+        independent_secrets = {
+            "JWT_SECRET_KEY": admin_jwt_secret,
+            "WORKER_JWT_SECRET_KEY": worker_jwt_secret,
+            "ADMIN_LOGIN_RATE_LIMIT_SECRET": admin_rate_limit_secret,
+        }
+        if self.worker_otp_delivery_mode == "whatsapp_template":
+            if self.worker_otp_digest_secret is None:
+                raise ValueError(
+                    "WORKER_OTP_DIGEST_SECRET is required when "
+                    "WORKER_OTP_DELIVERY_MODE=whatsapp_template"
+                )
+            if self.worker_otp_encryption_key is None:
+                raise ValueError(
+                    "WORKER_OTP_ENCRYPTION_KEY is required when "
+                    "WORKER_OTP_DELIVERY_MODE=whatsapp_template"
+                )
+            independent_secrets["WORKER_OTP_DIGEST_SECRET"] = (
+                self.worker_otp_digest_secret.get_secret_value()
+            )
+
+        secret_items = list(independent_secrets.items())
+        for index, (name, value) in enumerate(secret_items):
+            for other_name, other_value in secret_items[index + 1 :]:
+                if value == other_value:
+                    raise ValueError(f"{name} must differ from {other_name}")
+
+        if self.worker_otp_delivery_mode == "whatsapp_template":
+            digest = self.worker_otp_digest_secret.get_secret_value()
+            if len(digest.encode("utf-8")) < 32:
+                raise ValueError(
+                    "WORKER_OTP_DIGEST_SECRET must contain at least 32 bytes"
+                )
+            encryption_secret = self.worker_otp_encryption_key.get_secret_value()
+            encryption_key = base64.b64decode(encryption_secret, validate=True)
+            if len(encryption_key) != 32:
+                raise ValueError(
+                    "WORKER_OTP_ENCRYPTION_KEY must decode to exactly 32 bytes"
+                )
+            if (
+                encryption_key
+                in [value.encode("utf-8") for value in independent_secrets.values()]
+                or encryption_secret in independent_secrets.values()
+            ):
+                raise ValueError(
+                    "WORKER_OTP_ENCRYPTION_KEY must differ from all "
+                    "authentication and digest secrets"
+                )
+
+        if len(self.meta_app_secret) < 32:
+            raise ValueError("META_APP_SECRET must contain at least 32 characters")
+        if len(self.whatsapp_verify_token) < 32:
+            raise ValueError(
+                "WHATSAPP_VERIFY_TOKEN must contain at least 32 characters"
+            )
+        if re.fullmatch(r"v[0-9]+\.[0-9]+", self.whatsapp_api_version) is None:
+            raise ValueError(
+                "WHATSAPP_API_VERSION must use the Meta Graph API format vX.Y"
+            )
+        if re.fullmatch(r"[A-Za-z0-9_-]+", self.whatsapp_phone_number_id) is None:
+            raise ValueError("WHATSAPP_PHONE_NUMBER_ID has an invalid format")
+
+        try:
+            database_url = make_url(self.database_url)
+        except (ArgumentError, TypeError, ValueError):
+            raise ValueError("DATABASE_URL is invalid") from None
+        if database_url.drivername != "postgresql+psycopg":
+            raise ValueError(
+                "DATABASE_URL must use the PostgreSQL psycopg driver "
+                "(postgresql+psycopg)"
+            )
+        if not database_url.database or database_url.database == ":memory:":
+            raise ValueError("DATABASE_URL must name a persistent PostgreSQL database")
+
+        if not self.media_storage_dir.is_absolute():
+            raise ValueError(
+                "MEDIA_STORAGE_DIR must be an absolute persistent path in production"
+            )
+
+        invitation_values = (
+            self.worker_invitation_template_name,
+            self.worker_invitation_template_language_code,
+            self.worker_portal_entry_url,
+        )
+        if any(value is not None for value in invitation_values):
+            if not all(value is not None for value in invitation_values):
+                raise ValueError(
+                    "WORKER_INVITATION_TEMPLATE_NAME, "
+                    "WORKER_INVITATION_TEMPLATE_LANGUAGE_CODE, and "
+                    "WORKER_PORTAL_ENTRY_URL must be configured together"
+                )
+            if self.worker_portal_entry_url.scheme != "https":
+                raise ValueError("WORKER_PORTAL_ENTRY_URL must use HTTPS in production")
 
 
 @lru_cache

@@ -546,5 +546,5 @@ def test_admin_login_failures_do_not_touch_worker_otp_rate_limit_buckets(
 
 
 def test_production_requires_a_non_default_rate_limit_secret():
-    with pytest.raises(ValueError, match="explicitly configured"):
+    with pytest.raises(ValueError, match="ADMIN_LOGIN_RATE_LIMIT_SECRET"):
         Settings(_env_file=None, app_env="production")
