@@ -428,7 +428,11 @@ def verify_worker_otp(
             return None
 
         if (
-            challenge.delivery_state is not WorkerOtpDeliveryState.API_ACCEPTED
+            challenge.delivery_state
+            not in {
+                WorkerOtpDeliveryState.API_ACCEPTED,
+                WorkerOtpDeliveryState.DELIVERED,
+            }
             or challenge.expires_at <= verification_time
             or challenge.failed_attempt_count >= challenge.max_attempts
         ):

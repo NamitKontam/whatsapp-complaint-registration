@@ -13,6 +13,7 @@ from app.models.outbound_whatsapp_message import (
     OutboundMessageStatus,
     OutboundWhatsAppMessage,
 )
+from app.models.pending_whatsapp_status import PendingWhatsAppStatus
 from app.models.worker import Worker
 from app.models.worker_otp_challenge import (
     WorkerOtpChallenge,
@@ -25,11 +26,13 @@ from app.services.whatsapp_outbox_service import (
     dispatch_outbound_message,
     enqueue_worker_otp_template_notification,
 )
+from app.services.whatsapp_payload_service import NormalizedStatus
 from app.services.whatsapp_sender_service import (
     WhatsAppRetryableSendError,
     WhatsAppSendError,
     WhatsAppUncertainSendError,
 )
+from app.services.whatsapp_status_service import process_whatsapp_status_callback
 from app.services.worker_otp_encryption import (
     decrypt_worker_otp_delivery_material,
 )
@@ -136,6 +139,37 @@ async def test_worker_otp_dispatch_sends_one_body_parameter_and_persists_accepta
     assert challenge.delivery_ciphertext is None
     assert not hasattr(challenge, "otp_code")
     assert otp_code not in (outbound.body or "")
+
+
+@pytest.mark.anyio
+async def test_early_delivery_callback_reconciles_after_dispatch_persists_id(
+    db_session,
+    monkeypatch,
+):
+    _, challenge, outbound, _ = _issue(db_session, monkeypatch)
+    provider_id = "wamid.otp-delivered-early"
+    callback = NormalizedStatus(
+        status="delivered",
+        whatsapp_message_id=provider_id,
+        recipient_id="12025550123",
+        timestamp=str(datetime.now(UTC).timestamp()),
+    )
+    assert process_whatsapp_status_callback(db_session, callback) is False
+    assert db_session.scalar(select(PendingWhatsAppStatus)) is not None
+    monkeypatch.setattr(
+        whatsapp_outbox_service,
+        "send_whatsapp_template_message",
+        AsyncMock(return_value={"messages": [{"id": provider_id}]}),
+    )
+
+    sent = await dispatch_outbound_message(db_session, outbound.id)
+
+    db_session.refresh(challenge)
+    assert sent is True
+    assert outbound.whatsapp_message_id == provider_id
+    assert outbound.provider_status == "delivered"
+    assert challenge.delivery_state is WorkerOtpDeliveryState.DELIVERED
+    assert db_session.scalar(select(PendingWhatsAppStatus)) is None
 
 
 @pytest.mark.anyio

@@ -28,6 +28,7 @@ class WorkerOtpDeliveryState(str, Enum):
     QUEUED = "QUEUED"
     SENDING = "SENDING"
     API_ACCEPTED = "API_ACCEPTED"
+    DELIVERED = "DELIVERED"
     UNCERTAIN = "UNCERTAIN"
     FAILED = "FAILED"
 

@@ -222,6 +222,45 @@ def test_correct_otp_is_consumed_once_and_wrong_attempt_is_counted(
     assert challenge.failed_attempt_count == 1
 
 
+def test_delivered_otp_can_be_verified(db_session, monkeypatch):
+    monkeypatch.setattr(
+        worker_otp_service,
+        "get_settings",
+        lambda: _settings(),
+    )
+    worker = _create_worker(db_session)
+    _request(db_session)
+    challenge = _latest_challenge(db_session, worker.id)
+    code = _otp_code(challenge)
+    challenge.delivery_state = WorkerOtpDeliveryState.DELIVERED
+    challenge.delivery_ciphertext = None
+    db_session.commit()
+
+    authentication = _verify(db_session, otp_code=code)
+
+    assert authentication is not None
+    assert authentication.worker_id == worker.id
+    db_session.refresh(challenge)
+    assert challenge.consumed_at is not None
+
+
+def test_failed_delivery_cannot_be_verified(db_session, monkeypatch):
+    monkeypatch.setattr(
+        worker_otp_service,
+        "get_settings",
+        lambda: _settings(),
+    )
+    worker = _create_worker(db_session)
+    _request(db_session)
+    challenge = _latest_challenge(db_session, worker.id)
+    code = _otp_code(challenge)
+    challenge.delivery_state = WorkerOtpDeliveryState.FAILED
+    challenge.delivery_ciphertext = None
+    db_session.commit()
+
+    assert _verify(db_session, otp_code=code) is None
+
+
 def test_expired_otp_is_rejected(db_session, monkeypatch):
     monkeypatch.setattr(
         worker_otp_service,

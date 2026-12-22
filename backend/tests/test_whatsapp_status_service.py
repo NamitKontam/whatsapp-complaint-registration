@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_message import ComplaintMessage, MessageType
+from app.models.department import Department
 from app.models.outbound_whatsapp_message import (
     OutboundMessageStatus,
     OutboundMessageType,
@@ -15,6 +16,12 @@ from app.models.outbound_whatsapp_message import (
 )
 from app.models.pending_whatsapp_status import PendingWhatsAppStatus
 from app.models.user import User
+from app.models.worker import Worker
+from app.models.worker_otp_challenge import (
+    WorkerOtpChallenge,
+    WorkerOtpDeliveryState,
+    WorkerOtpPurpose,
+)
 from app.services.whatsapp_outbox_service import dispatch_due_outbound_messages
 from app.services.whatsapp_payload_service import NormalizedStatus
 from app.services.whatsapp_status_service import (
@@ -64,6 +71,66 @@ def create_outbound_message(
     return outbound_message
 
 
+def create_worker_otp_outbound(
+    db_session,
+    *,
+    whatsapp_message_id="wamid.worker-otp-status",
+    delivery_state=WorkerOtpDeliveryState.API_ACCEPTED,
+    invalid_state=None,
+):
+    now = datetime.now(UTC)
+    department = Department(name=f"OTP status {uuid.uuid4()}")
+    db_session.add(department)
+    db_session.flush()
+    worker = Worker(
+        name="OTP status worker",
+        phone_number="+12025550144",
+        department_id=department.id,
+    )
+    db_session.add(worker)
+    db_session.flush()
+
+    created_at = now - timedelta(minutes=10) if invalid_state == "expired" else now
+    expires_at = (
+        now - timedelta(seconds=1)
+        if invalid_state == "expired"
+        else now + timedelta(days=1)
+    )
+    challenge = WorkerOtpChallenge(
+        worker_id=worker.id,
+        purpose=WorkerOtpPurpose.LOGIN,
+        otp_digest="a" * 64,
+        created_at=created_at,
+        expires_at=expires_at,
+        max_attempts=5,
+        delivery_state=delivery_state,
+        superseded_at=now if invalid_state == "superseded" else None,
+        consumed_at=now if invalid_state == "consumed" else None,
+    )
+    db_session.add(challenge)
+    db_session.flush()
+
+    outbound_message = OutboundWhatsAppMessage(
+        worker_otp_challenge_id=challenge.id,
+        recipient=worker.phone_number,
+        body=None,
+        interactive_buttons=None,
+        message_type=OutboundMessageType.TEMPLATE,
+        template_name="worker_login_otp",
+        template_language_code="en_US",
+        status=(
+            OutboundMessageStatus.SENT
+            if whatsapp_message_id is not None
+            else OutboundMessageStatus.UNCERTAIN
+        ),
+        attempts=1,
+        whatsapp_message_id=whatsapp_message_id,
+    )
+    db_session.add(outbound_message)
+    db_session.flush()
+    return worker, challenge, outbound_message
+
+
 def make_status(
     status,
     *,
@@ -79,6 +146,230 @@ def make_status(
         timestamp=timestamp,
         errors=errors,
     )
+
+
+@pytest.mark.parametrize(
+    ("callback_status", "expected_state"),
+    [
+        ("delivered", WorkerOtpDeliveryState.DELIVERED),
+        ("read", WorkerOtpDeliveryState.DELIVERED),
+    ],
+)
+def test_worker_otp_delivery_callbacks_mark_challenge_delivered(
+    db_session,
+    callback_status,
+    expected_state,
+):
+    _, challenge, outbound = create_worker_otp_outbound(db_session)
+    callback = make_status(
+        callback_status,
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+    )
+
+    assert process_whatsapp_status_callback(db_session, callback) is True
+    assert process_whatsapp_status_callback(db_session, callback) is False
+    db_session.refresh(challenge)
+    assert outbound.provider_status == callback_status
+    assert challenge.delivery_state is expected_state
+
+
+def test_worker_otp_duplicate_delivered_callback_is_idempotent(db_session):
+    _, challenge, outbound = create_worker_otp_outbound(db_session)
+    callback = make_status(
+        "delivered",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+    )
+
+    assert process_whatsapp_status_callback(db_session, callback) is True
+    assert process_whatsapp_status_callback(db_session, callback) is False
+    db_session.refresh(challenge)
+    assert challenge.delivery_state is WorkerOtpDeliveryState.DELIVERED
+
+
+def test_worker_otp_failed_callback_marks_challenge_failed(db_session):
+    _, challenge, outbound = create_worker_otp_outbound(db_session)
+    callback = make_status(
+        "failed",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+    )
+
+    assert process_whatsapp_status_callback(db_session, callback) is True
+    assert process_whatsapp_status_callback(db_session, callback) is False
+    db_session.refresh(challenge)
+    assert challenge.delivery_state is WorkerOtpDeliveryState.FAILED
+    assert challenge.superseded_at is None
+
+
+def test_worker_otp_callbacks_preserve_delivery_ordering(db_session):
+    _, challenge, outbound = create_worker_otp_outbound(db_session)
+    sent = make_status(
+        "sent",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+        timestamp="1795694400",
+    )
+    delivered = make_status(
+        "delivered",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+        timestamp="1795694401",
+    )
+    older_sent = make_status(
+        "sent",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+        timestamp="1795694399",
+    )
+
+    assert process_whatsapp_status_callback(db_session, sent) is True
+    assert challenge.delivery_state is WorkerOtpDeliveryState.API_ACCEPTED
+    assert process_whatsapp_status_callback(db_session, delivered) is True
+    assert process_whatsapp_status_callback(db_session, older_sent) is False
+    db_session.refresh(challenge)
+    assert outbound.provider_status == "delivered"
+    assert challenge.delivery_state is WorkerOtpDeliveryState.DELIVERED
+
+
+def test_worker_otp_failed_callback_does_not_overwrite_delivery(db_session):
+    _, challenge, outbound = create_worker_otp_outbound(db_session)
+    delivered = make_status(
+        "delivered",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+        timestamp="1795694400",
+    )
+    failed = make_status(
+        "failed",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+        timestamp="1795694401",
+    )
+
+    assert process_whatsapp_status_callback(db_session, delivered) is True
+    assert process_whatsapp_status_callback(db_session, failed) is False
+    db_session.refresh(challenge)
+    assert outbound.provider_status == "delivered"
+    assert challenge.delivery_state is WorkerOtpDeliveryState.DELIVERED
+
+
+def test_later_worker_otp_delivery_callback_overrides_earlier_failure(
+    db_session,
+):
+    _, challenge, outbound = create_worker_otp_outbound(db_session)
+    failed = make_status(
+        "failed",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+        timestamp="1795694400",
+    )
+    delivered = make_status(
+        "delivered",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+        timestamp="1795694401",
+    )
+
+    assert process_whatsapp_status_callback(db_session, failed) is True
+    assert challenge.delivery_state is WorkerOtpDeliveryState.FAILED
+    assert process_whatsapp_status_callback(db_session, delivered) is True
+    db_session.refresh(challenge)
+    assert outbound.provider_status == "delivered"
+    assert challenge.delivery_state is WorkerOtpDeliveryState.DELIVERED
+
+
+def test_older_worker_otp_delivery_callback_does_not_override_failure(
+    db_session,
+):
+    _, challenge, outbound = create_worker_otp_outbound(db_session)
+    failed = make_status(
+        "failed",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+        timestamp="1795694401",
+    )
+    older_delivered = make_status(
+        "delivered",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+        timestamp="1795694400",
+    )
+
+    assert process_whatsapp_status_callback(db_session, failed) is True
+    assert process_whatsapp_status_callback(db_session, older_delivered) is False
+    db_session.refresh(challenge)
+    assert outbound.provider_status == "failed"
+    assert challenge.delivery_state is WorkerOtpDeliveryState.FAILED
+
+
+def test_pending_worker_otp_status_reconciles_after_provider_id_is_persisted(
+    db_session,
+):
+    _, challenge, outbound = create_worker_otp_outbound(
+        db_session,
+        whatsapp_message_id=None,
+    )
+    callback = make_status(
+        "delivered",
+        whatsapp_message_id="wamid.worker-otp-early",
+        recipient_id="12025550144",
+    )
+
+    assert process_whatsapp_status_callback(db_session, callback) is False
+    outbound.whatsapp_message_id = callback.whatsapp_message_id
+    outbound.status = OutboundMessageStatus.SENT
+    db_session.commit()
+
+    assert (
+        reconcile_pending_whatsapp_statuses(
+            db_session,
+            callback.whatsapp_message_id,
+        )
+        == 1
+    )
+    db_session.refresh(challenge)
+    assert outbound.provider_status == "delivered"
+    assert challenge.delivery_state is WorkerOtpDeliveryState.DELIVERED
+
+
+def test_mismatched_worker_otp_recipient_cannot_update_challenge(db_session):
+    _, challenge, outbound = create_worker_otp_outbound(db_session)
+    callback = make_status(
+        "delivered",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550145",
+    )
+
+    assert process_whatsapp_status_callback(db_session, callback) is False
+    db_session.refresh(challenge)
+    assert outbound.provider_status is None
+    assert challenge.delivery_state is WorkerOtpDeliveryState.API_ACCEPTED
+
+
+@pytest.mark.parametrize("invalid_state", ["expired", "superseded", "consumed"])
+def test_callback_does_not_reactivate_invalid_worker_otp_challenge(
+    db_session,
+    invalid_state,
+):
+    _, challenge, outbound = create_worker_otp_outbound(
+        db_session,
+        invalid_state=invalid_state,
+    )
+    callback = make_status(
+        "delivered",
+        whatsapp_message_id=outbound.whatsapp_message_id,
+        recipient_id="12025550144",
+    )
+
+    assert process_whatsapp_status_callback(db_session, callback) is True
+    db_session.refresh(challenge)
+    assert challenge.delivery_state is WorkerOtpDeliveryState.API_ACCEPTED
+    if invalid_state == "expired":
+        assert challenge.expires_at <= datetime.now(UTC)
+    else:
+        assert getattr(challenge, f"{invalid_state}_at") is not None
 
 
 def test_status_callback_updates_matching_outbox_and_is_idempotent(db_session):
