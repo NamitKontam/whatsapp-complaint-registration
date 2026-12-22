@@ -25,6 +25,12 @@ from app.models.worker_assignment import (
     WorkerAssignment,
     WorkerAssignmentStatus,
 )
+from app.models.worker_otp_challenge import (
+    WorkerOtpChallenge,
+    WorkerOtpDeliveryState,
+    WorkerOtpPurpose,
+)
+from app.models.worker_otp_rate_limit import WorkerOtpRateLimitBucket
 
 __all__ = [
     "Admin",
@@ -49,4 +55,8 @@ __all__ = [
     "Worker",
     "WorkerAssignment",
     "WorkerAssignmentStatus",
+    "WorkerOtpChallenge",
+    "WorkerOtpDeliveryState",
+    "WorkerOtpPurpose",
+    "WorkerOtpRateLimitBucket",
 ]

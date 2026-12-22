@@ -1,7 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,6 +20,53 @@ class Settings(BaseSettings):
         default=30,
         gt=0,
         le=1440,
+    )
+
+    # Worker OTP authentication
+    worker_otp_expiry_seconds: int = Field(
+        default=300,
+        gt=0,
+        le=3600,
+    )
+    worker_otp_max_attempts: int = Field(
+        default=5,
+        gt=0,
+        le=20,
+    )
+    worker_otp_resend_cooldown_seconds: int = Field(
+        default=60,
+        gt=0,
+        le=86400,
+    )
+    worker_otp_digest_secret: SecretStr | None = None
+    worker_otp_delivery_mode: Literal[
+        "disabled",
+        "development_console",
+    ] = "disabled"
+    worker_otp_rate_limit_window_seconds: int = Field(
+        default=900,
+        gt=0,
+        le=86400,
+    )
+    worker_otp_request_phone_limit: int = Field(
+        default=5,
+        gt=0,
+        le=1000,
+    )
+    worker_otp_request_ip_limit: int = Field(
+        default=30,
+        gt=0,
+        le=10000,
+    )
+    worker_otp_verify_phone_limit: int = Field(
+        default=10,
+        gt=0,
+        le=1000,
+    )
+    worker_otp_verify_ip_limit: int = Field(
+        default=60,
+        gt=0,
+        le=10000,
     )
 
     # Database configuration
@@ -109,6 +157,36 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def validate_worker_otp_settings(self):
+        digest_secret = self.worker_otp_digest_secret
+        if digest_secret is not None and len(
+            digest_secret.get_secret_value().encode("utf-8")
+        ) < 32:
+            raise ValueError(
+                "WORKER_OTP_DIGEST_SECRET must contain at least 32 bytes"
+            )
+
+        if (
+            self.worker_otp_resend_cooldown_seconds
+            >= self.worker_otp_expiry_seconds
+        ):
+            raise ValueError(
+                "Worker OTP resend cooldown must be shorter than its expiry"
+            )
+
+        if self.worker_otp_delivery_mode == "development_console":
+            if self.app_env.casefold() != "development":
+                raise ValueError(
+                    "Development console OTP delivery requires APP_ENV=development"
+                )
+            if digest_secret is None:
+                raise ValueError(
+                    "WORKER_OTP_DIGEST_SECRET is required for Worker OTP"
+                )
+
+        return self
 
 
 @lru_cache
