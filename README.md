@@ -66,6 +66,24 @@ limiting. A malformed forwarded chain, invalid/missing socket IP, or a chain
 containing only trusted addresses is rejected with HTTP 400 before
 authentication. Forwarding headers from untrusted peers are ignored.
 
+## Health probes and pending status retention
+
+- `GET /health/live` reports that the process is running and does not query the
+  database.
+- `GET /health/ready` checks database connectivity only. It does not report
+  inbox or outbox worker health; the application does not currently have
+  reliable per-instance worker heartbeats.
+- Pending WhatsApp status cleanup runs in the FastAPI lifespan and is configured
+  by `PENDING_WHATSAPP_STATUS_RETENTION_DAYS`,
+  `PENDING_WHATSAPP_STATUS_CLEANUP_INTERVAL_SECONDS`, and
+  `PENDING_WHATSAPP_STATUS_CLEANUP_BATCH_SIZE`.
+- Cleanup deletes only old callbacks whose provider message ID is already
+  assigned to an outbound message for a different recipient. Callbacks with an
+  unknown provider ID, or a matching recipient, are retained because they may
+  still be reconciled. This is intentionally conservative: unmatched callbacks
+  can remain indefinitely because age alone cannot establish that they are safe
+  to delete.
+
 ## Development Principles
 
 - Incremental implementation.

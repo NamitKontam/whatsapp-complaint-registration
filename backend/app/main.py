@@ -22,6 +22,7 @@ from app.api.routes.admin_workers import router as admin_workers_router
 from app.api.routes.department_management import (
     router as department_management_router,
 )
+from app.api.routes.health import router as health_router
 from app.api.routes.webhooks import (
     development_router as development_webhook_router,
 )
@@ -31,6 +32,9 @@ from app.api.routes.worker_assignments import (
 )
 from app.api.routes.worker_auth import router as worker_auth_router
 from app.core.config import get_settings
+from app.services.pending_whatsapp_status_cleanup_worker import (
+    run_pending_whatsapp_status_cleanup_worker,
+)
 from app.services.whatsapp_inbox_worker import run_inbound_inbox_worker
 from app.services.whatsapp_outbox_worker import run_outbox_retry_worker
 
@@ -43,6 +47,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     workers = [
         asyncio.create_task(run_outbox_retry_worker()),
         asyncio.create_task(run_inbound_inbox_worker()),
+        asyncio.create_task(run_pending_whatsapp_status_cleanup_worker()),
     ]
     try:
         yield
@@ -72,6 +77,7 @@ app.add_exception_handler(
     RequestValidationError,
     admin_auth_validation_exception_handler,
 )
+app.include_router(health_router)
 
 
 def register_webhook_routes(target_app: FastAPI, app_env: str) -> None:

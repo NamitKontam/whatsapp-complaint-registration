@@ -209,6 +209,21 @@ class Settings(BaseSettings):
         gt=0,
         le=86400,
     )
+    pending_whatsapp_status_retention_days: int = Field(
+        default=30,
+        gt=0,
+        le=3650,
+    )
+    pending_whatsapp_status_cleanup_interval_seconds: int = Field(
+        default=3600,
+        gt=0,
+        le=86400,
+    )
+    pending_whatsapp_status_cleanup_batch_size: int = Field(
+        default=100,
+        gt=0,
+        le=5000,
+    )
 
     model_config = SettingsConfigDict(
         env_file=".env",

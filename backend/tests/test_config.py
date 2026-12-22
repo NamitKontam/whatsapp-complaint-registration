@@ -223,6 +223,22 @@ def test_prod_environment_alias_uses_production_validation():
     assert settings.app_env == "prod"
 
 
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("pending_whatsapp_status_retention_days", 0),
+        ("pending_whatsapp_status_retention_days", 3651),
+        ("pending_whatsapp_status_cleanup_interval_seconds", 0),
+        ("pending_whatsapp_status_cleanup_interval_seconds", 86401),
+        ("pending_whatsapp_status_cleanup_batch_size", 0),
+        ("pending_whatsapp_status_cleanup_batch_size", 5001),
+    ],
+)
+def test_pending_status_retention_configuration_ranges(setting, value):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **{setting: value})
+
+
 def test_invitation_configuration_is_optional_but_must_be_complete():
     assert _production_settings().worker_invitation_template_name is None
 

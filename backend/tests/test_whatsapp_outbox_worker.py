@@ -63,6 +63,8 @@ async def test_lifespan_cancels_outbox_worker_on_shutdown(monkeypatch):
     stopped = asyncio.Event()
     inbox_started = asyncio.Event()
     inbox_stopped = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleanup_stopped = asyncio.Event()
 
     async def worker():
         started.set()
@@ -80,12 +82,27 @@ async def test_lifespan_cancels_outbox_worker_on_shutdown(monkeypatch):
             inbox_stopped.set()
             raise
 
+    async def cleanup_worker():
+        cleanup_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleanup_stopped.set()
+            raise
+
     monkeypatch.setattr(main, "run_outbox_retry_worker", worker)
     monkeypatch.setattr(main, "run_inbound_inbox_worker", inbox_worker)
+    monkeypatch.setattr(
+        main,
+        "run_pending_whatsapp_status_cleanup_worker",
+        cleanup_worker,
+    )
 
     async with main.lifespan(FastAPI()):
         await started.wait()
         await inbox_started.wait()
+        await cleanup_started.wait()
 
     assert stopped.is_set()
     assert inbox_stopped.is_set()
+    assert cleanup_stopped.is_set()
