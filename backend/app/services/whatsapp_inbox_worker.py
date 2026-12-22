@@ -3,7 +3,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, delete, exists, func, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
@@ -13,7 +13,6 @@ from app.models.inbound_whatsapp_event import (
     InboundEventType,
     InboundWhatsAppEvent,
 )
-from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.schemas.whatsapp_message import IncomingWhatsAppMessage
 from app.services.complaint_processing_service import process_incoming_message
 from app.services.whatsapp_inbox_service import (
@@ -25,6 +24,10 @@ from app.services.whatsapp_payload_service import NormalizedStatus
 from app.services.whatsapp_status_service import process_whatsapp_status_callback
 
 logger = logging.getLogger(__name__)
+
+
+class MissingInboundEventPayloadError(RuntimeError):
+    pass
 
 
 def _current_utc_time(db: Session, value: datetime | None = None) -> datetime:
@@ -175,13 +178,30 @@ def _record_failure(
     now: datetime,
 ) -> None:
     settings = get_settings()
-    retryable = not isinstance(error, WhatsAppMediaDownloadError) or error.retryable
+    retryable = not isinstance(error, MissingInboundEventPayloadError) and (
+        not isinstance(error, WhatsAppMediaDownloadError) or error.retryable
+    )
     terminal = attempt_count >= settings.whatsapp_inbox_max_attempts or not retryable
     available_at = (
         now
         if terminal
         else now + timedelta(seconds=_retry_delay_seconds(attempt_count))
     )
+    failure_values = {
+        "status": (
+            InboundEventStatus.FAILED
+            if terminal
+            else InboundEventStatus.RETRY_SCHEDULED
+        ),
+        "available_at": available_at,
+        "lease_expires_at": None,
+        "claimed_by": None,
+        "last_error": type(error).__name__,
+        "updated_at": now,
+    }
+    if isinstance(error, MissingInboundEventPayloadError):
+        failure_values["event_payload"] = {}
+
     db.execute(
         update(InboundWhatsAppEvent)
         .where(
@@ -190,18 +210,7 @@ def _record_failure(
             InboundWhatsAppEvent.claimed_by == worker_id,
             InboundWhatsAppEvent.lease_expires_at > now,
         )
-        .values(
-            status=(
-                InboundEventStatus.FAILED
-                if terminal
-                else InboundEventStatus.RETRY_SCHEDULED
-            ),
-            available_at=available_at,
-            lease_expires_at=None,
-            claimed_by=None,
-            last_error=type(error).__name__,
-            updated_at=now,
-        )
+        .values(**failure_values)
     )
     db.commit()
 
@@ -294,6 +303,11 @@ async def process_one_inbound_event(
     )
 
     try:
+        if event_payload is None:
+            raise MissingInboundEventPayloadError(
+                "Claimed inbound event has no payload"
+            )
+
         if event_type == InboundEventType.MESSAGE:
             message = IncomingWhatsAppMessage.model_validate(event_payload)
             await process_incoming_message(
@@ -401,32 +415,3 @@ async def run_inbound_inbox_worker() -> None:
 
         if not processed:
             await asyncio.sleep(settings.whatsapp_inbox_poll_interval_seconds)
-
-
-def cleanup_old_processed_events(
-    db: Session,
-    *,
-    retention_days: int = 7,
-    now: datetime | None = None,
-) -> int:
-    """Delete old events unless an outbox row still references the event.
-
-    Referenced events are retained so outbound-message foreign keys and audit
-    history remain valid.
-    """
-    cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
-    referenced_by_outbox = exists(
-        select(1)
-        .select_from(OutboundWhatsAppMessage)
-        .where(
-            OutboundWhatsAppMessage.inbound_event_id == InboundWhatsAppEvent.id
-        )
-    )
-    result = db.execute(
-        delete(InboundWhatsAppEvent).where(
-            InboundWhatsAppEvent.status == InboundEventStatus.COMPLETED,
-            InboundWhatsAppEvent.processed_at < cutoff,
-            ~referenced_by_outbox,
-        )
-    )
-    return result.rowcount or 0

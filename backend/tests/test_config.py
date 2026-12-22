@@ -254,6 +254,30 @@ def test_pending_status_retention_configuration_ranges(setting, value):
         Settings(_env_file=None, **{setting: value})
 
 
+def test_inbox_payload_cleanup_defaults_to_disabled():
+    settings = Settings(_env_file=None)
+
+    assert settings.whatsapp_inbox_completed_payload_retention_days is None
+    assert settings.whatsapp_inbox_cleanup_batch_size == 100
+    assert settings.whatsapp_inbox_cleanup_interval_seconds == 3600
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("whatsapp_inbox_completed_payload_retention_days", 0),
+        ("whatsapp_inbox_completed_payload_retention_days", -1),
+        ("whatsapp_inbox_cleanup_batch_size", 0),
+        ("whatsapp_inbox_cleanup_batch_size", 5001),
+        ("whatsapp_inbox_cleanup_interval_seconds", 0),
+        ("whatsapp_inbox_cleanup_interval_seconds", 86401),
+    ],
+)
+def test_inbox_payload_cleanup_configuration_ranges(setting, value):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **{setting: value})
+
+
 def test_invitation_configuration_is_optional_but_must_be_complete():
     assert _production_settings().worker_invitation_template_name is None
 

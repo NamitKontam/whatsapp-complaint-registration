@@ -5,6 +5,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    CheckConstraint,
     DateTime,
     Index,
     Integer,
@@ -37,6 +38,10 @@ class InboundEventStatus(str, Enum):
 class InboundWhatsAppEvent(Base):
     __tablename__ = "inbound_whatsapp_events"
     __table_args__ = (
+        CheckConstraint(
+            "status = 'COMPLETED' OR event_payload IS NOT NULL",
+            name="ck_inbound_whatsapp_events_payload_for_uncompleted",
+        ),
         UniqueConstraint(
             "event_key",
             name="uq_inbound_whatsapp_events_event_key",
@@ -56,6 +61,12 @@ class InboundWhatsAppEvent(Base):
             "ix_inbound_whatsapp_events_status_lease",
             "status",
             "lease_expires_at",
+        ),
+        Index(
+            "ix_inbound_whatsapp_events_completed_processed_at_id",
+            "processed_at",
+            "id",
+            postgresql_where=text("status = 'COMPLETED' AND processed_at IS NOT NULL"),
         ),
     )
 
@@ -96,9 +107,9 @@ class InboundWhatsAppEvent(Base):
         nullable=True,
     )
 
-    event_payload: Mapped[dict[str, Any]] = mapped_column(
-        JSON,
-        nullable=False,
+    event_payload: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True),
+        nullable=True,
     )
 
     attempt_count: Mapped[int] = mapped_column(

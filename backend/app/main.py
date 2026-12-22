@@ -35,6 +35,9 @@ from app.core.config import get_settings
 from app.services.pending_whatsapp_status_cleanup_worker import (
     run_pending_whatsapp_status_cleanup_worker,
 )
+from app.services.whatsapp_inbox_cleanup_worker import (
+    run_inbound_inbox_payload_cleanup_worker,
+)
 from app.services.whatsapp_inbox_worker import run_inbound_inbox_worker
 from app.services.whatsapp_outbox_worker import run_outbox_retry_worker
 
@@ -43,12 +46,15 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    get_settings().validate_production_settings()
+    settings = get_settings()
+    settings.validate_production_settings()
     workers = [
         asyncio.create_task(run_outbox_retry_worker()),
         asyncio.create_task(run_inbound_inbox_worker()),
         asyncio.create_task(run_pending_whatsapp_status_cleanup_worker()),
     ]
+    if settings.whatsapp_inbox_completed_payload_retention_days is not None:
+        workers.append(asyncio.create_task(run_inbound_inbox_payload_cleanup_worker()))
     try:
         yield
     finally:
