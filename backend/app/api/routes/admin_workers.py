@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import get_current_admin
 from app.db.session import get_db
 from app.models.admin import Admin
+from app.schemas.department_management import DepartmentListResponse
 from app.schemas.worker_management import (
     WorkerCreateRequest,
     WorkerListResponse,
@@ -16,6 +17,7 @@ from app.schemas.worker_management import (
 from app.services.worker_management_service import (
     create_worker,
     get_worker,
+    list_worker_departments,
     list_workers,
     update_worker,
     update_worker_status,
@@ -55,6 +57,21 @@ def read_workers(
         department_id=department_id,
         is_active=is_active,
         search=search,
+    )
+
+
+@router.get("/departments", response_model=DepartmentListResponse)
+def read_worker_departments(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    current_admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> DepartmentListResponse:
+    return list_worker_departments(
+        db,
+        admin=current_admin,
+        page=page,
+        page_size=page_size,
     )
 
 

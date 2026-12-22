@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   addDepartmentMember,
   assignComplaint,
+  assignWorkerToComplaint,
   classifyComplaint,
   createComplaintCategory,
   createDepartment,
@@ -16,10 +17,15 @@ import {
   fetchAdminAccounts,
   fetchAdminActivity,
   fetchAllActiveDepartments,
+  fetchAllWorkerDepartments,
+  fetchWorkerDepartments,
+  fetchWorkers,
+  createWorker,
   fetchComplaintCategories,
   fetchComplaints,
   fetchComplaintMedia,
   fetchComplaintStatusHistory,
+  fetchComplaintWorkerAssignments,
   fetchDepartmentCategories,
   fetchDepartmentMembers,
   fetchDepartments,
@@ -28,6 +34,8 @@ import {
   updateComplaintCategory,
   updateDepartment,
   updateDepartmentMember,
+  updateWorker,
+  updateWorkerStatus,
   updateAdminActivation,
   updateAdminProfile,
   updateAdminRole,
@@ -171,6 +179,139 @@ test("department and category API helpers use the authenticated admin client", a
       assert.deepEqual(JSON.parse(requestOptions.body), call.body);
     }
   }
+});
+
+test(
+  "Worker management and assignment API helpers use exact backend contracts",
+  async () => {
+    const calls = [
+      {
+        invoke: () =>
+          fetchWorkers("admin-token", {
+            page: 2,
+            pageSize: 25,
+            search: "Alex",
+            departmentId: "department-1",
+            isActive: true,
+          }),
+        path: "/api/admin/workers?page=2&page_size=25&search=Alex&department_id=department-1&is_active=true",
+        method: "GET",
+      },
+      {
+        invoke: () =>
+          fetchWorkerDepartments("admin-token", {
+            page: 3,
+            pageSize: 100,
+          }),
+        path: "/api/admin/workers/departments?page=3&page_size=100",
+        method: "GET",
+      },
+      {
+        invoke: () =>
+          createWorker("admin-token", {
+            name: "Alex",
+            phone_number: "+12025550123",
+            department_id: "department-1",
+            whatsapp_notification_consent: false,
+          }),
+        path: "/api/admin/workers",
+        method: "POST",
+        body: {
+          name: "Alex",
+          phone_number: "+12025550123",
+          department_id: "department-1",
+          whatsapp_notification_consent: false,
+        },
+      },
+      {
+        invoke: () =>
+          updateWorker("admin-token", "worker-1", {
+            phone_number: "+12025550124",
+          }),
+        path: "/api/admin/workers/worker-1",
+        method: "PATCH",
+        body: { phone_number: "+12025550124" },
+      },
+      {
+        invoke: () => updateWorkerStatus("admin-token", "worker-1", false),
+        path: "/api/admin/workers/worker-1/status",
+        method: "PATCH",
+        body: { is_active: false },
+      },
+      {
+        invoke: () =>
+          fetchComplaintWorkerAssignments("admin-token", "complaint-1"),
+        path: "/api/admin/complaints/complaint-1/worker-assignments",
+        method: "GET",
+      },
+      {
+        invoke: () =>
+          assignWorkerToComplaint(
+            "admin-token",
+            "complaint-1",
+            "worker-1"
+          ),
+        path: "/api/admin/complaints/complaint-1/worker-assignments",
+        method: "POST",
+        body: { worker_id: "worker-1" },
+      },
+    ];
+
+    for (const call of calls) {
+      let requestUrl;
+      let requestOptions;
+      await withMockedFetch(
+        async (url, options) => {
+          requestUrl = url;
+          requestOptions = options;
+          return jsonResponse(200, {});
+        },
+        async () => call.invoke()
+      );
+
+      assert.equal(requestUrl, call.path);
+      assert.equal(requestOptions.method || "GET", call.method);
+      assert.equal(
+        requestOptions.headers.Authorization,
+        "Bearer admin-token"
+      );
+      if (call.body) {
+        assert.deepEqual(JSON.parse(requestOptions.body), call.body);
+      }
+    }
+  }
+);
+
+test("Worker department helper fetches every scoped page", async () => {
+  const requests = [];
+  await withMockedFetch(
+    async (url) => {
+      const request = new URL(url, "http://localhost");
+      requests.push(request);
+      const page = Number(request.searchParams.get("page"));
+      return jsonResponse(200, {
+        items: [{ id: `department-${page}` }],
+        total: 101,
+        page,
+        page_size: 100,
+      });
+    },
+    async () => {
+      assert.deepEqual(await fetchAllWorkerDepartments("admin-token"), [
+        { id: "department-1" },
+        { id: "department-2" },
+      ]);
+    }
+  );
+
+  assert.equal(requests.length, 2);
+  assert.ok(
+    requests.every(
+      (request) =>
+        request.pathname === "/api/admin/workers/departments" &&
+        request.searchParams.get("page_size") === "100"
+    )
+  );
 });
 
 test("department management pagination helpers fetch all pages", async () => {

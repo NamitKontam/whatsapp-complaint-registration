@@ -116,9 +116,107 @@ def _invitation_settings():
 
 
 def test_worker_endpoints_require_authentication(worker_management_client):
-    response = worker_management_client.get("/api/admin/workers")
+    workers_response = worker_management_client.get("/api/admin/workers")
+    departments_response = worker_management_client.get(
+        "/api/admin/workers/departments"
+    )
 
-    assert response.status_code == 401
+    assert workers_response.status_code == 401
+    assert departments_response.status_code == 401
+
+
+def test_worker_department_options_are_limited_to_active_admin_memberships(
+    worker_management_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    authorized_department = _create_department(db_session)
+    inactive_department = _create_department(db_session, is_active=False)
+    inactive_membership_department = _create_department(db_session)
+    other_department = _create_department(db_session)
+    _add_membership(db_session, admin, authorized_department)
+    _add_membership(db_session, admin, inactive_department)
+    _add_membership(
+        db_session,
+        admin,
+        inactive_membership_department,
+        is_active=False,
+    )
+
+    response = worker_management_client.get(
+        "/api/admin/workers/departments",
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert [item["id"] for item in response.json()["items"]] == [
+        str(authorized_department.id)
+    ]
+    assert str(inactive_department.id) not in response.text
+    assert str(inactive_membership_department.id) not in response.text
+    assert str(other_department.id) not in response.text
+
+
+def test_worker_department_options_include_multiple_active_memberships_only(
+    worker_management_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    first_department = _create_department(db_session)
+    second_department = _create_department(db_session)
+    inactive_membership_department = _create_department(db_session)
+    inactive_department = _create_department(db_session, is_active=False)
+    other_department = _create_department(db_session)
+    _add_membership(db_session, admin, first_department)
+    _add_membership(db_session, admin, second_department)
+    _add_membership(
+        db_session,
+        admin,
+        inactive_membership_department,
+        is_active=False,
+    )
+    _add_membership(db_session, admin, inactive_department)
+
+    response = worker_management_client.get(
+        "/api/admin/workers/departments",
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 2
+    assert {item["id"] for item in response.json()["items"]} == {
+        str(first_department.id),
+        str(second_department.id),
+    }
+    assert str(inactive_membership_department.id) not in response.text
+    assert str(inactive_department.id) not in response.text
+    assert str(other_department.id) not in response.text
+
+
+def test_superadmin_worker_department_options_include_all_active_departments(
+    worker_management_client,
+    db_session,
+):
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    first_department = _create_department(db_session)
+    second_department = _create_department(db_session)
+    inactive_department = _create_department(db_session, is_active=False)
+
+    response = worker_management_client.get(
+        "/api/admin/workers/departments?page=1&page_size=100",
+        headers=_auth_headers(superadmin),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 2
+    assert response.json()["page"] == 1
+    assert response.json()["page_size"] == 100
+    assert {item["id"] for item in response.json()["items"]} == {
+        str(first_department.id),
+        str(second_department.id),
+    }
+    assert str(inactive_department.id) not in response.text
 
 
 def test_superadmin_worker_lifecycle(worker_management_client, db_session):

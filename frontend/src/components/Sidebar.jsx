@@ -16,6 +16,7 @@ import { getAdminRoleLabel } from "../utils/adminRoleLabel";
 const NAV_ICONS = {
   dashboard: LayoutDashboard,
   complaints: FileText,
+  "worker-management": UsersRound,
   "admin-management": UsersRound,
   "admin-activity": History,
   "department-management": Building2,

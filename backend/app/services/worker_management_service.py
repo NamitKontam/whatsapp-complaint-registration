@@ -12,6 +12,10 @@ from app.models.admin import Admin
 from app.models.department import Department
 from app.models.worker import Worker
 from app.models.worker_assignment import WorkerAssignment
+from app.schemas.department_management import (
+    DepartmentListResponse,
+    DepartmentResponse,
+)
 from app.schemas.worker_management import (
     WorkerCreateRequest,
     WorkerListResponse,
@@ -281,6 +285,32 @@ def list_workers(
     ).all()
     return WorkerListResponse(
         items=[_worker_response(worker) for worker in rows],
+        total=int(total),
+        page=page,
+        page_size=page_size,
+    )
+
+
+def list_worker_departments(
+    db: Session,
+    *,
+    admin: Admin,
+    page: int,
+    page_size: int,
+) -> DepartmentListResponse:
+    scope = get_complaint_access_scope(db, admin)
+    query = select(Department).where(Department.is_active.is_(True))
+    if not scope.is_super_admin:
+        query = query.where(Department.id.in_(scope.department_ids))
+
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    departments = db.scalars(
+        query.order_by(Department.name.asc(), Department.id.asc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return DepartmentListResponse(
+        items=[DepartmentResponse.model_validate(row) for row in departments],
         total=int(total),
         page=page,
         page_size=page_size,

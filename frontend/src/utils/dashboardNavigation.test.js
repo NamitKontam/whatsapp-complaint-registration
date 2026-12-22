@@ -9,13 +9,14 @@ import {
 test("navigation exposes management items only to exact SUPER_ADMIN role", () => {
   assert.deepEqual(
     getNavigationItems("ADMIN").map(({ id }) => id),
-    ["dashboard", "complaints", "my-account"]
+    ["dashboard", "complaints", "worker-management", "my-account"]
   );
   assert.deepEqual(
     getNavigationItems("SUPER_ADMIN").map(({ id }) => id),
     [
       "dashboard",
       "complaints",
+      "worker-management",
       "my-account",
       "admin-management",
       "admin-activity",
@@ -24,7 +25,7 @@ test("navigation exposes management items only to exact SUPER_ADMIN role", () =>
   );
   assert.deepEqual(
     getNavigationItems("SUPERADMIN").map(({ id }) => id),
-    ["dashboard", "complaints", "my-account"]
+    ["dashboard", "complaints", "worker-management", "my-account"]
   );
 });
 
@@ -38,6 +39,10 @@ test("dashboard view selection preserves complaint detail priority", () => {
     "department-management"
   );
   assert.equal(resolveDashboardView("my-account", null), "my-account");
+  assert.equal(
+    getDashboardPageTitle("worker-management"),
+    "Worker Management"
+  );
   assert.equal(resolveDashboardView("admin-activity", "complaint-1"), "complaint-detail");
   assert.equal(getDashboardPageTitle("admin-management"), "Admin Management");
   assert.equal(getDashboardPageTitle("admin-activity"), "Activity Log");

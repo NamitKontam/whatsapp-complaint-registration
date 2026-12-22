@@ -462,3 +462,93 @@ export function updateComplaintStatus(token, complaintId, status) {
     body: JSON.stringify({ status }),
   });
 }
+
+export function fetchWorkers(
+  token,
+  { page = 1, pageSize = 20, search, departmentId, isActive } = {}
+) {
+  return apiRequest(
+    buildAdminResourceUrl(["workers"], {
+      page,
+      page_size: pageSize,
+      search,
+      department_id: departmentId,
+      is_active: isActive,
+    }),
+    token
+  );
+}
+
+export function fetchWorkerDepartments(
+  token,
+  { page = 1, pageSize = 100 } = {}
+) {
+  return apiRequest(
+    buildAdminResourceUrl(["workers", "departments"], {
+      page,
+      page_size: pageSize,
+    }),
+    token
+  );
+}
+
+export function fetchAllWorkerDepartments(token) {
+  return fetchAllPages((page) =>
+    fetchWorkerDepartments(token, { page, pageSize: 100 })
+  );
+}
+
+export function createWorker(token, worker) {
+  return apiRequest(buildAdminResourceUrl(["workers"]), token, {
+    method: "POST",
+    body: JSON.stringify(worker),
+  });
+}
+
+export function updateWorker(token, workerId, updates) {
+  return apiRequest(
+    buildAdminResourceUrl(["workers", workerId]),
+    token,
+    {
+      method: "PATCH",
+      body: JSON.stringify(updates),
+    }
+  );
+}
+
+export function updateWorkerStatus(token, workerId, isActive) {
+  return apiRequest(
+    buildAdminResourceUrl(["workers", workerId, "status"]),
+    token,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ is_active: isActive }),
+    }
+  );
+}
+
+export function fetchComplaintWorkerAssignments(token, complaintId) {
+  return apiRequest(
+    buildAdminResourceUrl([
+      "complaints",
+      complaintId,
+      "worker-assignments",
+    ]),
+    token
+  );
+}
+
+export function assignWorkerToComplaint(token, complaintId, workerId) {
+  return apiRequest(
+    buildAdminResourceUrl([
+      "complaints",
+      complaintId,
+      "worker-assignments",
+    ]),
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify({ worker_id: workerId }),
+    }
+  );
+}

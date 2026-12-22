@@ -9,6 +9,7 @@ import {
 import { useAuth } from "../context/AuthContext";
 import ComplaintMediaPreview from "../components/ComplaintMediaPreview";
 import ComplaintAudioPlayer from "../components/ComplaintAudioPlayer";
+import ComplaintWorkerAssignmentPanel from "../components/ComplaintWorkerAssignmentPanel";
 import ComplaintStatusBadge from "../components/ComplaintStatusBadge";
 import {
   fetchComplaintDetail,
@@ -408,6 +409,11 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
       </div>
 
       <ComplaintRoutingInformation complaint={detail} />
+
+      <ComplaintWorkerAssignmentPanel
+        key={complaintId}
+        complaint={{ ...detail, id: complaintId }}
+      />
 
       <ComplaintStatusHistorySection
         items={statusHistory}

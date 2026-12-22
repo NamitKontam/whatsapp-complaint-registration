@@ -10,6 +10,7 @@ import AdminManagementPage from "./AdminManagementPage";
 import AdminActivityLogPage from "./AdminActivityLogPage";
 import DepartmentManagementPage from "./DepartmentManagementPage";
 import MyAccountPage from "./MyAccountPage";
+import WorkerManagementPage from "./WorkerManagementPage";
 import { useAuth } from "../context/AuthContext";
 import { fetchDashboardSummary } from "../services/adminApi";
 import { getAdminRoleLabel } from "../utils/adminRoleLabel";
@@ -160,6 +161,8 @@ export default function DashboardPage() {
             <AdminActivityLogPage />
           ) : currentView === "department-management" ? (
             <DepartmentManagementPage />
+          ) : currentView === "worker-management" ? (
+            <WorkerManagementPage />
           ) : currentView === "my-account" ? (
             <MyAccountPage />
           ) : (
