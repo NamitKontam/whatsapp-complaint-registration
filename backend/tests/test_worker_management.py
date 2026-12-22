@@ -11,7 +11,11 @@ from app.main import app
 from app.models.admin import Admin, AdminRole
 from app.models.department import Department
 from app.models.department_membership import DepartmentMembership
+from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.worker import Worker
+from app.models.worker_invitation import WorkerInvitation
+from app.schemas.worker_management import WorkerCreateRequest
+from app.services import worker_management_service
 
 
 @pytest.fixture
@@ -103,6 +107,14 @@ def _worker_payload(department, *, name="Example Worker", phone_number=None):
     }
 
 
+def _invitation_settings():
+    return SimpleNamespace(
+        worker_invitation_template_name="worker_invitation",
+        worker_invitation_template_language_code="en_US",
+        worker_portal_entry_url="https://portal.example.test/worker/login",
+    )
+
+
 def test_worker_endpoints_require_authentication(worker_management_client):
     response = worker_management_client.get("/api/admin/workers")
 
@@ -177,6 +189,232 @@ def test_superadmin_worker_lifecycle(worker_management_client, db_session):
     assert activated.json()["is_active"] is True
 
 
+def test_worker_creation_without_consent_does_not_enqueue_invitation(
+    worker_management_client,
+    db_session,
+):
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+
+    response = worker_management_client.post(
+        "/api/admin/workers",
+        json=_worker_payload(department),
+        headers=_auth_headers(superadmin),
+    )
+
+    assert response.status_code == 201
+    assert response.json()["whatsapp_notification_consent"] is False
+    assert response.json()["whatsapp_notification_consent_at"] is None
+    assert db_session.query(WorkerInvitation).count() == 0
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter(OutboundWhatsAppMessage.worker_invitation_id.is_not(None))
+        .count()
+        == 0
+    )
+
+
+def test_worker_creation_with_consent_enqueues_one_invitation(
+    worker_management_client,
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker_management_service,
+        "get_settings",
+        _invitation_settings,
+    )
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    payload = _worker_payload(
+        department,
+        phone_number="+12025550129",
+    )
+    payload["whatsapp_notification_consent"] = True
+    payload["whatsapp_notification_consent_source"] = "IN_PERSON"
+
+    created = worker_management_client.post(
+        "/api/admin/workers",
+        json=payload,
+        headers=_auth_headers(superadmin),
+    )
+    duplicate = worker_management_client.post(
+        "/api/admin/workers",
+        json=payload,
+        headers=_auth_headers(superadmin),
+    )
+
+    assert created.status_code == 201
+    assert duplicate.status_code == 409
+    worker_data = created.json()
+    assert worker_data["whatsapp_notification_consent"] is True
+    assert worker_data["whatsapp_notification_consent_at"] is not None
+    assert worker_data["whatsapp_notification_consent_source"] == "IN_PERSON"
+    assert worker_data["whatsapp_notification_consent_revoked_at"] is None
+    assert db_session.query(WorkerInvitation).count() == 1
+    invitation = db_session.query(WorkerInvitation).one()
+    outbound = db_session.query(OutboundWhatsAppMessage).one()
+    assert str(invitation.worker_id) == worker_data["id"]
+    assert invitation.consent_source == "IN_PERSON"
+    assert outbound.worker_invitation_id == invitation.id
+    assert outbound.recipient == "+12025550129"
+    assert outbound.body is None
+
+
+def test_department_admin_can_record_consent_for_own_worker(
+    worker_management_client,
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker_management_service,
+        "get_settings",
+        _invitation_settings,
+    )
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
+
+    response = worker_management_client.post(
+        "/api/admin/workers",
+        json={
+            **_worker_payload(department),
+            "whatsapp_notification_consent": True,
+            "whatsapp_notification_consent_source": "VERBAL",
+        },
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 201
+    assert response.json()["whatsapp_notification_consent"] is True
+    assert response.json()["whatsapp_notification_consent_source"] == "VERBAL"
+    assert db_session.query(WorkerInvitation).count() == 1
+
+
+def test_worker_and_invitation_enqueue_roll_back_atomically(
+    db_session,
+    monkeypatch,
+):
+    original_enqueue = worker_management_service.enqueue_worker_invitation_notification
+
+    def fail_enqueue(*_args, **_kwargs):
+        original_enqueue(*_args, **_kwargs)
+        raise RuntimeError("enqueue failure")
+
+    monkeypatch.setattr(
+        worker_management_service,
+        "get_settings",
+        _invitation_settings,
+    )
+    monkeypatch.setattr(
+        worker_management_service,
+        "enqueue_worker_invitation_notification",
+        fail_enqueue,
+    )
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    payload = WorkerCreateRequest(
+        **_worker_payload(
+            department,
+            phone_number="+12025550130",
+        ),
+        whatsapp_notification_consent=True,
+    )
+
+    with pytest.raises(RuntimeError, match="enqueue failure"):
+        worker_management_service.create_worker(
+            db_session,
+            admin=superadmin,
+            payload=payload,
+        )
+
+    assert (
+        db_session.query(Worker).filter_by(phone_number="+12025550130").one_or_none()
+        is None
+    )
+    assert db_session.query(WorkerInvitation).count() == 0
+    assert db_session.query(OutboundWhatsAppMessage).count() == 0
+
+
+def test_superadmin_can_grant_and_revoke_consent_without_changing_worker_tokens(
+    worker_management_client,
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker_management_service,
+        "get_settings",
+        _invitation_settings,
+    )
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    worker = _create_worker(db_session, department)
+    worker.token_version = 7
+    headers = _auth_headers(superadmin)
+
+    granted = worker_management_client.patch(
+        f"/api/admin/workers/{worker.id}",
+        json={
+            "whatsapp_notification_consent": True,
+            "whatsapp_notification_consent_source": "WRITTEN",
+        },
+        headers=headers,
+    )
+    grant_timestamp = granted.json()["whatsapp_notification_consent_at"]
+    revoked = worker_management_client.patch(
+        f"/api/admin/workers/{worker.id}",
+        json={"whatsapp_notification_consent": False},
+        headers=headers,
+    )
+
+    assert granted.status_code == revoked.status_code == 200
+    assert granted.json()["whatsapp_notification_consent"] is True
+    assert revoked.json()["whatsapp_notification_consent"] is False
+    assert revoked.json()["whatsapp_notification_consent_at"] == grant_timestamp
+    assert revoked.json()["whatsapp_notification_consent_source"] == "WRITTEN"
+    assert revoked.json()["whatsapp_notification_consent_revoked_at"] is not None
+    db_session.refresh(worker)
+    assert worker.token_version == 7
+    assert db_session.query(WorkerInvitation).count() == 1
+
+
+def test_worker_phone_change_revokes_notification_consent(
+    worker_management_client,
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker_management_service,
+        "get_settings",
+        _invitation_settings,
+    )
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    payload = _worker_payload(
+        department,
+        phone_number="+12025550131",
+    )
+    payload["whatsapp_notification_consent"] = True
+    created = worker_management_client.post(
+        "/api/admin/workers",
+        json=payload,
+        headers=_auth_headers(superadmin),
+    )
+    worker_id = created.json()["id"]
+
+    updated = worker_management_client.patch(
+        f"/api/admin/workers/{worker_id}",
+        json={"phone_number": "+12025550132"},
+        headers=_auth_headers(superadmin),
+    )
+
+    assert updated.status_code == 200
+    assert updated.json()["phone_number"] == "+12025550132"
+    assert updated.json()["whatsapp_notification_consent"] is False
+    assert updated.json()["whatsapp_notification_consent_at"] is not None
+    assert updated.json()["whatsapp_notification_consent_revoked_at"] is not None
+
+
 def test_department_admin_can_manage_workers_in_own_department(
     worker_management_client,
     db_session,
@@ -247,7 +485,10 @@ def test_department_admin_cannot_access_another_departments_workers(
     )
     other_update = worker_management_client.patch(
         f"/api/admin/workers/{other_worker.id}",
-        json={"name": "Unauthorized"},
+        json={
+            "name": "Unauthorized",
+            "whatsapp_notification_consent": True,
+        },
         headers=headers,
     )
     other_status = worker_management_client.patch(
@@ -269,6 +510,7 @@ def test_department_admin_cannot_access_another_departments_workers(
     assert own_detail.status_code == 200
     assert other_detail.status_code == 404
     assert other_update.status_code == 404
+    assert other_worker.whatsapp_notification_consent is False
     assert other_status.status_code == 404
     assert other_create.status_code == 404
 

@@ -43,8 +43,14 @@ class OutboundWhatsAppMessage(Base):
             "CASE WHEN unsupported_inbound_message_id IS NOT NULL THEN 1 ELSE 0 END + "
             "CASE WHEN inbound_event_id IS NOT NULL THEN 1 ELSE 0 END + "
             "CASE WHEN complaint_status_history_id IS NOT NULL THEN 1 ELSE 0 END + "
-            "CASE WHEN worker_otp_challenge_id IS NOT NULL THEN 1 ELSE 0 END) = 1",
+            "CASE WHEN worker_otp_challenge_id IS NOT NULL THEN 1 ELSE 0 END + "
+            "CASE WHEN worker_invitation_id IS NOT NULL THEN 1 ELSE 0 END) = 1",
             name="ck_outbox_one_inbound_source",
+        ),
+        CheckConstraint(
+            "(worker_otp_challenge_id IS NULL OR message_type = 'TEMPLATE') AND "
+            "(worker_invitation_id IS NULL OR message_type = 'TEMPLATE')",
+            name="ck_outbox_worker_notifications_use_templates",
         ),
         CheckConstraint(
             "(message_type = 'TEXT' AND body IS NOT NULL AND "
@@ -65,6 +71,11 @@ class OutboundWhatsAppMessage(Base):
         Index(
             "ix_outbound_whatsapp_messages_worker_otp_challenge_id",
             "worker_otp_challenge_id",
+            unique=True,
+        ),
+        Index(
+            "ix_outbound_whatsapp_messages_worker_invitation_id",
+            "worker_invitation_id",
             unique=True,
         ),
     )
@@ -110,6 +121,15 @@ class OutboundWhatsAppMessage(Base):
         ForeignKey(
             "worker_otp_challenges.id",
             name="fk_outbound_whatsapp_messages_worker_otp_challenge_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    )
+
+    worker_invitation_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(
+            "worker_invitations.id",
+            name="fk_outbound_whatsapp_messages_worker_invitation_id",
             ondelete="RESTRICT",
         ),
         nullable=True,
@@ -221,3 +241,7 @@ class OutboundWhatsAppMessage(Base):
     unsupported_inbound_message = relationship("UnsupportedWhatsAppMessage")
     inbound_event = relationship("InboundWhatsAppEvent")
     worker_otp_challenge = relationship("WorkerOtpChallenge")
+    worker_invitation = relationship(
+        "WorkerInvitation",
+        back_populates="outbound_message",
+    )

@@ -16,6 +16,7 @@ from app.models.outbound_whatsapp_message import (
     OutboundWhatsAppMessage,
 )
 from app.models.worker import Worker
+from app.models.worker_invitation import WorkerInvitation
 from app.models.worker_otp_challenge import (
     WorkerOtpChallenge,
     WorkerOtpDeliveryState,
@@ -105,10 +106,11 @@ def _set_safe_retry(
     *,
     now: datetime,
     redact_error: bool = False,
+    safe_error: str | None = None,
 ) -> None:
     settings = get_settings()
     outbound_message.last_error = (
-        "Worker OTP send failed before provider acceptance."
+        safe_error or "Worker OTP send failed before provider acceptance."
         if redact_error
         else str(error)
     )
@@ -538,6 +540,339 @@ async def _dispatch_worker_otp_message(
     return True
 
 
+def _lock_worker_and_invitation(
+    db: Session,
+    *,
+    invitation_id: uuid.UUID,
+) -> tuple[uuid.UUID | None, Worker | None, WorkerInvitation | None]:
+    worker_id = db.scalar(
+        select(WorkerInvitation.worker_id).where(WorkerInvitation.id == invitation_id)
+    )
+    if worker_id is None:
+        return None, None, None
+
+    worker = db.scalar(
+        select(Worker)
+        .where(Worker.id == worker_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    invitation = db.scalar(
+        select(WorkerInvitation)
+        .where(WorkerInvitation.id == invitation_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return worker_id, worker, invitation
+
+
+def _worker_invitation_is_current(
+    worker_id: uuid.UUID | None,
+    worker: Worker | None,
+    invitation: WorkerInvitation | None,
+    *,
+    recipient: str,
+) -> bool:
+    if (
+        worker_id is None
+        or worker is None
+        or invitation is None
+        or invitation.worker_id != worker_id
+        or worker.id != worker_id
+        or not worker.whatsapp_notification_consent
+        or worker.whatsapp_notification_consent_at is None
+        or invitation.consent_granted_at != worker.whatsapp_notification_consent_at
+        or invitation.consent_source != worker.whatsapp_notification_consent_source
+    ):
+        return False
+    try:
+        return normalize_whatsapp_number(worker.phone_number) == recipient
+    except ValueError:
+        return False
+
+
+def _invitation_template_request(
+    outbound_message: OutboundWhatsAppMessage,
+    worker: Worker,
+    settings,
+) -> WhatsAppTemplateSendRequest | None:
+    if (
+        outbound_message.message_type is not OutboundMessageType.TEMPLATE
+        or settings.worker_invitation_template_name is None
+        or settings.worker_invitation_template_language_code is None
+        or settings.worker_portal_entry_url is None
+        or outbound_message.template_name != settings.worker_invitation_template_name
+        or outbound_message.template_language_code
+        != settings.worker_invitation_template_language_code
+    ):
+        return None
+    try:
+        return WhatsAppTemplateSendRequest(
+            recipient=outbound_message.recipient,
+            template_name=outbound_message.template_name,
+            language_code=outbound_message.template_language_code,
+            body_parameters=[
+                worker.name,
+                str(settings.worker_portal_entry_url),
+            ],
+        )
+    except ValidationError:
+        return None
+
+
+def _fail_worker_invitation_dispatch(
+    db: Session,
+    *,
+    outbound_message: OutboundWhatsAppMessage,
+    error: str,
+) -> bool:
+    outbound_message.status = OutboundMessageStatus.FAILED
+    outbound_message.next_attempt_at = None
+    outbound_message.last_error = error
+    db.commit()
+    return False
+
+
+async def _dispatch_worker_invitation_message(
+    db: Session,
+    outbound_message: OutboundWhatsAppMessage,
+    *,
+    now: datetime,
+) -> bool:
+    settings = get_settings()
+    invitation_id = outbound_message.worker_invitation_id
+    if invitation_id is None:
+        return _fail_worker_invitation_dispatch(
+            db,
+            outbound_message=outbound_message,
+            error="Worker invitation reference is missing.",
+        )
+
+    worker_id, worker, invitation = _lock_worker_and_invitation(
+        db,
+        invitation_id=invitation_id,
+    )
+    if (
+        not _worker_invitation_is_current(
+            worker_id,
+            worker,
+            invitation,
+            recipient=outbound_message.recipient,
+        )
+        or worker is None
+    ):
+        return _fail_worker_invitation_dispatch(
+            db,
+            outbound_message=outbound_message,
+            error="Worker invitation consent is no longer current.",
+        )
+
+    template_request = _invitation_template_request(
+        outbound_message,
+        worker,
+        settings,
+    )
+    if worker is None or template_request is None:
+        return _fail_worker_invitation_dispatch(
+            db,
+            outbound_message=outbound_message,
+            error="Worker invitation template configuration is invalid.",
+        )
+
+    if (
+        outbound_message.status is OutboundMessageStatus.PENDING
+        and outbound_message.attempts > 0
+    ):
+        outbound_message.status = OutboundMessageStatus.UNCERTAIN
+        outbound_message.next_attempt_at = None
+        outbound_message.last_error = (
+            "A prior Worker invitation send outcome is unknown."
+        )
+        db.commit()
+        return False
+
+    if outbound_message.attempts >= settings.whatsapp_outbox_max_attempts:
+        return _fail_worker_invitation_dispatch(
+            db,
+            outbound_message=outbound_message,
+            error="Maximum Worker invitation send attempts reached.",
+        )
+
+    outbound_message.attempts += 1
+    outbound_message.status = OutboundMessageStatus.UNCERTAIN
+    outbound_message.last_attempt_at = now
+    outbound_message.next_attempt_at = None
+    outbound_message.last_error = (
+        "Worker invitation send attempt started; provider acceptance is unconfirmed."
+    )
+    db.commit()
+
+    locked_worker_id, worker, invitation = _lock_worker_and_invitation(
+        db,
+        invitation_id=invitation_id,
+    )
+    if (
+        not _worker_invitation_is_current(
+            locked_worker_id,
+            worker,
+            invitation,
+            recipient=outbound_message.recipient,
+        )
+        or worker is None
+    ):
+        return _fail_worker_invitation_dispatch(
+            db,
+            outbound_message=outbound_message,
+            error="Worker invitation consent changed before sending.",
+        )
+
+    template_request = _invitation_template_request(
+        outbound_message,
+        worker,
+        settings,
+    )
+    if worker is None or template_request is None:
+        return _fail_worker_invitation_dispatch(
+            db,
+            outbound_message=outbound_message,
+            error="Worker invitation template configuration is invalid.",
+        )
+
+    body_parameters = template_request.body_parameters
+    try:
+        response = await send_whatsapp_template_message(
+            recipient=template_request.recipient,
+            template_name=template_request.template_name,
+            language_code=template_request.language_code,
+            body_parameters=body_parameters,
+        )
+    except asyncio.CancelledError:
+        outbound_message.status = OutboundMessageStatus.UNCERTAIN
+        outbound_message.next_attempt_at = None
+        outbound_message.last_error = (
+            "Worker invitation send outcome is uncertain; automatic retry is disabled."
+        )
+        db.commit()
+        raise
+    except WhatsAppRetryableSendError as exc:
+        _set_safe_retry(
+            outbound_message,
+            exc,
+            now=max(now, datetime.now(UTC)),
+            redact_error=True,
+            safe_error="Worker invitation send failed before provider acceptance.",
+        )
+        db.commit()
+        return False
+    except WhatsAppUncertainSendError:
+        outbound_message.status = OutboundMessageStatus.UNCERTAIN
+        outbound_message.next_attempt_at = None
+        outbound_message.last_error = (
+            "Worker invitation send outcome is uncertain; automatic retry is disabled."
+        )
+        db.commit()
+        return False
+    except WhatsAppSendError:
+        outbound_message.status = OutboundMessageStatus.FAILED
+        outbound_message.next_attempt_at = None
+        outbound_message.last_error = "Meta rejected the Worker invitation template."
+        db.commit()
+        return False
+    except Exception:  # noqa: BLE001
+        outbound_message.status = OutboundMessageStatus.UNCERTAIN
+        outbound_message.next_attempt_at = None
+        outbound_message.last_error = (
+            "Worker invitation send outcome is unknown; automatic retry is disabled."
+        )
+        db.commit()
+        return False
+    messages = response.get("messages") if isinstance(response, dict) else None
+    first_message = messages[0] if isinstance(messages, list) and messages else None
+    whatsapp_message_id = (
+        first_message.get("id") if isinstance(first_message, dict) else None
+    )
+    if not isinstance(whatsapp_message_id, str) or not whatsapp_message_id.strip():
+        outbound_message.status = OutboundMessageStatus.UNCERTAIN
+        outbound_message.next_attempt_at = None
+        outbound_message.last_error = (
+            "Meta response did not confirm Worker invitation acceptance."
+        )
+        db.commit()
+        return False
+
+    outbound_message.status = OutboundMessageStatus.SENT
+    outbound_message.whatsapp_message_id = whatsapp_message_id.strip()
+    outbound_message.sent_at = max(now, datetime.now(UTC))
+    outbound_message.next_attempt_at = None
+    outbound_message.last_error = None
+    db.commit()
+
+    from app.services.whatsapp_status_service import (
+        reconcile_pending_whatsapp_statuses,
+    )
+
+    reconcile_pending_whatsapp_statuses(db, outbound_message.whatsapp_message_id)
+    return True
+
+
+def enqueue_worker_invitation_notification(
+    db: Session,
+    *,
+    worker: Worker,
+    template_name: str,
+    language_code: str,
+) -> WorkerInvitation:
+    """Create one invitation event for an explicit consent grant."""
+
+    if (
+        not worker.whatsapp_notification_consent
+        or worker.whatsapp_notification_consent_at is None
+        or worker.whatsapp_notification_consent_source is None
+    ):
+        raise ValueError("Worker invitation requires current recorded consent.")
+
+    try:
+        request = WhatsAppTemplateSendRequest(
+            recipient=normalize_whatsapp_number(worker.phone_number),
+            template_name=template_name,
+            language_code=language_code,
+        )
+    except (ValidationError, ValueError):
+        raise ValueError("Invalid Worker invitation template metadata.") from None
+
+    existing = db.scalar(
+        select(WorkerInvitation).where(
+            WorkerInvitation.worker_id == worker.id,
+            WorkerInvitation.consent_granted_at
+            == worker.whatsapp_notification_consent_at,
+        )
+    )
+    if existing is not None:
+        return existing
+
+    invitation = WorkerInvitation(
+        worker_id=worker.id,
+        consent_granted_at=worker.whatsapp_notification_consent_at,
+        consent_source=worker.whatsapp_notification_consent_source,
+    )
+    db.add(invitation)
+    db.flush()
+    outbound_message = OutboundWhatsAppMessage(
+        worker_invitation_id=invitation.id,
+        recipient=request.recipient,
+        body=None,
+        interactive_buttons=None,
+        message_type=OutboundMessageType.TEMPLATE,
+        template_name=request.template_name,
+        template_language_code=request.language_code,
+        status=OutboundMessageStatus.PENDING,
+        attempts=0,
+    )
+    db.add(outbound_message)
+    db.flush()
+    return invitation
+
+
 def enqueue_worker_otp_template_notification(
     db: Session,
     *,
@@ -659,6 +994,13 @@ async def dispatch_outbound_message(
         and outbound_message.worker_otp_challenge_id is not None
     ):
         return await _dispatch_worker_otp_message(
+            db,
+            outbound_message,
+            now=processing_time,
+        )
+
+    if outbound_message.worker_invitation_id is not None:
+        return await _dispatch_worker_invitation_message(
             db,
             outbound_message,
             now=processing_time,

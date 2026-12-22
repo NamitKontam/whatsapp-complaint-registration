@@ -38,6 +38,7 @@ def outbound_message():
         template_name=None,
         template_language_code=None,
         worker_otp_challenge_id=None,
+        worker_invitation_id=None,
         status=OutboundMessageStatus.PENDING,
         attempts=0,
         last_error=None,

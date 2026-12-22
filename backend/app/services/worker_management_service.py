@@ -1,10 +1,13 @@
 import uuid
+from datetime import UTC, datetime
+from typing import NoReturn
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.models.admin import Admin
 from app.models.department import Department
 from app.models.worker import Worker
@@ -17,6 +20,9 @@ from app.schemas.worker_management import (
 )
 from app.services.complaint_access_service import get_complaint_access_scope
 from app.services.user_service import normalize_whatsapp_number
+from app.services.whatsapp_outbox_service import (
+    enqueue_worker_invitation_notification,
+)
 
 _WORKER_PHONE_UNIQUE_INDEX = "ix_workers_phone_number"
 _WORKER_PHONE_CONFLICT = "A worker with this phone number already exists"
@@ -26,7 +32,7 @@ def _abort(
     *,
     status_code: int,
     detail: str,
-) -> None:
+) -> NoReturn:
     raise HTTPException(status_code=status_code, detail=detail)
 
 
@@ -36,21 +42,44 @@ def _commit_worker_changes(db: Session, *objects: object) -> None:
             db.add_all(objects)
         db.commit()
     except IntegrityError as exc:
-        db.rollback()
-        constraint_name = getattr(
-            getattr(exc.orig, "diag", None),
-            "constraint_name",
-            None,
-        )
-        if constraint_name == _WORKER_PHONE_UNIQUE_INDEX:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=_WORKER_PHONE_CONFLICT,
-            ) from exc
-        raise
+        _raise_worker_integrity_error(db, exc)
     except Exception:
         db.rollback()
         raise
+
+
+def _raise_worker_integrity_error(
+    db: Session,
+    exc: IntegrityError,
+) -> None:
+    db.rollback()
+    constraint_name = getattr(
+        getattr(exc.orig, "diag", None),
+        "constraint_name",
+        None,
+    )
+    if constraint_name == _WORKER_PHONE_UNIQUE_INDEX:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=_WORKER_PHONE_CONFLICT,
+        ) from exc
+    raise exc
+
+
+def _worker_invitation_settings() -> tuple[str, str]:
+    settings = get_settings()
+    template_name = settings.worker_invitation_template_name
+    language_code = settings.worker_invitation_template_language_code
+    if (
+        template_name is None
+        or language_code is None
+        or settings.worker_portal_entry_url is None
+    ):
+        _abort(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Worker invitation delivery is not configured",
+        )
+    return template_name, language_code
 
 
 def _worker_scope_query(db: Session, admin: Admin):
@@ -166,13 +195,41 @@ def create_worker(
         admin=admin,
     )
     _ensure_phone_available(db, phone_number=payload.phone_number)
+    invitation_template = (
+        _worker_invitation_settings() if payload.whatsapp_notification_consent else None
+    )
 
+    consent_at = datetime.now(UTC) if payload.whatsapp_notification_consent else None
     worker = Worker(
         name=payload.name,
         phone_number=payload.phone_number,
         department_id=department.id,
+        whatsapp_notification_consent=payload.whatsapp_notification_consent,
+        whatsapp_notification_consent_at=consent_at,
+        whatsapp_notification_consent_source=(
+            (payload.whatsapp_notification_consent_source or "ADMIN_RECORDED")
+            if payload.whatsapp_notification_consent
+            else None
+        ),
     )
-    _commit_worker_changes(db, worker)
+    try:
+        db.add(worker)
+        db.flush()
+        if payload.whatsapp_notification_consent:
+            if invitation_template is None:
+                raise RuntimeError("Worker invitation configuration is missing.")
+            enqueue_worker_invitation_notification(
+                db,
+                worker=worker,
+                template_name=invitation_template[0],
+                language_code=invitation_template[1],
+            )
+        db.commit()
+    except IntegrityError as exc:
+        _raise_worker_integrity_error(db, exc)
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(worker)
     return _worker_response(worker)
 
@@ -255,6 +312,8 @@ def update_worker(
         lock=True,
     )
     values = payload.model_dump(exclude_unset=True)
+    consent_was_granted = worker.whatsapp_notification_consent
+    consent_request = values.get("whatsapp_notification_consent")
     target_department = None
     if "department_id" in values:
         scope = get_complaint_access_scope(db, admin)
@@ -285,6 +344,22 @@ def update_worker(
     phone_number_changed = (
         phone_number is not None and phone_number != worker.phone_number
     )
+    new_consent_grant = consent_request is True and (
+        not consent_was_granted or phone_number_changed
+    )
+    invitation_template = _worker_invitation_settings() if new_consent_grant else None
+    if (
+        consent_request is True
+        and consent_was_granted
+        and not phone_number_changed
+        and values.get("whatsapp_notification_consent_source") is not None
+        and values["whatsapp_notification_consent_source"]
+        != worker.whatsapp_notification_consent_source
+    ):
+        _abort(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Consent source cannot be changed while consent is active",
+        )
     if phone_number is not None:
         _ensure_phone_available(
             db,
@@ -299,6 +374,30 @@ def update_worker(
             setattr(worker, field, values[field])
     if phone_number_changed:
         worker.token_version += 1
+    consent_time = datetime.now(UTC)
+    if new_consent_grant:
+        worker.whatsapp_notification_consent = True
+        worker.whatsapp_notification_consent_at = consent_time
+        worker.whatsapp_notification_consent_source = (
+            values.get("whatsapp_notification_consent_source") or "ADMIN_RECORDED"
+        )
+    elif consent_was_granted and (consent_request is False or phone_number_changed):
+        worker.whatsapp_notification_consent = False
+        worker.whatsapp_notification_consent_revoked_at = consent_time
+
+    try:
+        if new_consent_grant:
+            if invitation_template is None:
+                raise RuntimeError("Worker invitation configuration is missing.")
+            enqueue_worker_invitation_notification(
+                db,
+                worker=worker,
+                template_name=invitation_template[0],
+                language_code=invitation_template[1],
+            )
+    except Exception:
+        db.rollback()
+        raise
 
     _commit_worker_changes(db)
     db.refresh(worker)

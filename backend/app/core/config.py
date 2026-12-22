@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -64,6 +64,17 @@ class Settings(BaseSettings):
         default=None,
         pattern=r"^[a-z]{2,3}(_[A-Z0-9]{2,4})?$",
     )
+    worker_invitation_template_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=512,
+        pattern=r"^[a-z0-9_]+$",
+    )
+    worker_invitation_template_language_code: str | None = Field(
+        default=None,
+        pattern=r"^[a-z]{2,3}(_[A-Z0-9]{2,4})?$",
+    )
+    worker_portal_entry_url: AnyHttpUrl | None = None
     worker_otp_rate_limit_window_seconds: int = Field(
         default=900,
         gt=0,
@@ -178,6 +189,18 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @field_validator("worker_portal_entry_url")
+    @classmethod
+    def reject_portal_url_credentials(cls, value: AnyHttpUrl | None):
+        if value is not None and any(
+            (value.username, value.password, value.query, value.fragment)
+        ):
+            raise ValueError(
+                "WORKER_PORTAL_ENTRY_URL cannot contain credentials, "
+                "query parameters, or a fragment"
+            )
+        return value
 
     @model_validator(mode="after")
     def validate_worker_otp_settings(self):

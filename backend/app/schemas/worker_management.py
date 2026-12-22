@@ -18,6 +18,12 @@ class WorkerCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     phone_number: str = Field(min_length=1, max_length=32)
     department_id: uuid.UUID
+    whatsapp_notification_consent: bool = False
+    whatsapp_notification_consent_source: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+    )
 
     @field_validator("name", mode="before")
     @classmethod
@@ -29,6 +35,22 @@ class WorkerCreateRequest(BaseModel):
     def normalize_phone_number(cls, value: str) -> str:
         return normalize_whatsapp_number(value)
 
+    @field_validator("whatsapp_notification_consent_source", mode="before")
+    @classmethod
+    def trim_consent_source(cls, value: str | None) -> str | None:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_consent_source(self):
+        if (
+            self.whatsapp_notification_consent_source is not None
+            and not self.whatsapp_notification_consent
+        ):
+            raise ValueError(
+                "Consent source can only be provided with explicit consent"
+            )
+        return self
+
 
 class WorkerUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -36,6 +58,12 @@ class WorkerUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     phone_number: str | None = Field(default=None, min_length=1, max_length=32)
     department_id: uuid.UUID | None = None
+    whatsapp_notification_consent: bool | None = None
+    whatsapp_notification_consent_source: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+    )
 
     @field_validator("name", mode="before")
     @classmethod
@@ -49,13 +77,30 @@ class WorkerUpdateRequest(BaseModel):
             return None
         return normalize_whatsapp_number(value)
 
+    @field_validator("whatsapp_notification_consent_source", mode="before")
+    @classmethod
+    def trim_consent_source(cls, value: str | None) -> str | None:
+        return value.strip() if isinstance(value, str) else value
+
     @model_validator(mode="after")
     def validate_update(self):
         if not self.model_fields_set:
             raise ValueError("At least one worker field must be provided")
-        for field in ("name", "phone_number", "department_id"):
+        for field in (
+            "name",
+            "phone_number",
+            "department_id",
+            "whatsapp_notification_consent",
+        ):
             if field in self.model_fields_set and getattr(self, field) is None:
                 raise ValueError(f"{field} cannot be null")
+        if (
+            self.whatsapp_notification_consent_source is not None
+            and self.whatsapp_notification_consent is not True
+        ):
+            raise ValueError(
+                "Consent source can only be provided when granting consent"
+            )
         return self
 
 
@@ -73,6 +118,10 @@ class WorkerResponse(BaseModel):
     phone_number: str
     department_id: uuid.UUID
     is_active: bool
+    whatsapp_notification_consent: bool
+    whatsapp_notification_consent_at: datetime | None
+    whatsapp_notification_consent_source: str | None
+    whatsapp_notification_consent_revoked_at: datetime | None
     created_at: datetime
     updated_at: datetime
 
