@@ -1,6 +1,6 @@
 import importlib.util
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -18,6 +18,7 @@ from app.models.outbound_whatsapp_message import (
 )
 from app.models.worker import Worker
 from app.models.worker_invitation import WorkerInvitation
+from app.models.worker_otp_challenge import WorkerOtpChallenge, WorkerOtpPurpose
 
 _MIGRATION_PATH = (
     Path(__file__).parents[1]
@@ -192,4 +193,81 @@ def test_worker_invitation_migration_downgrade_refuses_existing_outbox_record(
             )
         )
         == invitation_id
+    )
+
+
+def test_worker_invitation_migration_upgrade_preserves_existing_worker_and_outbox(
+    migration_connection,
+):
+    _run_downgrade(migration_connection)
+
+    department_id = uuid.uuid4()
+    worker_id = uuid.uuid4()
+    challenge_id = uuid.uuid4()
+    outbox_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    migration_connection.execute(
+        sa.insert(Department).values(
+            id=department_id,
+            name=f"Pre-invitation department {uuid.uuid4()}",
+        )
+    )
+    migration_connection.execute(
+        sa.text(
+            "INSERT INTO workers (id, name, phone_number, department_id) "
+            "VALUES (:id, :name, :phone_number, :department_id)"
+        ),
+        {
+            "id": worker_id,
+            "name": "Existing Worker",
+            "phone_number": "+12025550198",
+            "department_id": department_id,
+        },
+    )
+    migration_connection.execute(
+        sa.insert(WorkerOtpChallenge).values(
+            id=challenge_id,
+            worker_id=worker_id,
+            purpose=WorkerOtpPurpose.LOGIN,
+            otp_digest="a" * 64,
+            created_at=now,
+            expires_at=now + timedelta(minutes=5),
+            max_attempts=5,
+        )
+    )
+    migration_connection.execute(
+        sa.insert(OutboundWhatsAppMessage.__table__).values(
+            id=outbox_id,
+            worker_otp_challenge_id=challenge_id,
+            recipient="+12025550198",
+            body=None,
+            interactive_buttons=None,
+            message_type=OutboundMessageType.TEMPLATE,
+            template_name="worker_login_otp",
+            template_language_code="en_US",
+            status=OutboundMessageStatus.PENDING,
+            attempts=0,
+        )
+    )
+
+    with Operations.context(MigrationContext.configure(migration_connection)):
+        _MIGRATION.upgrade()
+
+    assert (
+        migration_connection.scalar(
+            sa.select(Worker.whatsapp_notification_consent).where(
+                Worker.id == worker_id
+            )
+        )
+        is False
+    )
+    assert (
+        migration_connection.scalar(
+            sa.select(OutboundWhatsAppMessage.id).where(
+                OutboundWhatsAppMessage.id == outbox_id,
+                OutboundWhatsAppMessage.worker_otp_challenge_id == challenge_id,
+                OutboundWhatsAppMessage.worker_invitation_id.is_(None),
+            )
+        )
+        == outbox_id
     )

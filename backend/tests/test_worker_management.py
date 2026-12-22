@@ -366,16 +366,36 @@ def test_superadmin_can_grant_and_revoke_consent_without_changing_worker_tokens(
         json={"whatsapp_notification_consent": False},
         headers=headers,
     )
+    granted_again = worker_management_client.patch(
+        f"/api/admin/workers/{worker.id}",
+        json={
+            "whatsapp_notification_consent": True,
+            "whatsapp_notification_consent_source": "VERBAL",
+        },
+        headers=headers,
+    )
 
-    assert granted.status_code == revoked.status_code == 200
+    assert (
+        granted.status_code == revoked.status_code == granted_again.status_code == 200
+    )
     assert granted.json()["whatsapp_notification_consent"] is True
     assert revoked.json()["whatsapp_notification_consent"] is False
     assert revoked.json()["whatsapp_notification_consent_at"] == grant_timestamp
     assert revoked.json()["whatsapp_notification_consent_source"] == "WRITTEN"
     assert revoked.json()["whatsapp_notification_consent_revoked_at"] is not None
+    assert granted_again.json()["whatsapp_notification_consent"] is True
+    assert granted_again.json()["whatsapp_notification_consent_at"] != grant_timestamp
+    assert granted_again.json()["whatsapp_notification_consent_source"] == "VERBAL"
+    assert granted_again.json()["whatsapp_notification_consent_revoked_at"] is not None
     db_session.refresh(worker)
     assert worker.token_version == 7
-    assert db_session.query(WorkerInvitation).count() == 1
+    assert db_session.query(WorkerInvitation).count() == 2
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter(OutboundWhatsAppMessage.worker_invitation_id.is_not(None))
+        .count()
+        == 2
+    )
 
 
 def test_worker_phone_change_revokes_notification_consent(
@@ -413,6 +433,28 @@ def test_worker_phone_change_revokes_notification_consent(
     assert updated.json()["whatsapp_notification_consent"] is False
     assert updated.json()["whatsapp_notification_consent_at"] is not None
     assert updated.json()["whatsapp_notification_consent_revoked_at"] is not None
+
+    regranted = worker_management_client.patch(
+        f"/api/admin/workers/{worker_id}",
+        json={
+            "phone_number": "+12025550133",
+            "whatsapp_notification_consent": True,
+            "whatsapp_notification_consent_source": "WRITTEN",
+        },
+        headers=_auth_headers(superadmin),
+    )
+
+    assert regranted.status_code == 200
+    assert regranted.json()["phone_number"] == "+12025550133"
+    assert regranted.json()["whatsapp_notification_consent"] is True
+    assert db_session.query(WorkerInvitation).count() == 2
+    recipients = {
+        message.recipient
+        for message in db_session.query(OutboundWhatsAppMessage)
+        .filter(OutboundWhatsAppMessage.worker_invitation_id.is_not(None))
+        .all()
+    }
+    assert recipients == {"+12025550131", "+12025550133"}
 
 
 def test_department_admin_can_manage_workers_in_own_department(
@@ -701,9 +743,7 @@ def test_worker_update_rejects_duplicate_normalized_phone_number(
     )
 
     assert response.status_code == 409
-    assert db_session.get(Worker, worker_to_update.id).phone_number == (
-        "+12025550101"
-    )
+    assert db_session.get(Worker, worker_to_update.id).phone_number == ("+12025550101")
 
 
 def test_invalid_worker_id_and_missing_worker_responses(

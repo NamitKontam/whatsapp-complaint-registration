@@ -1,6 +1,8 @@
+import asyncio
 import base64
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import jwt
@@ -14,15 +16,26 @@ from app.core.config import Settings
 from app.db.session import get_db
 from app.main import app
 from app.models.admin import Admin, AdminRole
+from app.models.complaint import Complaint, ComplaintStatus, ConversationState
+from app.models.complaint_category import ComplaintCategory
 from app.models.department import Department
+from app.models.department_category import DepartmentCategory
 from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
+from app.models.user import User
 from app.models.worker import Worker
+from app.models.worker_assignment import (
+    WorkerAssignment,
+    WorkerAssignmentStatus,
+)
 from app.models.worker_otp_challenge import (
     WorkerOtpChallenge,
     WorkerOtpDeliveryState,
 )
 from app.schemas.worker_auth import WorkerOtpVerifyRequest
-from app.services import worker_otp_service
+from app.services import whatsapp_outbox_service, worker_otp_service
+from app.services.whatsapp_outbox_service import dispatch_outbound_message
+from app.services.whatsapp_payload_service import NormalizedStatus
+from app.services.whatsapp_status_service import process_whatsapp_status_callback
 from app.services.worker_otp_encryption import (
     decrypt_worker_otp_delivery_material,
 )
@@ -133,11 +146,7 @@ def _verify_otp(context, otp):
 
 
 def _challenge(context, worker):
-    return (
-        context.db.query(WorkerOtpChallenge)
-        .filter_by(worker_id=worker.id)
-        .one()
-    )
+    return context.db.query(WorkerOtpChallenge).filter_by(worker_id=worker.id).one()
 
 
 def _otp_code(context, worker):
@@ -219,8 +228,7 @@ def test_otp_request_remains_generic_while_delivery_is_queued(
     assert response.status_code == 202
     assert response.json() == {
         "message": (
-            "If the phone number is registered and active, "
-            "an OTP will be sent."
+            "If the phone number is registered and active, an OTP will be sent."
         ),
     }
     assert _challenge(context, worker).delivery_state is WorkerOtpDeliveryState.QUEUED
@@ -273,6 +281,161 @@ def test_verification_issues_separate_worker_token_and_safe_profile(
     assert "otp" not in profile.text.lower()
 
 
+def test_worker_otp_delivery_callback_verification_and_assignment_access_flow(
+    worker_auth_context,
+    monkeypatch,
+):
+    context = worker_auth_context
+    worker = _create_worker(context.db)
+    department = context.db.get(Department, worker.department_id)
+    category = ComplaintCategory(
+        name=f"Worker auth category {uuid4()}",
+        slug=f"worker-auth-{uuid4()}",
+    )
+    user = User(whatsapp_number=f"91{uuid4().int % 10**12:012d}")
+    admin = _create_admin(context.db)
+    context.db.add_all([category, user])
+    context.db.flush()
+    context.db.add(
+        DepartmentCategory(
+            department_id=department.id,
+            category_id=category.id,
+        )
+    )
+    context.db.flush()
+    complaint = Complaint(
+        user_id=user.id,
+        complaint_number=f"CMP-WORKER-AUTH-{uuid4().hex[:12]}",
+        department_id=department.id,
+        category_id=category.id,
+        status=ComplaintStatus.SUBMITTED,
+        conversation_state=ConversationState.COMPLETED,
+    )
+    context.db.add(complaint)
+    context.db.flush()
+    assignment = WorkerAssignment(
+        complaint_id=complaint.id,
+        worker_id=worker.id,
+        department_id=department.id,
+        assigned_by_admin_id=admin.id,
+        status=WorkerAssignmentStatus.ASSIGNED,
+        is_current=True,
+    )
+    context.db.add(assignment)
+    context.db.flush()
+
+    requested = _request_otp(context)
+    challenge = _challenge(context, worker)
+    otp = _otp_code(context, worker)
+    outbound = (
+        context.db.query(OutboundWhatsAppMessage)
+        .filter_by(worker_otp_challenge_id=challenge.id)
+        .one()
+    )
+    assert requested.status_code == 202
+    assert challenge.delivery_state is WorkerOtpDeliveryState.QUEUED
+    assert outbound.body is None
+
+    monkeypatch.setattr(
+        whatsapp_outbox_service,
+        "get_settings",
+        lambda: context.settings,
+    )
+    sent_templates = []
+
+    async def accept_template(**kwargs):
+        sent_templates.append(
+            {
+                **kwargs,
+                "body_parameters": kwargs["body_parameters"].copy(),
+            }
+        )
+        return {"messages": [{"id": "wamid.worker-auth-flow"}]}
+
+    send_template = AsyncMock(side_effect=accept_template)
+    monkeypatch.setattr(
+        whatsapp_outbox_service,
+        "send_whatsapp_template_message",
+        send_template,
+    )
+    assert asyncio.run(dispatch_outbound_message(context.db, outbound.id)) is True
+    send_template.assert_awaited_once()
+    assert sent_templates == [
+        {
+            "recipient": _PHONE,
+            "template_name": "worker_login_otp",
+            "language_code": "en_US",
+            "body_parameters": [otp],
+        },
+    ]
+    assert challenge.delivery_state is WorkerOtpDeliveryState.API_ACCEPTED
+
+    callback = NormalizedStatus(
+        status="delivered",
+        whatsapp_message_id="wamid.worker-auth-flow",
+        recipient_id="12025550123",
+        timestamp=str(datetime.now(UTC).timestamp()),
+    )
+    assert process_whatsapp_status_callback(context.db, callback) is True
+    context.db.refresh(challenge)
+    assert challenge.delivery_state is WorkerOtpDeliveryState.DELIVERED
+
+    verified = _verify_otp(context, otp)
+    assert verified.status_code == 200
+    assert otp not in verified.text
+    token = verified.json()["access_token"]
+    assert worker_jwt.decode_worker_access_token(token)["sub"] == str(worker.id)
+    headers = _auth_header(token)
+
+    profile_response = context.client.get("/api/worker/me", headers=headers)
+    assignments_response = context.client.get(
+        "/api/worker/assignments",
+        headers=headers,
+    )
+    assignment_response = context.client.get(
+        f"/api/worker/assignments/{assignment.id}",
+        headers=headers,
+    )
+    assert profile_response.status_code == 200
+    assert assignments_response.status_code == 200
+    assert assignments_response.json()["total"] == 1
+    assert assignments_response.json()["items"][0]["id"] == str(assignment.id)
+    assert assignment_response.status_code == 200
+    assert assignment_response.json()["id"] == str(assignment.id)
+
+    accepted_response = context.client.patch(
+        f"/api/worker/assignments/{assignment.id}/accept",
+        headers=headers,
+    )
+    assert accepted_response.status_code == 200
+    assert accepted_response.json()["status"] == WorkerAssignmentStatus.ACCEPTED.value
+
+    started_response = context.client.patch(
+        f"/api/worker/assignments/{assignment.id}/start",
+        headers=headers,
+    )
+    assert started_response.status_code == 200
+    assert started_response.json()["status"] == WorkerAssignmentStatus.IN_PROGRESS.value
+
+    completed_response = context.client.patch(
+        f"/api/worker/assignments/{assignment.id}/complete",
+        headers=headers,
+    )
+    assert completed_response.status_code == 200
+    assert (
+        completed_response.json()["status"]
+        == WorkerAssignmentStatus.WORK_COMPLETED.value
+    )
+
+    context.db.refresh(assignment)
+    context.db.refresh(complaint)
+    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
+    assert assignment.is_current is True
+    assert complaint.status is ComplaintStatus.SUBMITTED
+    assert challenge.delivery_ciphertext is None
+    assert outbound.body is None
+
+
 @pytest.mark.parametrize(
     "failure",
     ["incorrect", "expired", "consumed"],
@@ -295,12 +458,15 @@ def test_invalid_or_unusable_otp_never_issues_a_token(
         context.db.commit()
         submitted = otp
     elif failure == "consumed":
-        assert worker_otp_service.verify_worker_otp(
-            context.db,
-            phone_number=_PHONE,
-            otp_code=otp,
-            client_ip=_CLIENT_IP,
-        ).worker_id == worker.id
+        assert (
+            worker_otp_service.verify_worker_otp(
+                context.db,
+                phone_number=_PHONE,
+                otp_code=otp,
+                client_ip=_CLIENT_IP,
+            ).worker_id
+            == worker.id
+        )
         submitted = otp
     else:
         submitted = "000000" if otp != "000000" else "000001"
@@ -495,10 +661,13 @@ def test_worker_token_rejected_after_worker_deactivation(
 
     assert response.status_code == 200
     assert worker.token_version == 1
-    assert context.client.get(
-        "/api/worker/me",
-        headers=_auth_header(token),
-    ).status_code == 401
+    assert (
+        context.client.get(
+            "/api/worker/me",
+            headers=_auth_header(token),
+        ).status_code
+        == 401
+    )
 
 
 def test_noop_worker_updates_do_not_increment_token_version(
@@ -557,10 +726,13 @@ def test_phone_change_revokes_worker_token_transactionally(
     assert response.status_code == 200
     assert response.json()["phone_number"] == "+12025550199"
     assert worker.token_version == 1
-    assert context.client.get(
-        "/api/worker/me",
-        headers=_auth_header(token),
-    ).status_code == 401
+    assert (
+        context.client.get(
+            "/api/worker/me",
+            headers=_auth_header(token),
+        ).status_code
+        == 401
+    )
 
 
 @pytest.mark.parametrize("race", ["phone_change", "deactivation"])
@@ -598,10 +770,13 @@ def test_token_issued_from_consumption_snapshot_is_rejected_after_race(
     token = verified.json()["access_token"]
     assert worker_jwt.decode_worker_access_token(token)["token_version"] == 0
     assert worker.token_version == 1
-    assert context.client.get(
-        "/api/worker/me",
-        headers=_auth_header(token),
-    ).status_code == 401
+    assert (
+        context.client.get(
+            "/api/worker/me",
+            headers=_auth_header(token),
+        ).status_code
+        == 401
+    )
 
 
 def test_inactive_worker_cannot_authenticate_or_verify(
@@ -616,7 +791,10 @@ def test_inactive_worker_cannot_authenticate_or_verify(
     assert requested.status_code == 202
     assert context.db.query(WorkerOtpChallenge).count() == 0
     assert verified.status_code == 401
-    assert context.client.get(
-        "/api/worker/me",
-        headers=_auth_header(token),
-    ).status_code == 401
+    assert (
+        context.client.get(
+            "/api/worker/me",
+            headers=_auth_header(token),
+        ).status_code
+        == 401
+    )

@@ -262,6 +262,64 @@ test("Worker login verifies OTP and keeps credentials separate from Admin", asyn
   await unmount();
 });
 
+test("Worker sign out clears only the Worker session", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem(
+    "worker_access_token",
+    "worker-session-token"
+  );
+  dom.window.sessionStorage.setItem(
+    "worker_pending_phone",
+    profile.phone_number
+  );
+  dom.window.sessionStorage.setItem("worker_otp_requested_at", "1234");
+  dom.window.localStorage.setItem("admin_token", "admin-session-token");
+  const calls = [];
+  globalThis.fetch = async (input) => {
+    const url = new URL(input, "http://localhost");
+    calls.push(url.pathname);
+    if (url.pathname.endsWith("/me")) return jsonResponse(profile);
+    if (url.pathname.endsWith("/assignments")) {
+      return jsonResponse({
+        items: [assignment()],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      });
+    }
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+
+  await render(
+    createElement(
+      MemoryRouter,
+      { initialEntries: ["/worker/assignments"] },
+      createElement(WorkerApplication)
+    )
+  );
+  await flushReact();
+  const profileMenu = container.querySelector(
+    'summary[aria-label="Worker profile menu"]'
+  );
+  await act(async () => profileMenu.click());
+  const signOutButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Sign out")
+  );
+  await act(async () => signOutButton.click());
+  await flushReact();
+
+  assert.match(container.textContent, /Sign in to your workspace/);
+  assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
+  assert.equal(dom.window.sessionStorage.getItem("worker_pending_phone"), null);
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_otp_requested_at"),
+    null
+  );
+  assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
+  assert.ok(calls.every((path) => path.startsWith("/api/worker/")));
+  await unmount();
+});
+
 test("invalid OTP displays an error and does not store a Worker token", async () => {
   dom.window.sessionStorage.clear();
   globalThis.fetch = async (input) => {
@@ -297,6 +355,92 @@ test("invalid OTP displays an error and does not store a Worker token", async ()
 
   assert.match(container.textContent, /invalid or expired/i);
   assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
+  await unmount();
+});
+
+test("OTP resend respects persisted cooldown and recovers from request errors", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_pending_phone", profile.phone_number);
+  dom.window.sessionStorage.setItem(
+    "worker_otp_requested_at",
+    String(Date.now())
+  );
+  let requestCount = 0;
+  const resendCalls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    requestCount += 1;
+    resendCalls.push({
+      path: url.pathname,
+      phone_number: JSON.parse(options.body).phone_number,
+    });
+    return requestCount === 1
+      ? jsonResponse({ detail: "Unavailable" }, 503)
+      : jsonResponse({ message: "Request submitted" }, 202);
+  };
+
+  await render(
+    createRoutedHarness("/worker/verify-otp", [
+      ["/worker/verify-otp", createElement(WorkerVerifyOtpPage)],
+    ])
+  );
+  const cooldownButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Resend available in")
+  );
+  assert.ok(cooldownButton);
+  assert.equal(cooldownButton.disabled, true);
+  await act(async () => cooldownButton.click());
+  assert.equal(requestCount, 0);
+  await unmount();
+
+  const previousRequestAt = Date.now() - 61_000;
+  dom.window.sessionStorage.setItem(
+    "worker_otp_requested_at",
+    String(previousRequestAt)
+  );
+  await render(
+    createRoutedHarness("/worker/verify-otp", [
+      ["/worker/verify-otp", createElement(WorkerVerifyOtpPage)],
+    ])
+  );
+
+  let resendButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Resend OTP")
+  );
+  assert.ok(resendButton);
+  assert.equal(resendButton.disabled, false);
+  await act(async () => resendButton.click());
+  await flushReact();
+  assert.match(container.textContent, /Unable to request another OTP/);
+  assert.equal(requestCount, 1);
+  assert.equal(
+    Number(dom.window.sessionStorage.getItem("worker_otp_requested_at")),
+    previousRequestAt
+  );
+
+  resendButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Resend OTP")
+  );
+  await act(async () => resendButton.click());
+  await flushReact();
+  assert.equal(requestCount, 2);
+  assert.deepEqual(resendCalls, [
+    {
+      path: "/api/worker/auth/request-otp",
+      phone_number: profile.phone_number,
+    },
+    {
+      path: "/api/worker/auth/request-otp",
+      phone_number: profile.phone_number,
+    },
+  ]);
+  assert.match(container.textContent, /Your request was submitted/);
+  assert.equal(
+    Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent.includes("Resend available in")
+    ).disabled,
+    true
+  );
   await unmount();
 });
 
@@ -422,6 +566,21 @@ test("assignment list supports status filtering and pagination", async () => {
   await flushReact();
   assert.equal(calls.at(-1).searchParams.get("page"), "2");
   assert.match(container.textContent, /Page 2 street repair/);
+
+  const historyButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.trim() === "History"
+  );
+  await act(async () => historyButton.click());
+  await flushReact();
+  assert.equal(calls.at(-1).searchParams.get("is_current"), "false");
+  assert.equal(calls.at(-1).searchParams.get("page"), "1");
+
+  const allButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.trim() === "All"
+  );
+  await act(async () => allButton.click());
+  await flushReact();
+  assert.equal(calls.at(-1).searchParams.get("is_current"), null);
   await unmount();
 });
 
