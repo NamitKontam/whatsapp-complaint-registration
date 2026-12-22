@@ -1,7 +1,9 @@
 import importlib.util
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -11,6 +13,11 @@ from sqlalchemy import create_engine
 
 from app.core.config import get_settings
 from app.models.department import Department
+from app.models.inbound_whatsapp_event import (
+    InboundEventStatus,
+    InboundEventType,
+    InboundWhatsAppEvent,
+)
 from app.models.outbound_whatsapp_message import (
     OutboundMessageStatus,
     OutboundMessageType,
@@ -35,6 +42,26 @@ if _MIGRATION_SPEC is None or _MIGRATION_SPEC.loader is None:
     raise RuntimeError("Unable to load Worker invitation migration")
 _MIGRATION = importlib.util.module_from_spec(_MIGRATION_SPEC)
 _MIGRATION_SPEC.loader.exec_module(_MIGRATION)
+
+_INBOX_RETENTION_MIGRATION_PATH = (
+    Path(__file__).parents[1]
+    / "alembic"
+    / "versions"
+    / "9d7c1a4b8e63_tombstone_completed_inbox_payloads.py"
+)
+_INBOX_RETENTION_MIGRATION_SPEC = importlib.util.spec_from_file_location(
+    "completed_inbox_payload_retention_migration",
+    _INBOX_RETENTION_MIGRATION_PATH,
+)
+if (
+    _INBOX_RETENTION_MIGRATION_SPEC is None
+    or _INBOX_RETENTION_MIGRATION_SPEC.loader is None
+):
+    raise RuntimeError("Unable to load inbox payload retention migration")
+_INBOX_RETENTION_MIGRATION = importlib.util.module_from_spec(
+    _INBOX_RETENTION_MIGRATION_SPEC
+)
+_INBOX_RETENTION_MIGRATION_SPEC.loader.exec_module(_INBOX_RETENTION_MIGRATION)
 
 
 @pytest.fixture
@@ -126,8 +153,159 @@ def _run_downgrade(connection):
         _MIGRATION.downgrade()
 
 
+def _run_inbox_retention_downgrade(connection):
+    with Operations.context(MigrationContext.configure(connection)):
+        _INBOX_RETENTION_MIGRATION.downgrade()
+
+
 def _count_rows(connection, model):
     return connection.scalar(sa.select(sa.func.count()).select_from(model.__table__))
+
+
+def _insert_completed_inbox_tombstone(connection):
+    event_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    event_key = uuid.uuid4().hex + uuid.uuid4().hex
+    connection.execute(
+        sa.insert(InboundWhatsAppEvent).values(
+            id=event_id,
+            event_key=event_key,
+            event_type=InboundEventType.MESSAGE,
+            status=InboundEventStatus.COMPLETED,
+            whatsapp_message_id=f"wamid.downgrade-{uuid.uuid4().hex}",
+            sender_identifier=None,
+            provider_timestamp=now - timedelta(minutes=2),
+            event_payload=None,
+            attempt_count=1,
+            available_at=now - timedelta(minutes=1),
+            claimed_by=None,
+            lease_expires_at=None,
+            last_error=None,
+            created_at=now - timedelta(minutes=3),
+            updated_at=now - timedelta(minutes=1),
+            processed_at=now,
+        )
+    )
+    return event_id, event_key
+
+
+def _inbox_event_snapshot(connection, event_id):
+    return connection.execute(
+        sa.select(
+            InboundWhatsAppEvent.event_key,
+            InboundWhatsAppEvent.event_type,
+            InboundWhatsAppEvent.status,
+            InboundWhatsAppEvent.whatsapp_message_id,
+            InboundWhatsAppEvent.event_payload,
+            InboundWhatsAppEvent.provider_timestamp,
+            InboundWhatsAppEvent.created_at,
+            InboundWhatsAppEvent.updated_at,
+            InboundWhatsAppEvent.processed_at,
+        ).where(InboundWhatsAppEvent.id == event_id)
+    ).one()
+
+
+def _inbox_retention_schema_state(connection):
+    table = connection.scalar(
+        sa.text("SELECT to_regclass('public.inbound_whatsapp_events')")
+    )
+    payload_nullable = connection.scalar(
+        sa.text(
+            "SELECT is_nullable FROM information_schema.columns "
+            "WHERE table_schema = 'public' "
+            "AND table_name = 'inbound_whatsapp_events' "
+            "AND column_name = 'event_payload'"
+        )
+    )
+    constraint = connection.execute(
+        sa.text(
+            "SELECT convalidated, pg_get_constraintdef(oid) "
+            "FROM pg_constraint "
+            "WHERE conrelid = 'public.inbound_whatsapp_events'::regclass "
+            "AND conname = "
+            "'ck_inbound_whatsapp_events_payload_for_uncompleted'"
+        )
+    ).one_or_none()
+    index = connection.execute(
+        sa.text(
+            "SELECT ix.indisvalid, ix.indisready, ix.indislive, "
+            "pg_get_indexdef(i.oid) "
+            "FROM pg_index AS ix "
+            "JOIN pg_class AS i ON i.oid = ix.indexrelid "
+            "WHERE ix.indrelid = 'public.inbound_whatsapp_events'::regclass "
+            "AND i.relname = "
+            "'ix_inbound_whatsapp_events_completed_processed_at_id'"
+        )
+    ).one_or_none()
+    return table, payload_nullable, constraint, index
+
+
+def test_inbox_retention_downgrade_refuses_tombstones_without_partial_changes(
+    migration_connection,
+):
+    event_id, event_key = _insert_completed_inbox_tombstone(migration_connection)
+    event_before = _inbox_event_snapshot(migration_connection, event_id)
+    schema_before = _inbox_retention_schema_state(migration_connection)
+
+    with pytest.raises(
+        RuntimeError,
+        match="Cannot downgrade while completed inbox payload tombstones exist",
+    ):
+        _run_inbox_retention_downgrade(migration_connection)
+
+    assert _inbox_event_snapshot(migration_connection, event_id) == event_before
+    assert event_before.event_key == event_key
+    assert event_before.status is InboundEventStatus.COMPLETED
+    assert event_before.event_payload is None
+    assert _inbox_retention_schema_state(migration_connection) == schema_before
+    assert schema_before[0] is not None
+    assert schema_before[1] == "YES"
+    assert schema_before[2] is not None
+    assert schema_before[3] is not None
+    assert all(schema_before[3][:3])
+
+
+def test_inbox_retention_downgrade_runs_past_guard_for_empty_table(
+    migration_connection,
+    monkeypatch,
+):
+    assert _count_rows(migration_connection, InboundWhatsAppEvent) == 0
+    executed_index_sql = []
+    original_execute = _INBOX_RETENTION_MIGRATION.op.execute
+
+    def intercept_concurrent_index_drop(statement, *args, **kwargs):
+        sql = str(statement)
+        if "DROP INDEX CONCURRENTLY" in sql:
+            executed_index_sql.append(sql)
+            return None
+        return original_execute(statement, *args, **kwargs)
+
+    # Keep the migration fixture rollback-safe; PostgreSQL forbids CONCURRENTLY
+    # inside its transaction.
+    monkeypatch.setattr(
+        _INBOX_RETENTION_MIGRATION.op,
+        "get_context",
+        lambda: SimpleNamespace(autocommit_block=nullcontext),
+    )
+    monkeypatch.setattr(
+        _INBOX_RETENTION_MIGRATION.op,
+        "execute",
+        intercept_concurrent_index_drop,
+    )
+
+    _run_inbox_retention_downgrade(migration_connection)
+
+    assert executed_index_sql == [
+        (
+            "DROP INDEX CONCURRENTLY IF EXISTS "
+            "ix_inbound_whatsapp_events_completed_processed_at_id"
+        )
+    ]
+    schema_after = _inbox_retention_schema_state(migration_connection)
+    assert schema_after[0] is not None
+    assert schema_after[1] == "NO"
+    assert schema_after[2] is None
+    assert schema_after[3] is not None
 
 
 def test_worker_invitation_migration_downgrade_succeeds_when_empty(

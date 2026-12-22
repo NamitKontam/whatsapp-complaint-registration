@@ -231,8 +231,8 @@ async def test_invitation_delivery_callback_updates_correlated_outbox(
 
 
 def test_outbox_rejects_an_invitation_and_otp_as_multiple_sources(db_session):
-    worker, _, _ = _create_invitation(db_session)
-    now = datetime.now(UTC)
+    worker, existing_invitation, _ = _create_invitation(db_session)
+    now = existing_invitation.consent_granted_at + timedelta(seconds=1)
     invitation = WorkerInvitation(
         worker_id=worker.id,
         consent_granted_at=now,
