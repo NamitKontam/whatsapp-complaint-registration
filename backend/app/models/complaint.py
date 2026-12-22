@@ -153,3 +153,9 @@ class Complaint(Base):
     user = relationship("User", back_populates="complaints")
 
     messages = relationship("ComplaintMessage", back_populates="complaint")
+
+    worker_assignments = relationship(
+        "WorkerAssignment",
+        back_populates="complaint",
+        passive_deletes="all",
+    )

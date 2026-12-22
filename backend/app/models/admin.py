@@ -80,3 +80,10 @@ class Admin(Base):
         foreign_keys="DepartmentMembership.admin_id",
         passive_deletes="all",
     )
+
+    worker_assignments = relationship(
+        "WorkerAssignment",
+        back_populates="assigned_by_admin",
+        foreign_keys="WorkerAssignment.assigned_by_admin_id",
+        passive_deletes="all",
+    )

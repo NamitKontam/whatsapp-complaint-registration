@@ -63,3 +63,9 @@ class Worker(Base):
         "Department",
         back_populates="workers",
     )
+
+    assignments = relationship(
+        "WorkerAssignment",
+        back_populates="worker",
+        passive_deletes="all",
+    )
