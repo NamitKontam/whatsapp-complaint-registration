@@ -4,6 +4,7 @@ from app.models.admin_activity_log import (
     AdminActivityLog,
     AdminActivitySource,
 )
+from app.models.admin_login_rate_limit import AdminLoginRateLimitBucket
 from app.models.complaint import Complaint
 from app.models.complaint_category import ComplaintCategory
 from app.models.complaint_message import ComplaintMessage
@@ -38,6 +39,7 @@ __all__ = [
     "AdminActivityAction",
     "AdminActivityLog",
     "AdminActivitySource",
+    "AdminLoginRateLimitBucket",
     "AdminRole",
     "AssignmentSource",
     "Complaint",

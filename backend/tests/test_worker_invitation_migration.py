@@ -26,6 +26,7 @@ _MIGRATION_PATH = (
     / "versions"
     / "e4b7c2d9a1f6_worker_invitation_consent_outbox.py"
 )
+_LATEST_SCHEMA_REVISION = "f9a62c41d8e3"
 _MIGRATION_SPEC = importlib.util.spec_from_file_location(
     "worker_invitation_consent_outbox_migration",
     _MIGRATION_PATH,
@@ -56,7 +57,7 @@ def migration_connection(test_engine):
                 current_revision = connection.scalar(
                     sa.text("SELECT version_num FROM alembic_version")
                 )
-                if current_revision != _MIGRATION.revision:
+                if current_revision != _LATEST_SCHEMA_REVISION:
                     raise RuntimeError(
                         "Migration tests require the latest schema revision"
                     )

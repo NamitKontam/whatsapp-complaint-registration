@@ -7,6 +7,10 @@ from typing import Literal
 from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_DEVELOPMENT_ADMIN_LOGIN_RATE_LIMIT_SECRET = (
+    "development-only-admin-login-rate-limit-key"
+)
+
 
 class Settings(BaseSettings):
     # Application settings
@@ -22,6 +26,24 @@ class Settings(BaseSettings):
         default=30,
         gt=0,
         le=1440,
+    )
+    admin_login_rate_limit_secret: SecretStr = SecretStr(
+        _DEVELOPMENT_ADMIN_LOGIN_RATE_LIMIT_SECRET
+    )
+    admin_login_rate_limit_window_seconds: int = Field(
+        default=900,
+        gt=0,
+        le=86400,
+    )
+    admin_login_account_ip_failure_limit: int = Field(
+        default=5,
+        gt=0,
+        le=1000,
+    )
+    admin_login_ip_failure_limit: int = Field(
+        default=30,
+        gt=0,
+        le=10000,
     )
 
     # Worker authentication / JWT configuration
@@ -204,6 +226,35 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_worker_otp_settings(self):
+        admin_rate_limit_secret = self.admin_login_rate_limit_secret.get_secret_value()
+        if len(admin_rate_limit_secret.encode("utf-8")) < 32:
+            raise ValueError(
+                "ADMIN_LOGIN_RATE_LIMIT_SECRET must contain at least 32 bytes"
+            )
+        if admin_rate_limit_secret in {
+            self.jwt_secret_key,
+            self.worker_jwt_secret_key.get_secret_value()
+            if self.worker_jwt_secret_key is not None
+            else None,
+            self.worker_otp_digest_secret.get_secret_value()
+            if self.worker_otp_digest_secret is not None
+            else None,
+            self.worker_otp_encryption_key.get_secret_value()
+            if self.worker_otp_encryption_key is not None
+            else None,
+        }:
+            raise ValueError(
+                "ADMIN_LOGIN_RATE_LIMIT_SECRET must differ from "
+                "authentication and Worker OTP digest secrets"
+            )
+        if self.app_env.strip().casefold() in {"production", "prod"} and (
+            admin_rate_limit_secret == _DEVELOPMENT_ADMIN_LOGIN_RATE_LIMIT_SECRET
+        ):
+            raise ValueError(
+                "ADMIN_LOGIN_RATE_LIMIT_SECRET must be explicitly configured "
+                "in production"
+            )
+
         worker_jwt_secret = self.worker_jwt_secret_key
         if worker_jwt_secret is not None:
             worker_jwt_value = worker_jwt_secret.get_secret_value()

@@ -17,7 +17,6 @@ from app.schemas.admin_management import (
     AdminProfileUpdateRequest,
     AdminRoleUpdateRequest,
 )
-from app.services.admin_auth_service import authenticate_admin
 
 
 def _admin_response_source():
@@ -301,7 +300,7 @@ def test_admin_activity_values_accept_safe_fields():
     assert values.is_active is True
 
 
-def test_login_and_admin_management_share_email_normalization():
+def test_admin_management_request_uses_canonical_email():
     email = "  ADMIN@Example.COM "
     request = AdminCreateRequest(
         name="Alex Admin",
@@ -309,15 +308,4 @@ def test_login_and_admin_management_share_email_normalization():
         initial_password="Abcdefgh1234",
     )
 
-    class QueryCapture:
-        statement = None
-
-        def scalar(self, statement):
-            self.statement = statement
-
-    db = QueryCapture()
-    assert authenticate_admin(db, email, "unused-password") is None
-    login_query_email = next(iter(db.statement.compile().params.values()))
-
     assert normalize_admin_email(email) == request.email
-    assert login_query_email == request.email

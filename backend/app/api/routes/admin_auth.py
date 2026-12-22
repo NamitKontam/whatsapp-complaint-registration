@@ -58,14 +58,22 @@ async def admin_auth_validation_exception_handler(
 )
 def admin_login(
     login_data: AdminLoginRequest,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> AdminLoginResponse:
     """Authenticate an admin and return an access token."""
+
+    if request.client is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unable to determine client address",
+        )
 
     admin: Admin | None = authenticate_admin(
         db=db,
         email=str(login_data.email),
         password=login_data.password,
+        client_ip=request.client.host,
     )
 
     if admin is None:

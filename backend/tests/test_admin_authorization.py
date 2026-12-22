@@ -84,7 +84,7 @@ def superadmin_guard_client(db_session, monkeypatch):
         }
 
     test_app.dependency_overrides[get_db] = lambda: db_session
-    with TestClient(test_app) as client:
+    with TestClient(test_app, client=("127.0.0.1", 50000)) as client:
         yield client
     test_app.dependency_overrides.clear()
 
