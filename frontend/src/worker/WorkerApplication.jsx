@@ -123,6 +123,10 @@ function WorkerProtectedRoutes() {
           element={<WorkerAssignmentDetailPage />}
         />
       </Route>
+      <Route
+        path="*"
+        element={<Navigate to="/worker/assignments" replace />}
+      />
     </Routes>
   );
 }
@@ -130,13 +134,9 @@ function WorkerProtectedRoutes() {
 function WorkerRoutes() {
   return (
     <Routes>
-      <Route path="/worker/login" element={<WorkerLoginGate />} />
-      <Route path="/worker/verify-otp" element={<WorkerVerifyGate />} />
-      <Route path="/worker/*" element={<WorkerProtectedRoutes />} />
-      <Route
-        path="*"
-        element={<Navigate to="/worker/login" replace />}
-      />
+      <Route path="login" element={<WorkerLoginGate />} />
+      <Route path="verify-otp" element={<WorkerVerifyGate />} />
+      <Route path="*" element={<WorkerProtectedRoutes />} />
     </Routes>
   );
 }

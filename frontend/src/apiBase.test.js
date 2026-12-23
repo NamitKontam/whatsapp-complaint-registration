@@ -161,7 +161,7 @@ test("Admin and Worker route namespaces remain independent", async () => {
 
   assert.match(routerSource, /path:\s*"\/worker\/\*"/);
   assert.match(routerSource, /path:\s*"\*"/);
-  assert.match(workerSource, /path="\/worker\/login"/);
-  assert.match(workerSource, /path="\/worker\/verify-otp"/);
-  assert.match(workerSource, /path="\/worker\/\*"/);
+  assert.match(workerSource, /path="login"/);
+  assert.match(workerSource, /path="verify-otp"/);
+  assert.match(workerSource, /path="\*"/);
 });

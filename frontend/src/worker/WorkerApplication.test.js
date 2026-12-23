@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { act, createElement } from "react";
 import { JSDOM } from "jsdom";
-import { matchRoutes, MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { createServer } from "vite";
 
 let server;
 let createRoot;
+let RootRoutes;
 let WorkerAuthProvider;
-let WorkerApplication;
 let WorkerLoginPage;
 let WorkerVerifyOtpPage;
 let WorkerAssignmentsPage;
@@ -131,6 +131,14 @@ function createRoutedHarness(initialPath, routes) {
   );
 }
 
+function createRootHarness(initialPath) {
+  return createElement(
+    MemoryRouter,
+    { initialEntries: [initialPath] },
+    createElement(RootRoutes)
+  );
+}
+
 function createDetailHarness() {
   return createRoutedHarness("/worker/assignments/assignment-1", [
     [
@@ -165,18 +173,17 @@ before(async () => {
   });
   const modules = await Promise.all([
     server.ssrLoadModule("/src/worker/WorkerAuthContext.jsx"),
-    server.ssrLoadModule("/src/worker/WorkerApplication.jsx"),
     server.ssrLoadModule("/src/worker/WorkerLoginPage.jsx"),
     server.ssrLoadModule("/src/worker/WorkerVerifyOtpPage.jsx"),
     server.ssrLoadModule("/src/worker/WorkerAssignmentsPage.jsx"),
     server.ssrLoadModule("/src/worker/WorkerAssignmentDetailPage.jsx"),
   ]);
   WorkerAuthProvider = modules[0].WorkerAuthProvider;
-  WorkerApplication = modules[1].default;
-  WorkerLoginPage = modules[2].default;
-  WorkerVerifyOtpPage = modules[3].default;
-  WorkerAssignmentsPage = modules[4].default;
-  WorkerAssignmentDetailPage = modules[5].default;
+  WorkerLoginPage = modules[1].default;
+  WorkerVerifyOtpPage = modules[2].default;
+  WorkerAssignmentsPage = modules[3].default;
+  WorkerAssignmentDetailPage = modules[4].default;
+  ({ RootRoutes } = await server.ssrLoadModule("/src/AppRouter.jsx"));
 });
 
 after(async () => {
@@ -290,13 +297,7 @@ test("Worker sign out clears only the Worker session", async () => {
     throw new Error(`Unexpected request: ${url.pathname}`);
   };
 
-  await render(
-    createElement(
-      MemoryRouter,
-      { initialEntries: ["/worker/assignments"] },
-      createElement(WorkerApplication)
-    )
-  );
+  await render(createRootHarness("/worker/assignments"));
   await flushReact();
   const profileMenu = container.querySelector(
     'summary[aria-label="Worker profile menu"]'
@@ -455,13 +456,7 @@ test("an expired Worker token returns to Worker login without clearing Admin aut
   globalThis.fetch = async () =>
     jsonResponse({ detail: "Unauthorized" }, 401);
 
-  await render(
-    createElement(
-      MemoryRouter,
-      { initialEntries: ["/worker/assignments"] },
-      createElement(WorkerApplication)
-    )
-  );
+  await render(createRootHarness("/worker/assignments"));
   await flushReact();
 
   assert.match(container.textContent, /Sign in to your workspace/);
@@ -492,13 +487,7 @@ test("a restored Worker session loads only the Worker's assignments", async () =
     throw new Error(`Unexpected request: ${url.pathname}`);
   };
 
-  await render(
-    createElement(
-      MemoryRouter,
-      { initialEntries: ["/worker/assignments"] },
-      createElement(WorkerApplication)
-    )
-  );
+  await render(createRootHarness("/worker/assignments"));
   await flushReact();
 
   assert.match(container.textContent, /My assignments/);
@@ -870,22 +859,7 @@ test("root routing keeps Worker and Admin applications and authentication isolat
   });
 
   try {
-    const { ROOT_ROUTE_CONFIG } = await server.ssrLoadModule(
-      "/src/AppRouter.jsx"
-    );
-    const workerRoute = matchRoutes(ROOT_ROUTE_CONFIG, "/worker/login");
-    assert.equal(workerRoute[0].route.element.type.name, "WorkerApplication");
-    assert.equal(
-      workerRoute[0].route.element.type().type.name,
-      "WorkerAuthProvider"
-    );
-    await render(
-      createElement(
-        MemoryRouter,
-        { initialEntries: ["/worker/login"] },
-        workerRoute[0].route.element
-      )
-    );
+    await render(createRootHarness("/worker/login"));
     await flushReact();
     assert.match(container.textContent, /Sign in to your workspace/);
     assert.equal(adminTokenReads, 0);
@@ -893,27 +867,13 @@ test("root routing keeps Worker and Admin applications and authentication isolat
     await unmount();
 
     storage.removeItem("admin_token");
-    const adminRoute = matchRoutes(ROOT_ROUTE_CONFIG, "/admin");
-    assert.equal(adminRoute[0].route.element.type.name, "AdminApplication");
-    assert.equal(
-      adminRoute[0].route.element.type().type.name,
-      "AuthProvider"
-    );
-    await render(
-      adminRoute[0].route.element
-    );
+    await render(createRootHarness("/admin"));
     await flushReact();
     assert.match(document.body.textContent, /Admin Login/);
     await unmount();
 
     const readsAfterAdminUnmount = adminTokenReads;
-    await render(
-      createElement(
-        MemoryRouter,
-        { initialEntries: ["/worker/login"] },
-        workerRoute[0].route.element
-      )
-    );
+    await render(createRootHarness("/worker/login"));
     await flushReact();
     assert.match(container.textContent, /Sign in to your workspace/);
     assert.equal(adminTokenReads, readsAfterAdminUnmount);
@@ -932,4 +892,69 @@ test("root routing keeps Worker and Admin applications and authentication isolat
       delete globalThis.localStorage;
     }
   }
+});
+
+test("RootRoutes matches Worker login and OTP paths under the Worker parent route", async () => {
+  dom.window.sessionStorage.clear();
+
+  await render(createRootHarness("/worker/login"));
+  await flushReact();
+  assert.match(container.textContent, /Sign in to your workspace/);
+  await unmount();
+
+  await render(createRootHarness("/worker/verify-otp"));
+  await flushReact();
+  assert.match(container.textContent, /Sign in to your workspace/);
+  await unmount();
+
+  dom.window.sessionStorage.setItem("worker_pending_phone", profile.phone_number);
+  dom.window.sessionStorage.setItem("worker_otp_requested_at", "1234");
+  await render(createRootHarness("/worker/verify-otp"));
+  await flushReact();
+  assert.match(container.textContent, /Enter your OTP/);
+  await unmount();
+  dom.window.sessionStorage.clear();
+});
+
+test("RootRoutes protects assignments and redirects unknown Worker paths", async () => {
+  dom.window.sessionStorage.clear();
+
+  await render(createRootHarness("/worker/assignments"));
+  await flushReact();
+  assert.match(container.textContent, /Sign in to your workspace/);
+  await unmount();
+
+  await render(createRootHarness("/worker/unknown"));
+  await flushReact();
+  assert.match(container.textContent, /Sign in to your workspace/);
+  await unmount();
+
+  dom.window.sessionStorage.setItem(
+    "worker_access_token",
+    "worker-session-token"
+  );
+  globalThis.fetch = async (input) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path === "/api/worker/me") return jsonResponse(profile);
+    if (path === "/api/worker/assignments") {
+      return jsonResponse({
+        items: [],
+        total: 0,
+        page: 1,
+        page_size: 20,
+      });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  await render(createRootHarness("/worker/assignments"));
+  await flushReact();
+  assert.match(container.textContent, /My assignments/);
+  await unmount();
+
+  await render(createRootHarness("/worker/unknown"));
+  await flushReact();
+  assert.match(container.textContent, /My assignments/);
+  await unmount();
+  dom.window.sessionStorage.clear();
 });
