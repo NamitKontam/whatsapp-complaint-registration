@@ -1,3 +1,5 @@
+import { buildApiUrl } from "../apiBase.js";
+
 function getRequestHeaders(token, options) {
   const headers = {
     "Content-Type": "application/json",
@@ -12,7 +14,7 @@ function getRequestHeaders(token, options) {
 
 async function fetchApiResponse(url, token, options = {}) {
   const headers = getRequestHeaders(token, options);
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(buildApiUrl(url), { ...options, headers });
   if (!res.ok) {
     const errorBody = await res.json().catch(() => ({}));
     const detail = errorBody?.detail ?? null;

@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.admin_auth import (
     admin_auth_validation_exception_handler,
@@ -78,6 +79,24 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+def add_cors_middleware(
+    target_app: FastAPI,
+    allowed_origins: tuple[str, ...],
+) -> None:
+    if allowed_origins:
+        target_app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(allowed_origins),
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "Accept"],
+        )
+
+
+_settings = get_settings()
+add_cors_middleware(app, _settings.get_cors_allowed_origins())
 
 app.add_exception_handler(
     RequestValidationError,

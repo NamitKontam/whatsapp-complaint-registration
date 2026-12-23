@@ -11,6 +11,7 @@ import {
   updateCurrentAdminProfile as updateCurrentAdminProfileApi,
 } from "../services/adminApi";
 import { requestAdminProfile } from "../services/adminProfile";
+import { buildApiUrl } from "../apiBase.js";
 
 const AuthContext = createContext(null);
 
@@ -108,7 +109,7 @@ export function AuthProvider({ children }) {
 
   const login = useCallback(async (email, password) => {
     if (isMountedRef.current) setLoginNotice("");
-    const res = await fetch("/api/admin/auth/login", {
+    const res = await fetch(buildApiUrl("/api/admin/auth/login"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),

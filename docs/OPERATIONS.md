@@ -7,7 +7,7 @@ configured or tested.
 ## Database migrations
 
 Alembic has one linear history from `d25fde604a81` to the current head
-`ca71e9b60d42`. FastAPI startup validates configuration and starts workers; it
+`9d7c1a4b8e63`. FastAPI startup validates configuration and starts workers; it
 does not run migrations. Run migrations as a separate, controlled release step
 before deploying application code that requires the new schema.
 
@@ -25,7 +25,16 @@ production settings required by configuration validation, including
    PostgreSQL TLS, network access, and connection limits in the hosting
    environment.
 2. Before a release, verify the migration URL targets the intended database
-   and that a recent database and media backup exists.
+   and schema, and that a recent database and media backup exists. Using the
+   same approved connection target, confirm:
+
+   ```sql
+   SELECT current_database(), current_schema();
+   SHOW search_path;
+   ```
+
+   Compare the result with the deployment change record; do not log the
+   connection URL or its credentials.
 3. From `backend/`, with the intended production environment and migration
    credentials injected by the deployment secret manager, run:
 
@@ -33,16 +42,139 @@ production settings required by configuration validation, including
    alembic upgrade head
    alembic current
    alembic heads
+   alembic check
    ```
 
 4. Confirm the current revision equals the sole head before rolling out the
-   application. Do not run these commands against development or test URLs.
+   application. `alembic check` should report no new upgrade operations. Verify
+   the migration URL's database and schema target through the approved secret
+   manager and database connection metadata; never print the URL or credentials
+   into deployment logs. Do not run these commands against development or test
+   URLs.
 
-The current PostgreSQL test database is at `ca71e9b60d42`. An Alembic model
-check reports existing drift: the database has
-`uq_complaints_one_draft_per_user`, which current model metadata does not
-declare. Do not use autogeneration to remove it without a separate review.
-Production schema parity has not been verified.
+The isolated PostgreSQL test database is currently at `9d7c1a4b8e63`, and
+`alembic check` reports no new upgrade operations there. The complaint draft
+partial unique index is declared in current model metadata. Production schema
+parity has not been verified.
+
+### Fresh installation and historical downgrade replay
+
+A clean PostgreSQL 16.1 database was upgraded from base to `9d7c1a4b8e63`
+successfully. On that same disposable database, downgrading all the way to
+`base` succeeded but left the PostgreSQL enum types `complaint_status`,
+`conversation_state`, and `message_type` behind. Re-upgrading then failed in
+`d25fde604a81` with `DuplicateObject: type "complaint_status" already exists`.
+
+The initial `d25fde604a81` upgrade creates `complaint_status` inline through
+`sa.Enum`. Its downgrade drops the tables but does not drop the named enum
+types. In addition, `b6c4d93e2a11` recreates `complaint_status` while removing
+the `ABANDONED` value. Therefore, the failure occurs after a full
+downgrade-to-base/re-upgrade sequence, not during the first upgrade of a clean
+database. The Alembic history is linear, but downgrading to base does not return
+the database to a genuinely clean state.
+
+Do not use `alembic downgrade base` as a database reset procedure or manually
+drop these types from a shared database. Use a newly provisioned disposable
+database for a clean install. If a database has already been downgraded to base
+and must be replayed, stop and obtain a separately reviewed recovery plan that
+checks the exact remaining objects and dependencies. Do not edit the applied
+historical migrations in place.
+
+### Recovering the concurrent retention index
+
+Revision `9d7c1a4b8e63` creates
+`public.ix_inbound_whatsapp_events_completed_processed_at_id` concurrently.
+An interrupted concurrent build can leave an index object with the correct name
+but `indisvalid = false`. Because the migration uses `IF NOT EXISTS`, retrying
+it may skip that invalid object; the migration revision alone does not prove
+that the index is usable.
+
+First inspect the catalog on the intended database:
+
+```sql
+SELECT n.nspname AS schema_name, t.relname AS table_name,
+       i.relname AS index_name, ix.indisvalid, ix.indisready, ix.indislive,
+       pg_get_indexdef(i.oid) AS index_definition
+FROM pg_index AS ix
+JOIN pg_class AS i ON i.oid = ix.indexrelid
+JOIN pg_class AS t ON t.oid = ix.indrelid
+JOIN pg_namespace AS n ON n.oid = t.relnamespace
+WHERE n.nspname = 'public'
+  AND t.relname = 'inbound_whatsapp_events'
+  AND i.relname = 'ix_inbound_whatsapp_events_completed_processed_at_id';
+```
+
+The expected index is a non-unique btree on `(processed_at, id)` with predicate
+`status = 'COMPLETED' AND processed_at IS NOT NULL`; `indisvalid`,
+`indisready`, and `indislive` must all be true. If an index build is still
+active, wait for it to finish and inspect the result again. Check for an active
+build with:
+
+```sql
+SELECT pid, phase, command, relid::regclass AS table_name
+FROM pg_stat_progress_create_index
+WHERE relid = 'public.inbound_whatsapp_events'::regclass;
+```
+
+Do not drop a valid index or an object whose definition has not been verified.
+
+If the same-named index is confirmed invalid, coordinate with the database
+owner, ensure no migration/index build is active, and pause cleanup if its
+queries would impose unacceptable load without the index. On the approved
+target only, remove that invalid object outside a transaction:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS
+  public.ix_inbound_whatsapp_events_completed_processed_at_id;
+```
+
+If Alembic is still at parent revision `ca71e9b60d42`, rerun the controlled
+`alembic upgrade head`. If Alembic is already at `9d7c1a4b8e63`, the migration
+will not run again; have the DBA recreate the exact index concurrently, or use
+a separately reviewed forward migration. In either case, verify the catalog
+flags and definition again. `alembic check` is not a substitute for checking
+index validity. No index drop or rebuild is part of routine application
+startup.
+
+### Completed inbox payload retention
+
+Retention is disabled unless
+`WHATSAPP_INBOX_COMPLETED_PAYLOAD_RETENTION_DAYS` is explicitly set to a
+positive, policy-approved value. Do not enable a period until the data owner
+has approved it; the commented `30`-day example in `backend/.env.example` is
+not an active default. The other settings are:
+
+- `WHATSAPP_INBOX_CLEANUP_BATCH_SIZE` — defaults to `100` (maximum `5000`).
+- `WHATSAPP_INBOX_CLEANUP_INTERVAL_SECONDS` — defaults to `3600`.
+
+When enabled, each application process starts one cleanup loop. Multiple
+replicas coordinate with PostgreSQL row locks and `SKIP LOCKED`. Each committed
+batch only tombstones old `COMPLETED` events with no claim or lease; pending,
+processing, retry-scheduled, and failed events are not eligible. The row is
+retained, while `event_payload` and `sender_identifier` are set to SQL NULL.
+Event IDs and keys, WhatsApp message IDs, event type and status, received,
+provider, and processing timestamps, and foreign-key references remain. This
+preserves duplicate suppression, outbound references, and complaint timeline
+timestamps.
+
+Tombstoning irreversibly removes the stored normalized payload and sender
+identifier from the live database. Cleanup logs only completed counts and
+exception types, not event contents or personal information. Monitor application
+logs for `Completed inbox event payloads tombstoned: count=...` and
+`Inbox payload cleanup failed: error_type=...`; alert on repeated failures and
+investigate sustained cleanup lag. A zero count is not logged. The readiness
+probe checks database connectivity, not cleanup-worker health, so it cannot
+confirm that retention is running.
+
+Account for backups and WAL/PITR in the approved retention policy: they may
+retain payloads after the live row has been tombstoned. To recover a payload,
+restore an appropriate pre-cleanup backup or point in time to an isolated
+recovery database and extract it through an approved process; do not overwrite
+the live database to recover a single event. The `9d7c1a4b8e63` downgrade
+explicitly refuses while any `event_payload IS NULL` row exists. Even if that
+guard were bypassed, a downgrade cannot restore the removed payloads. Treat
+that migration as non-reversible after tombstones exist and use a forward fix
+rather than attempting to reconstruct data.
 
 ### Downgrade and rollback safety
 
@@ -68,8 +200,9 @@ data was restored.
   metadata.
 - Some later revisions explicitly refuse downgrade when their new data is
   present, including durable inbox events, pending/outbox reconciliation state,
-  Worker invitation rows, and unsupported-message rows. Other revisions drop
-  newly added columns or tables or map newer enum states to older states.
+  Worker invitation rows, unsupported-message rows, and completed inbox
+  payload tombstones. Other revisions drop newly added columns or tables or map
+  newer enum states to older states.
   Review each exact revision and its guard before considering rollback.
 - The only PostgreSQL migration integration suite currently present exercises
   the Worker invitation migration using a transaction against the isolated test
@@ -100,12 +233,35 @@ absolute `MEDIA_STORAGE_DIR`.
 
 ### Proxy, frontend, and process startup
 
-The frontend uses same-origin relative `/api/...` URLs, and Vite proxies `/api`
-to the local backend during development. Production can therefore serve the
-frontend and proxy `/api` through one HTTPS origin without CORS. The backend
-does not install CORS middleware or define an origin allowlist. If the frontend
-must use a separate origin, add and review an explicit CORS allowlist before
-deployment; do not use wildcard origins with credentials.
+The frontend uses relative `/api/...` URLs by default. Vite continues to proxy
+`/api` to `http://127.0.0.1:8000` during local development. For a separate
+Vercel origin, set `VITE_API_BASE_URL` in the Vercel build environment to the
+exact ngrok HTTPS backend origin, for example
+`https://staging-example.ngrok.app`, without a trailing slash or `/api`.
+Both Admin and Worker clients use this origin while preserving separate bearer
+authentication.
+
+Set `CORS_ALLOWED_ORIGINS` in FastAPI to the exact Vercel origin, for example
+`https://complaints-staging.vercel.app`. Multiple origins can be comma-separated.
+Wildcard origins are rejected, credentialed CORS is disabled, and production
+startup fails without an explicit allowlist. Configure the exact Vercel preview
+or production origin separately; do not add wildcard Vercel domains.
+
+Frontend variables are public build-time values. Never put database URLs,
+JWT secrets, Meta tokens, webhook secrets, OTP keys, or migration credentials
+in `VITE_*` variables.
+
+When an ngrok URL changes, update `VITE_API_BASE_URL` and redeploy the Vercel
+frontend, then update `CORS_ALLOWED_ORIGINS` and restart FastAPI if the old
+origin value is removed. Meta webhook callback configuration must also be updated
+to the current public ngrok HTTPS URL.
+
+For the local staging setup, ngrok is the immediate network hop to Uvicorn.
+Do not assume or configure its loopback/network peer address until it is
+observed locally. Leave `TRUSTED_PROXY_IPS` empty initially and keep Uvicorn
+proxy-header handling disabled. If forwarding real client IPs is deliberately
+enabled later, test the immediate peer and configure only that exact peer
+network; never trust a broad private range.
 
 For direct exposure, leave `TRUSTED_PROXY_IPS` empty. Behind a reverse proxy,
 configure only the actual proxy IPs/CIDRs and have the proxy overwrite or

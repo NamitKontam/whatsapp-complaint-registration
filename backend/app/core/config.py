@@ -5,6 +5,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -21,6 +22,7 @@ class Settings(BaseSettings):
     app_name: str = "WhatsApp Complaint Registration System"
     app_env: str = "development"
     trusted_proxy_ips: str = ""
+    cors_allowed_origins: str = ""
 
     # Admin authentication / JWT configuration
     jwt_secret_key: str | None = None
@@ -273,6 +275,110 @@ class Settings(BaseSettings):
 
         return ",".join(str(network) for network in networks)
 
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def validate_cors_allowed_origins(cls, value: str) -> str:
+        if not value.strip():
+            return ""
+
+        origins = []
+        for entry in value.split(","):
+            origin = entry.strip()
+            if not origin:
+                raise ValueError(
+                    "CORS_ALLOWED_ORIGINS must be a comma-separated list "
+                    "of exact HTTP or HTTPS origins"
+                )
+            if "*" in origin:
+                raise ValueError("CORS_ALLOWED_ORIGINS does not allow wildcard origins")
+
+            try:
+                parsed = urlsplit(origin)
+            except ValueError:
+                raise ValueError(
+                    "CORS_ALLOWED_ORIGINS contains an invalid origin"
+                ) from None
+
+            if (
+                parsed.scheme.lower() not in {"http", "https"}
+                or not parsed.netloc
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in {"", "/"}
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(
+                    "CORS_ALLOWED_ORIGINS must contain exact origins "
+                    "without credentials, paths, query strings, or fragments"
+                )
+
+            authority = parsed.netloc.rsplit("@", maxsplit=1)[-1]
+            if authority.endswith(":"):
+                raise ValueError("CORS_ALLOWED_ORIGINS contains an invalid origin")
+
+            hostname = parsed.hostname
+            try:
+                host_address = ipaddress.ip_address(hostname)
+            except ValueError:
+                if ":" in hostname:
+                    raise ValueError(
+                        "CORS_ALLOWED_ORIGINS contains an invalid host"
+                    ) from None
+                try:
+                    ascii_hostname = hostname.encode("idna").decode("ascii")
+                except UnicodeError:
+                    raise ValueError(
+                        "CORS_ALLOWED_ORIGINS contains an invalid host"
+                    ) from None
+                if (
+                    len(ascii_hostname) > 253
+                    or re.fullmatch(
+                        r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                        r"\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                        r"\.?",
+                        ascii_hostname,
+                    )
+                    is None
+                ):
+                    raise ValueError(
+                        "CORS_ALLOWED_ORIGINS contains an invalid host"
+                    ) from None
+                if re.fullmatch(r"[0-9.]+", ascii_hostname):
+                    try:
+                        ipaddress.IPv4Address(ascii_hostname.rstrip("."))
+                    except ValueError:
+                        raise ValueError(
+                            "CORS_ALLOWED_ORIGINS contains an invalid host"
+                        ) from None
+            else:
+                if host_address.version == 6 and not authority.startswith("["):
+                    raise ValueError("CORS_ALLOWED_ORIGINS contains an invalid host")
+
+            try:
+                port = parsed.port
+            except ValueError:
+                raise ValueError(
+                    "CORS_ALLOWED_ORIGINS contains an invalid origin"
+                ) from None
+            if port is not None and not 0 < port <= 65535:
+                raise ValueError("CORS_ALLOWED_ORIGINS contains an invalid origin")
+
+            normalized = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+            origins.append(normalized.rstrip("/"))
+
+        return ",".join(dict.fromkeys(origins))
+
+    def get_cors_allowed_origins(self) -> tuple[str, ...]:
+        if not self.cors_allowed_origins:
+            return ()
+        return tuple(
+            origin.strip()
+            for origin in self.cors_allowed_origins.split(",")
+            if origin.strip()
+        )
+
     @field_validator("worker_portal_entry_url")
     @classmethod
     def reject_portal_url_credentials(cls, value: AnyHttpUrl | None):
@@ -444,6 +550,8 @@ class Settings(BaseSettings):
             return
 
         missing = []
+        if not self.cors_allowed_origins.strip():
+            missing.append("CORS_ALLOWED_ORIGINS")
         if self.jwt_secret_key is None or not self.jwt_secret_key.strip():
             missing.append("JWT_SECRET_KEY")
         if (

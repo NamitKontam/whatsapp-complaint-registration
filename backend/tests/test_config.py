@@ -29,6 +29,7 @@ _WHATSAPP_VERIFY_TOKEN = "webhook-verification-production-token-32"
 def _production_settings(**overrides):
     values = {
         "app_env": "production",
+        "cors_allowed_origins": "https://complaints-staging.vercel.app",
         "jwt_secret_key": _ADMIN_JWT_SECRET,
         "worker_jwt_secret_key": _WORKER_JWT_SECRET,
         "admin_login_rate_limit_secret": _ADMIN_RATE_SECRET,
@@ -299,3 +300,46 @@ def test_invitation_configuration_is_optional_but_must_be_complete():
         worker_portal_entry_url="https://portal.example/worker/login",
     )
     assert configured.worker_portal_entry_url.scheme == "https"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "*",
+        "https://*.vercel.app",
+        "vercel.app",
+        "https://:8000",
+        "https://example.com:",
+        "https://example.com:invalid",
+        "https://example.com:65536",
+        "https://exa mple.com",
+        "https://example..com",
+        "https://[not-ipv6]",
+        "https://example.com/api",
+        "https://user@example.com",
+        "https://example.com?tenant=1",
+    ],
+)
+def test_cors_allowed_origins_rejects_invalid_or_wildcard_origins(origin):
+    with pytest.raises(ValidationError, match="CORS_ALLOWED_ORIGINS"):
+        Settings(_env_file=None, app_env="development", cors_allowed_origins=origin)
+
+
+def test_cors_allowed_origins_supports_multiple_exact_origins():
+    settings = Settings(
+        _env_file=None,
+        app_env="development",
+        cors_allowed_origins=(
+            "https://complaints-staging.vercel.app,http://localhost:5173/"
+        ),
+    )
+
+    assert settings.get_cors_allowed_origins() == (
+        "https://complaints-staging.vercel.app",
+        "http://localhost:5173",
+    )
+
+
+def test_production_requires_explicit_cors_allowed_origins():
+    with pytest.raises(ValidationError, match="CORS_ALLOWED_ORIGINS"):
+        _production_settings(cors_allowed_origins="")

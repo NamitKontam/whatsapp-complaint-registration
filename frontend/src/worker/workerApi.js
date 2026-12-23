@@ -1,4 +1,5 @@
-import { getWorkerAccessToken } from "./workerSession";
+import { getWorkerAccessToken } from "./workerSession.js";
+import { buildApiUrl } from "../apiBase.js";
 
 const WORKER_API_PREFIX = "/api/worker/";
 
@@ -25,7 +26,7 @@ async function workerRequest(
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const response = await fetch(path, {
+  const response = await fetch(buildApiUrl(path), {
     method,
     headers,
     body,
