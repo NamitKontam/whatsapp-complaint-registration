@@ -1,0 +1,9 @@
+# Frontend (Vite + React JS + Tailwind CSS) dependencies
+# Install inside frontend/ with: npm install
+react==18.3.1
+react-dom==18.3.1
+lucide-react==0.468.0
+vite==6.0.5
+@vitejs/plugin-react==4.3.4
+tailwindcss==4.0.0
+@tailwindcss/vite==4.0.0

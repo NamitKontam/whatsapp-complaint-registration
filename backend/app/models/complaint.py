@@ -3,7 +3,17 @@ import uuid
 from datetime import datetime
 from enum import Enum
 
-from sqlalchemy import DateTime, ForeignKey, String, Uuid, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    Uuid,
+    func,
+    text,
+)
 from sqlalchemy import Enum as SQLAlchemyEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -18,6 +28,10 @@ class ComplaintStatus(str, Enum):
     REJECTED = "REJECTED"
     ABANDONED = "ABANDONED"
 
+    @property
+    def display_name(self) -> str:
+        return self.value.replace("_", " ").title()
+
 
 class ConversationState(str, Enum):
     AWAITING_COMPLAINT = "AWAITING_COMPLAINT"
@@ -28,6 +42,44 @@ class ConversationState(str, Enum):
 
 class Complaint(Base):
     __tablename__ = "complaints"
+    __table_args__ = (
+        CheckConstraint(
+            "(department_id IS NULL AND category_id IS NULL) OR "
+            "(department_id IS NOT NULL AND category_id IS NOT NULL)",
+            name="ck_complaints_department_category_pair",
+        ),
+        CheckConstraint(
+            "department_id IS NOT NULL OR assigned_admin_id IS NULL",
+            name="ck_complaints_assignment_requires_department",
+        ),
+        ForeignKeyConstraint(
+            ["department_id", "category_id"],
+            [
+                "department_categories.department_id",
+                "department_categories.category_id",
+            ],
+            name="fk_complaints_department_category",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["department_id", "assigned_admin_id"],
+            [
+                "department_memberships.department_id",
+                "department_memberships.admin_id",
+            ],
+            name="fk_complaints_department_assigned_admin",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_complaints_department_id", "department_id"),
+        Index("ix_complaints_category_id", "category_id"),
+        Index("ix_complaints_assigned_admin_id", "assigned_admin_id"),
+        Index(
+            "uq_complaints_one_draft_per_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status = 'DRAFT'"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -45,6 +97,36 @@ class Complaint(Base):
         ForeignKey("users.id"),
         nullable=False,
         index=True,
+    )
+
+    department_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "departments.id",
+            name="fk_complaints_department",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    )
+
+    category_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "complaint_categories.id",
+            name="fk_complaints_category",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    )
+
+    assigned_admin_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "admins.id",
+            name="fk_complaints_assigned_admin",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
     )
 
     status: Mapped[ComplaintStatus] = mapped_column(
@@ -78,3 +160,9 @@ class Complaint(Base):
     user = relationship("User", back_populates="complaints")
 
     messages = relationship("ComplaintMessage", back_populates="complaint")
+
+    worker_assignments = relationship(
+        "WorkerAssignment",
+        back_populates="complaint",
+        passive_deletes="all",
+    )

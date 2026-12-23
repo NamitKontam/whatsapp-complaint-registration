@@ -7,6 +7,11 @@ from sqlalchemy.orm import Session
 
 from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.pending_whatsapp_status import PendingWhatsAppStatus
+from app.models.worker_otp_challenge import (
+    WorkerOtpChallenge,
+    WorkerOtpDeliveryState,
+)
+from app.services.user_service import normalize_whatsapp_number
 from app.services.whatsapp_payload_service import NormalizedStatus
 
 _STATUS_ORDER = {
@@ -41,17 +46,31 @@ def _get_error_code(errors: list[dict[str, Any]] | None) -> str | None:
     return None
 
 
+def _recipients_match(first: str, second: str) -> bool:
+    try:
+        return normalize_whatsapp_number(first) == normalize_whatsapp_number(second)
+    except ValueError:
+        return False
+
+
 def _apply_provider_status(
     outbound_message: OutboundWhatsAppMessage,
     *,
     status: str,
     provider_timestamp: str | None,
     error_code: str | None,
+    allow_delivery_after_failure: bool = False,
 ) -> bool:
     incoming_time = _parse_provider_timestamp(provider_timestamp)
     current_time = outbound_message.provider_status_timestamp
     current_status = outbound_message.provider_status
 
+    if (
+        current_status == "failed"
+        and status != "failed"
+        and not (allow_delivery_after_failure and status in {"delivered", "read"})
+    ):
+        return False
     if current_status == status and (
         incoming_time is None or incoming_time == current_time
     ):
@@ -68,6 +87,13 @@ def _apply_provider_status(
     ):
         return False
 
+    if (
+        allow_delivery_after_failure
+        and current_status == "failed"
+        and status in {"delivered", "read"}
+    ):
+        outbound_message.last_error = None
+
     outbound_message.provider_status = status
     if incoming_time is not None and (
         current_time is None or incoming_time >= current_time
@@ -82,6 +108,46 @@ def _apply_provider_status(
         else:
             outbound_message.last_error = "WhatsApp reported delivery failure."
     return True
+
+
+def _sync_worker_otp_delivery_state(
+    db: Session,
+    outbound_message: OutboundWhatsAppMessage,
+) -> bool:
+    challenge_id = outbound_message.worker_otp_challenge_id
+    status = outbound_message.provider_status
+    if challenge_id is None or status not in {"sent", "delivered", "read", "failed"}:
+        return False
+
+    challenge = db.scalar(
+        select(WorkerOtpChallenge)
+        .where(WorkerOtpChallenge.id == challenge_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        challenge is None
+        or challenge.consumed_at is not None
+        or challenge.superseded_at is not None
+        or challenge.expires_at <= datetime.now(UTC)
+        or challenge.failed_attempt_count >= challenge.max_attempts
+    ):
+        return False
+
+    if status in {"delivered", "read"}:
+        if challenge.delivery_state not in {
+            WorkerOtpDeliveryState.API_ACCEPTED,
+            WorkerOtpDeliveryState.FAILED,
+        }:
+            return False
+        challenge.delivery_state = WorkerOtpDeliveryState.DELIVERED
+        return True
+    if status == "failed":
+        if challenge.delivery_state is not WorkerOtpDeliveryState.API_ACCEPTED:
+            return False
+        challenge.delivery_state = WorkerOtpDeliveryState.FAILED
+        return True
+    return False
 
 
 def _pending_sort_key(event: PendingWhatsAppStatus) -> tuple[datetime, int]:
@@ -106,14 +172,18 @@ def reconcile_pending_whatsapp_statuses(
     if outbound_message is None:
         return 0
 
-    events = list(
+    staged_events = list(
         db.scalars(
             select(PendingWhatsAppStatus).where(
                 PendingWhatsAppStatus.whatsapp_message_id == whatsapp_message_id,
-                PendingWhatsAppStatus.recipient_id == outbound_message.recipient,
             )
         )
     )
+    events = [
+        event
+        for event in staged_events
+        if _recipients_match(event.recipient_id, outbound_message.recipient)
+    ]
     if not events:
         return 0
 
@@ -123,9 +193,13 @@ def reconcile_pending_whatsapp_statuses(
             status=event.status,
             provider_timestamp=event.provider_timestamp,
             error_code=event.error_code,
+            allow_delivery_after_failure=(
+                outbound_message.worker_otp_challenge_id is not None
+            ),
         )
         db.delete(event)
 
+    _sync_worker_otp_delivery_state(db, outbound_message)
     db.commit()
     return len(events)
 
@@ -149,21 +223,28 @@ def process_whatsapp_status_callback(
         .with_for_update()
     )
     if outbound_message is not None:
-        if outbound_message.recipient != status_event.recipient_id:
+        if not _recipients_match(
+            outbound_message.recipient,
+            status_event.recipient_id,
+        ):
             return False
         changed = _apply_provider_status(
             outbound_message,
             status=status,
             provider_timestamp=status_event.timestamp,
             error_code=_get_error_code(status_event.errors),
+            allow_delivery_after_failure=(
+                outbound_message.worker_otp_challenge_id is not None
+            ),
         )
-        if changed:
+        challenge_changed = _sync_worker_otp_delivery_state(db, outbound_message)
+        if changed or challenge_changed:
             db.commit()
         pending_count = reconcile_pending_whatsapp_statuses(
             db,
             status_event.whatsapp_message_id,
         )
-        return changed or pending_count > 0
+        return changed or challenge_changed or pending_count > 0
 
     existing_event = db.scalar(
         select(PendingWhatsAppStatus).where(

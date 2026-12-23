@@ -70,10 +70,10 @@ def test_invalid_whatsapp_number(phone_number):
         normalize_whatsapp_number(phone_number)
 
 
-def test_user_has_no_name_by_default(db_session):
+def test_user_profile_name_is_null_by_default(db_session):
     user = get_or_create_user(
         db_session,
         "919876543210",
     )
 
-    assert user.name is None
+    assert user.whatsapp_profile_name is None

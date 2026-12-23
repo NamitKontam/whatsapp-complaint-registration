@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-wa-green: #25D366;
+  --color-wa-teal: #128C7E;
+  --color-wa-teal-dark: #075E54;
+  --color-wa-tint: #E7F8EE;
+  --color-surface: #E8EEEB;
+  --color-line: #E5E7EB;
+  --color-ink: #111B21;
+  --color-body: #3B4A54;
+  --color-muted: #667781;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+.dark {
+  --color-surface: #0B141A;
+  --color-line: #222E35;
+  --color-ink: #E9EDEF;
+  --color-body: #D1D7DB;
+  --color-muted: #8696A0;
+}
+
+@layer base {
+  button:not(:disabled):not([aria-disabled="true"]),
+  a[href]:not([aria-disabled="true"]),
+  select:not(:disabled):not([aria-disabled="true"]),
+  input[type="button"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="submit"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="reset"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="image"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="checkbox"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="radio"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="range"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="file"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="color"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="date"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="datetime-local"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="month"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="time"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="week"]:not(:disabled):not([aria-disabled="true"]),
+  summary:not([aria-disabled="true"]),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="link"]:not([aria-disabled="true"]),
+  [role="checkbox"]:not([aria-disabled="true"]),
+  [role="radio"]:not([aria-disabled="true"]),
+  [role="switch"]:not([aria-disabled="true"]),
+  [role="menuitem"]:not([aria-disabled="true"]),
+  [role="tab"]:not([aria-disabled="true"]),
+  label:not([aria-disabled="true"]):has(
+      input:not(:disabled),
+      select:not(:disabled),
+      textarea:not(:disabled)
+    ),
+  label[for]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  input:disabled,
+  select:disabled,
+  textarea:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  input:not([type]):not(:disabled):not([aria-disabled="true"]),
+  input[type="text"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="email"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="password"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="search"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="tel"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="url"]:not(:disabled):not([aria-disabled="true"]),
+  input[type="number"]:not(:disabled):not([aria-disabled="true"]),
+  textarea:not(:disabled):not([aria-disabled="true"]) {
+    cursor: text;
+  }
+}

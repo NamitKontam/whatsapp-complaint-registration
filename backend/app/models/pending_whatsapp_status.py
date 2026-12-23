@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, String, UniqueConstraint, Uuid, func
+from sqlalchemy import DateTime, Index, String, UniqueConstraint, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -14,6 +14,10 @@ class PendingWhatsAppStatus(Base):
             "whatsapp_message_id",
             "status",
             name="uq_pending_whatsapp_status_message_status",
+        ),
+        Index(
+            "ix_pending_whatsapp_status_received_at",
+            "received_at",
         ),
     )
 

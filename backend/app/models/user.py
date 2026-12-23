@@ -23,7 +23,7 @@ class User(Base):
         nullable=False,
     )
 
-    name: Mapped[str | None] = mapped_column(
+    whatsapp_profile_name: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,
     )

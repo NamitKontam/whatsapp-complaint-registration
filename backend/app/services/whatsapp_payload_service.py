@@ -10,6 +10,7 @@ from app.schemas.whatsapp_message import (
     InteractiveReplyType,
     MessageKind,
 )
+from app.services.user_service import normalize_whatsapp_number
 
 # Backward-compatibility aliases
 NormalizedMessageType = MessageKind
@@ -78,7 +79,9 @@ def _parse_timestamp(timestamp_val: Any) -> datetime:
                     f"Invalid ISO timestamp format: {timestamp_val}"
                 ) from err
             if dt.tzinfo is None:
-                raise PayloadValidationError("Timestamp must be timezone-aware")
+                raise PayloadValidationError(
+                    "Timestamp must be timezone-aware"
+                ) from None
             return dt.astimezone(UTC)
 
     raise PayloadValidationError(f"Unsupported timestamp type: {type(timestamp_val)}")
@@ -221,9 +224,57 @@ def _extract_button_details(message_dict: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _contact_profile_names(value: dict[str, Any]) -> dict[str, str]:
+    contacts = value.get("contacts")
+    if not isinstance(contacts, list):
+        return {}
+
+    profile_names = {}
+    for contact in contacts:
+        if not isinstance(contact, dict):
+            continue
+
+        wa_id = contact.get("wa_id")
+        profile = contact.get("profile")
+        name = profile.get("name") if isinstance(profile, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            continue
+        name = name.strip()
+        if len(name) > 255:
+            continue
+        if not isinstance(wa_id, (str, int)):
+            continue
+
+        try:
+            normalized_wa_id = normalize_whatsapp_number(str(wa_id))
+        except ValueError:
+            continue
+
+        profile_names.setdefault(normalized_wa_id, name)
+
+    return profile_names
+
+
+def _profile_name_for_sender(
+    sender: Any,
+    profile_names: dict[str, str],
+) -> str | None:
+    if not isinstance(sender, (str, int)):
+        return None
+
+    try:
+        normalized_sender = normalize_whatsapp_number(str(sender))
+    except ValueError:
+        return None
+
+    return profile_names.get(normalized_sender)
+
+
 def extract_single_message(
     message_dict: dict[str, Any],
     raise_on_unsupported: bool = False,
+    *,
+    whatsapp_profile_name: str | None = None,
 ) -> IncomingWhatsAppMessage:
     """Normalize a single raw WhatsApp message dictionary into an IncomingWhatsAppMessage.
 
@@ -295,6 +346,7 @@ def extract_single_message(
             timestamp=timestamp,
             message_type=msg_kind,
             raw_type=raw_type_str,
+            whatsapp_profile_name=whatsapp_profile_name,
             **details,
         )
     except (ValidationError, ValueError) as err:
@@ -377,20 +429,31 @@ def parse_webhook_payload(
 
             # Process inbound messages
             raw_messages = value.get("messages", [])
-            if isinstance(raw_messages, list):
-                for raw_msg in raw_messages:
-                    normalized_msg = extract_single_message(
-                        raw_msg,
-                        raise_on_unsupported=raise_on_unsupported,
-                    )
-                    messages.append(normalized_msg)
+            if not isinstance(raw_messages, list):
+                raise PayloadValidationError(
+                    "Malformed payload: 'messages' must be a list"
+                )
+            profile_names = _contact_profile_names(value)
+            for raw_msg in raw_messages:
+                sender = raw_msg.get("from") if isinstance(raw_msg, dict) else None
+                normalized_msg = extract_single_message(
+                    raw_msg,
+                    raise_on_unsupported=raise_on_unsupported,
+                    whatsapp_profile_name=_profile_name_for_sender(
+                        sender, profile_names
+                    ),
+                )
+                messages.append(normalized_msg)
 
             # Process status receipts (delivered, read, failed, etc.)
             raw_statuses = value.get("statuses", [])
-            if isinstance(raw_statuses, list):
-                for raw_status in raw_statuses:
-                    normalized_status = extract_single_status(raw_status)
-                    statuses.append(normalized_status)
+            if not isinstance(raw_statuses, list):
+                raise PayloadValidationError(
+                    "Malformed payload: 'statuses' must be a list"
+                )
+            for raw_status in raw_statuses:
+                normalized_status = extract_single_status(raw_status)
+                statuses.append(normalized_status)
 
     return ParsedWebhookPayload(messages=messages, statuses=statuses)
 

@@ -353,11 +353,11 @@ Stores people who contact the WhatsApp number.
   ----------------------- ----------------------- -----------------------
   `id`                    UUID                    Primary key
 
-  `whatsapp_number`       String                  Unique sender number in
-                                                  normalized format
+  `whatsapp_number`       String                  Unique customer identifier
+                                                  in normalized format
 
-  `name`                  String, nullable        Name if available from
-                                                  the webhook/profile
+  `whatsapp_profile_name` String, nullable        WhatsApp-provided customer
+                                                  display name
 
   `created_at`            DateTime                UTC timestamp
   -----------------------------------------------------------------------

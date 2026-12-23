@@ -16,10 +16,61 @@ class ReplyButton(TypedDict):
     title: str
 
 
+class ComplaintListRow(TypedDict):
+    id: str
+    title: str
+    description: str
+
+
 @dataclass(frozen=True)
 class InteractiveWhatsAppReply:
     body: str
     buttons: tuple[ReplyButton, ...]
+
+
+@dataclass(frozen=True)
+class InteractiveWhatsAppListReply:
+    body: str
+    rows: tuple[ComplaintListRow, ...]
+    header_title: str = "Recent complaints"
+    button_title: str = "View complaints"
+    section_title: str = "Latest complaints"
+
+
+def _limited_text(value: str, max_length: int) -> str:
+    normalized = " ".join(value.split())
+    if len(normalized) <= max_length:
+        return normalized
+    return f"{normalized[: max_length - 1].rstrip()}…"
+
+
+def _complaint_list_row(complaint) -> ComplaintListRow:
+    complaint_number = complaint.complaint_number or "Complaint"
+    title = _limited_text(complaint_number, 24)
+    description = complaint.description or "No description provided"
+
+    if title != complaint_number:
+        description = f"Full number: {complaint_number}. {description}"
+
+    date_suffix = f" · {complaint.created_at:%d %b %Y}"
+    description_budget = 72 - len(date_suffix)
+    description = _limited_text(description, description_budget)
+    return {
+        "id": str(complaint.complaint_id),
+        "title": title,
+        "description": f"{description}{date_suffix}",
+    }
+
+
+def _complaint_status_reply(complaint) -> str:
+    complaint_number = complaint.complaint_number or "your complaint"
+    description = _limited_text(complaint.description, 300)
+    return (
+        f"Complaint {complaint_number}\n"
+        f"Status: {complaint.status.display_name}\n"
+        f"Details: {description}\n"
+        f"Submitted: {complaint.created_at:%d %b %Y}"
+    )
 
 
 def _with_media_guidance(message: str) -> str:
@@ -57,13 +108,68 @@ def _current_message_has_meaningful_details(
     return False
 
 
+def _get_welcome_menu(
+    *,
+    has_submitted_complaints: bool,
+) -> InteractiveWhatsAppReply:
+    buttons: tuple[ReplyButton, ...] = (
+        {
+            "id": "menu_register_complaint",
+            "title": "Register a Complaint",
+        },
+    )
+
+    if has_submitted_complaints:
+        buttons += (
+            {
+                "id": "menu_view_status",
+                "title": "View Status",
+            },
+        )
+
+    return InteractiveWhatsAppReply(
+        body=(
+            "👋 Welcome! How can I help you today?"
+            if has_submitted_complaints
+            else "👋 Hello! Welcome. How can I help you today?"
+        ),
+        buttons=buttons,
+    )
+
+
+def _get_existing_draft_menu() -> InteractiveWhatsAppReply:
+    return InteractiveWhatsAppReply(
+        body="You have an unfinished complaint. What would you like to do?",
+        buttons=(
+            {
+                "id": "complaint_resume_old",
+                "title": "Continue Previous",
+            },
+            {
+                "id": "complaint_discard_old",
+                "title": "Discard Previous",
+            },
+            {
+                "id": "complaint_create_new",
+                "title": "Register New",
+            },
+        ),
+    )
+
+
 def get_whatsapp_reply(
     result: ComplaintProcessingResult,
-) -> str | InteractiveWhatsAppReply | None:
+) -> str | InteractiveWhatsAppReply | InteractiveWhatsAppListReply | None:
     """Choose the appropriate WhatsApp reply for a processed message."""
 
     if result.is_duplicate or result.greeting_suppressed:
         return None
+
+    if result.stale_complaint_action:
+        return (
+            "Your previous complaint is no longer active. "
+            "Select Register a Complaint to start a new complaint."
+        )
 
     if result.is_unsupported:
         return _with_media_guidance(
@@ -109,10 +215,37 @@ def get_whatsapp_reply(
         return _with_media_guidance(
             "Hello! Please describe the issue you want to report. 👋"
         )
+    if result.discarded_old_complaint:
+        return _get_welcome_menu(
+            has_submitted_complaints=result.has_submitted_complaints,
+        )
+    if result.status_selection:
+        if result.selected_status_complaint is None:
+            return (
+                "I couldn't find that complaint. Please choose a complaint "
+                "from the latest complaints list."
+            )
+        return _complaint_status_reply(result.selected_status_complaint)
+    if result.requested_status_view:
+        if not result.complaint_statuses:
+            return (
+                "You don't have any submitted complaints at the moment. "
+                "Select Register a Complaint if you want to report an issue."
+            )
+
+        return InteractiveWhatsAppListReply(
+            body="Select a complaint to view its current status and details.",
+            rows=tuple(
+                _complaint_list_row(complaint)
+                for complaint in result.complaint_statuses[:5]
+            ),
+        )
 
     if result.resumed_old_complaint:
         if result.complaint is None:
-            raise RuntimeError("Resumed result has no complaint")
+            return _get_welcome_menu(
+                has_submitted_complaints=result.has_submitted_complaints,
+            )
         if (
             result.complaint.conversation_state
             == ConversationState.ASKING_FOR_MORE_INFO
@@ -144,28 +277,11 @@ def get_whatsapp_reply(
         )
 
     if result.is_greeting:
-        if result.complaint is None:
-            raise RuntimeError("Greeting result has no complaint")
-        if result.complaint.conversation_state in {
-            ConversationState.ASKING_FOR_MORE_INFO,
-            ConversationState.AWAITING_ADDITIONAL_INFO,
-        }:
-            return InteractiveWhatsAppReply(
-                body="🤔 Want to complete old complaint?",
-                buttons=(
-                    {
-                        "id": "complaint_resume_old",
-                        "title": "Yes",
-                    },
-                    {
-                        "id": "complaint_create_new",
-                        "title": "No. Create new",
-                    },
-                ),
-            )
+        if result.has_meaningful_active_draft:
+            return _get_existing_draft_menu()
 
-        return _with_media_guidance(
-            "Hello! Please describe the issue you want to report. 👋"
+        return _get_welcome_menu(
+            has_submitted_complaints=result.has_submitted_complaints,
         )
 
     if result.event == ConversationEvent.YES:
