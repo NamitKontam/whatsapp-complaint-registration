@@ -1,4 +1,4 @@
-import { buildApiUrl } from "../apiBase.js";
+import { fetchApi } from "../apiBase.js";
 
 export const MOCK_DASHBOARD_SUMMARY = {
   total_complaints: 120,
@@ -40,10 +40,7 @@ export async function fetchDashboardSummary(token = null) {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const response = await fetch(
-    buildApiUrl("/api/admin/dashboard/summary"),
-    { headers },
-  );
+  const response = await fetchApi("/api/admin/dashboard/summary", { headers });
   if (!response.ok) {
     throw new Error(`Failed to fetch dashboard summary (${response.status})`);
   }

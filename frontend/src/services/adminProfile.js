@@ -1,10 +1,10 @@
-import { buildApiUrl } from "../apiBase.js";
+import { fetchApi } from "../apiBase.js";
 
 export async function requestAdminProfile(
   token,
   { isCurrent = () => true, onProfile = () => {}, onUnauthorized = () => {} } = {}
 ) {
-  const response = await fetch(buildApiUrl("/api/admin/auth/me"), {
+  const response = await fetchApi("/api/admin/auth/me", {
     headers: { Authorization: `Bearer ${token}` },
   });
 

@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 
-import { buildApiUrl, normalizeApiBaseUrl } from "./apiBase.js";
+import {
+  buildApiUrl,
+  fetchApi,
+  normalizeApiBaseUrl,
+  shouldAddNgrokWarningHeader,
+} from "./apiBase.js";
 import { fetchDepartments } from "./services/adminApi.js";
 import { requestWorkerOtp } from "./worker/workerApi.js";
 
@@ -27,8 +32,31 @@ test("missing API origin preserves relative development behavior", () => {
   assert.equal(buildApiUrl("/api/worker/me", "   "), "/api/worker/me");
 });
 
-test("Admin and Worker clients use the same configured backend origin", async () => {
-  process.env.VITE_API_BASE_URL = "https://backend.example.com/";
+test("ngrok warning header is restricted to HTTPS supported ngrok hosts", () => {
+  assert.equal(
+    shouldAddNgrokWarningHeader("https://staging.ngrok-free.dev"),
+    true,
+  );
+  assert.equal(
+    shouldAddNgrokWarningHeader("https://staging.example.ngrok.app"),
+    true,
+  );
+  assert.equal(
+    shouldAddNgrokWarningHeader("http://staging.ngrok-free.dev"),
+    false,
+  );
+  assert.equal(
+    shouldAddNgrokWarningHeader("https://backend.example.com"),
+    false,
+  );
+  assert.equal(
+    shouldAddNgrokWarningHeader("https://ngrok-free.dev.attacker.example"),
+    false,
+  );
+});
+
+test("Admin and Worker requests share the ngrok header and preserve other headers", async () => {
+  process.env.VITE_API_BASE_URL = "https://staging.ngrok-free.dev/";
   const originalFetch = globalThis.fetch;
   const requests = [];
   globalThis.fetch = async (input, options) => {
@@ -50,11 +78,58 @@ test("Admin and Worker clients use the same configured backend origin", async ()
 
   assert.equal(
     requests[0].input,
-    "https://backend.example.com/api/admin/departments?page=1&page_size=20",
+    "https://staging.ngrok-free.dev/api/admin/departments?page=1&page_size=20",
   );
   assert.equal(
     requests[1].input,
-    "https://backend.example.com/api/worker/auth/request-otp",
+    "https://staging.ngrok-free.dev/api/worker/auth/request-otp",
+  );
+  assert.equal(
+    requests[0].options.headers.get("ngrok-skip-browser-warning"),
+    "true",
+  );
+  assert.equal(
+    requests[0].options.headers.get("authorization"),
+    "Bearer admin-token",
+  );
+  assert.equal(requests[0].options.headers.get("content-type"), "application/json");
+  assert.equal(
+    requests[1].options.headers.get("ngrok-skip-browser-warning"),
+    "true",
+  );
+  assert.equal(requests[1].options.headers.get("accept"), "application/json");
+  assert.equal(requests[1].options.headers.get("content-type"), "application/json");
+});
+
+test("ordinary production and local API origins do not get the ngrok header", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (input, options) => {
+    requests.push({ input: String(input), options });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  try {
+    await fetchApi(
+      "/api/admin/me",
+      { headers: { Accept: "application/json" } },
+      "https://api.example.com",
+    );
+    await fetchApi(
+      "/api/worker/me",
+      { headers: { Accept: "application/json" } },
+      "http://127.0.0.1:8000",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(
+    requests.map(({ options }) => options.headers),
+    [
+      { Accept: "application/json" },
+      { Accept: "application/json" },
+    ],
   );
 });
 

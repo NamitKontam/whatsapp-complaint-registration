@@ -48,17 +48,23 @@ def test_unlisted_cors_origin_is_not_allowed():
     assert "access-control-allow-origin" not in response.headers
 
 
-def test_authorization_content_type_preflight_succeeds():
+def test_api_request_headers_preflight_succeeds():
     response = TestClient(make_cors_app()).options(
         "/api/cors-probe",
         headers={
             "Origin": ALLOWED_ORIGIN,
             "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "authorization, content-type",
+            "Access-Control-Request-Headers": (
+                "authorization, content-type, accept, "
+                "ngrok-skip-browser-warning"
+            ),
         },
     )
 
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == ALLOWED_ORIGIN
-    assert "authorization" in response.headers["access-control-allow-headers"].lower()
-    assert "content-type" in response.headers["access-control-allow-headers"].lower()
+    allowed_headers = response.headers["access-control-allow-headers"].lower()
+    assert "authorization" in allowed_headers
+    assert "content-type" in allowed_headers
+    assert "accept" in allowed_headers
+    assert "ngrok-skip-browser-warning" in allowed_headers
