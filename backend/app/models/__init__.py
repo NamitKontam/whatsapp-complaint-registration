@@ -27,6 +27,10 @@ from app.models.worker_assignment import (
     WorkerAssignmentStatus,
 )
 from app.models.worker_invitation import WorkerInvitation
+from app.models.worker_login_request import (
+    WorkerLoginRequest,
+    WorkerLoginRequestState,
+)
 from app.models.worker_otp_challenge import (
     WorkerOtpChallenge,
     WorkerOtpDeliveryState,
@@ -59,6 +63,8 @@ __all__ = [
     "WorkerAssignment",
     "WorkerAssignmentStatus",
     "WorkerInvitation",
+    "WorkerLoginRequest",
+    "WorkerLoginRequestState",
     "WorkerOtpChallenge",
     "WorkerOtpDeliveryState",
     "WorkerOtpPurpose",

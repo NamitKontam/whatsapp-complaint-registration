@@ -41,11 +41,10 @@ def _production_settings(**overrides):
         "whatsapp_api_version": "v23.0",
         "meta_app_secret": _META_APP_SECRET,
         "whatsapp_verify_token": _WHATSAPP_VERIFY_TOKEN,
-        "worker_otp_delivery_mode": "whatsapp_template",
+        "worker_otp_delivery_mode": "whatsapp_text",
         "worker_otp_digest_secret": _OTP_DIGEST_SECRET,
         "worker_otp_encryption_key": _OTP_ENCRYPTION_KEY,
-        "worker_otp_auth_template_name": _OTP_TEMPLATE_NAME,
-        "worker_otp_auth_template_language_code": _OTP_TEMPLATE_LANGUAGE,
+        "whatsapp_business_display_number": "12025550123",
         "media_storage_dir": Path.cwd() / "persistent-media",
     }
     values.update(overrides)
@@ -127,6 +126,7 @@ def test_production_requires_worker_otp_templates_when_enabled():
     [
         "whatsapp_access_token",
         "whatsapp_phone_number_id",
+        "whatsapp_business_display_number",
         "whatsapp_api_version",
         "meta_app_secret",
         "whatsapp_verify_token",
@@ -198,21 +198,19 @@ def test_production_allows_only_hmac_jwt_algorithms():
 def test_production_requires_worker_otp_delivery():
     with pytest.raises(
         ValidationError,
-        match="WORKER_OTP_DELIVERY_MODE must be whatsapp_template",
+        match="WORKER_OTP_DELIVERY_MODE must be whatsapp_text",
     ):
         _production_settings(worker_otp_delivery_mode="disabled")
 
 
 def test_production_accepts_enabled_worker_otp_with_independent_secrets():
     settings = _production_settings(
-        worker_otp_delivery_mode="whatsapp_template",
+        worker_otp_delivery_mode="whatsapp_text",
         worker_otp_digest_secret=_OTP_DIGEST_SECRET,
         worker_otp_encryption_key=_OTP_ENCRYPTION_KEY,
-        worker_otp_auth_template_name="worker_login",
-        worker_otp_auth_template_language_code="en",
     )
 
-    assert settings.worker_otp_delivery_mode == "whatsapp_template"
+    assert settings.worker_otp_delivery_mode == "whatsapp_text"
 
 
 def test_production_rejects_development_only_otp_delivery_mode():

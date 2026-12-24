@@ -117,9 +117,14 @@ role and `MIGRATION_DATABASE_URL` for the migration role; use the direct,
 unpooled database endpoint for migrations. Apply `alembic upgrade head` before
 deploying the backend, then verify the current revision and schema. Configure
 `APP_ENV`, the exact `CORS_ALLOWED_ORIGINS`, WhatsApp webhook/API settings, and
-the Worker OTP settings required by the chosen delivery mode. Use persistent
-media storage and staging-only Meta credentials. Never place database or
-service credentials in frontend `VITE_*` variables.
+the Worker OTP settings required by the chosen delivery mode. Worker portal
+login uses `whatsapp_text` delivery: the portal returns a `wa.me` link to the
+public `WHATSAPP_BUSINESS_DISPLAY_NUMBER`, and OTP delivery starts only after
+the worker sends the prefilled `LOGIN` command from their registered number.
+Set `WORKER_LOGIN_REQUEST_EXPIRY_SECONDS`; this does not replace the OTP expiry.
+No Authentication template is used for this login flow. Use persistent media
+storage and staging-only Meta credentials. Never place database or service
+credentials in frontend `VITE_*` variables.
 
 ## Trusted proxies and rate-limit client IPs
 

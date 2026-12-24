@@ -290,45 +290,66 @@ async def _dispatch_worker_otp_message(
             error="Worker OTP challenge is not eligible for delivery.",
         )
 
-    if outbound_message.message_type is not OutboundMessageType.TEMPLATE:
+    if outbound_message.message_type not in {
+        OutboundMessageType.TEXT,
+        OutboundMessageType.TEMPLATE,
+    }:
         return _fail_worker_otp_dispatch(
             db,
             outbound_message=outbound_message,
             challenge=challenge,
             now=now,
-            error="Worker OTP outbox message is not a template.",
+            error="Worker OTP outbox message type is invalid.",
         )
 
-    try:
-        template_request = WhatsAppTemplateSendRequest(
-            recipient=outbound_message.recipient,
-            template_name=outbound_message.template_name,
-            language_code=outbound_message.template_language_code,
-        )
-    except ValidationError:
-        return _fail_worker_otp_dispatch(
-            db,
-            outbound_message=outbound_message,
-            challenge=challenge,
-            now=now,
-            error="Worker OTP template metadata is invalid.",
-        )
+    if outbound_message.message_type is OutboundMessageType.TEMPLATE:
+        try:
+            template_request = WhatsAppTemplateSendRequest(
+                recipient=outbound_message.recipient,
+                template_name=outbound_message.template_name,
+                language_code=outbound_message.template_language_code,
+            )
+        except ValidationError:
+            return _fail_worker_otp_dispatch(
+                db,
+                outbound_message=outbound_message,
+                challenge=challenge,
+                now=now,
+                error="Worker OTP template metadata is invalid.",
+            )
 
-    if (
-        settings.worker_otp_delivery_mode != "whatsapp_template"
-        or settings.worker_otp_auth_template_name is None
-        or settings.worker_otp_auth_template_language_code is None
-        or template_request.template_name != settings.worker_otp_auth_template_name
-        or template_request.language_code
-        != settings.worker_otp_auth_template_language_code
-    ):
-        return _fail_worker_otp_dispatch(
-            db,
-            outbound_message=outbound_message,
-            challenge=challenge,
-            now=now,
-            error="Worker OTP Authentication template configuration is invalid.",
-        )
+        if (
+            settings.worker_otp_delivery_mode != "whatsapp_template"
+            or settings.worker_otp_auth_template_name is None
+            or settings.worker_otp_auth_template_language_code is None
+            or template_request.template_name
+            != settings.worker_otp_auth_template_name
+            or template_request.language_code
+            != settings.worker_otp_auth_template_language_code
+        ):
+            return _fail_worker_otp_dispatch(
+                db,
+                outbound_message=outbound_message,
+                challenge=challenge,
+                now=now,
+                error="Worker OTP template configuration is invalid.",
+            )
+        recipient = template_request.recipient
+    else:
+        if (
+            settings.worker_otp_delivery_mode != "whatsapp_text"
+            or outbound_message.body != "Worker login verification code"
+            or outbound_message.template_name is not None
+            or outbound_message.template_language_code is not None
+        ):
+            return _fail_worker_otp_dispatch(
+                db,
+                outbound_message=outbound_message,
+                challenge=challenge,
+                now=now,
+                error="Worker OTP text delivery configuration is invalid.",
+            )
+        recipient = outbound_message.recipient
 
     if (
         challenge.purpose is not WorkerOtpPurpose.LOGIN
@@ -340,7 +361,7 @@ async def _dispatch_worker_otp_message(
         or challenge.delivery_ciphertext is None
         or not _worker_phone_matches_recipient(
             worker,
-            template_request.recipient,
+            recipient,
         )
     ):
         return _fail_worker_otp_dispatch(
@@ -400,7 +421,7 @@ async def _dispatch_worker_otp_message(
         or challenge.delivery_ciphertext is None
         or not _worker_phone_matches_recipient(
             worker,
-            template_request.recipient,
+            recipient,
         )
     ):
         return _fail_worker_otp_dispatch(
@@ -428,15 +449,25 @@ async def _dispatch_worker_otp_message(
             error="Worker OTP delivery material could not be authenticated.",
         )
 
-    body_parameters = [otp_code]
-    otp_code = ""
+    body_parameters = []
+    text = ""
     try:
-        response = await send_whatsapp_template_message(
-            recipient=template_request.recipient,
-            template_name=template_request.template_name,
-            language_code=template_request.language_code,
-            body_parameters=body_parameters,
-        )
+        if outbound_message.message_type is OutboundMessageType.TEMPLATE:
+            body_parameters = [otp_code]
+            otp_code = ""
+            response = await send_whatsapp_template_message(
+                recipient=recipient,
+                template_name=template_request.template_name,
+                language_code=template_request.language_code,
+                body_parameters=body_parameters,
+            )
+        else:
+            text = f"Your Worker login code is {otp_code}."
+            otp_code = ""
+            response = await send_whatsapp_text_message(
+                recipient=recipient,
+                text=text,
+            )
     except asyncio.CancelledError:
         outbound_message.status = OutboundMessageStatus.UNCERTAIN
         outbound_message.next_attempt_at = None
@@ -486,7 +517,11 @@ async def _dispatch_worker_otp_message(
     except WhatsAppSendError:
         outbound_message.status = OutboundMessageStatus.FAILED
         outbound_message.next_attempt_at = None
-        outbound_message.last_error = "Meta rejected the Worker OTP template."
+        outbound_message.last_error = (
+            "Meta rejected the Worker OTP template."
+            if outbound_message.message_type is OutboundMessageType.TEMPLATE
+            else "Meta rejected the Worker OTP text message."
+        )
         challenge.delivery_state = WorkerOtpDeliveryState.FAILED
         challenge.superseded_at = challenge.superseded_at or outcome_time
         challenge.delivery_ciphertext = None
@@ -503,7 +538,10 @@ async def _dispatch_worker_otp_message(
         db.commit()
         return False
     finally:
-        body_parameters.clear()
+        if outbound_message.message_type is OutboundMessageType.TEMPLATE:
+            body_parameters.clear()
+        else:
+            text = ""
 
     if not isinstance(response, dict):
         response = {}
@@ -955,6 +993,78 @@ def enqueue_worker_otp_template_notification(
     return outbound_message
 
 
+def enqueue_worker_otp_text_notification(
+    db: Session,
+    *,
+    challenge: WorkerOtpChallenge,
+    recipient: str,
+) -> OutboundWhatsAppMessage:
+    """Enqueue a plain-text OTP reply without persisting the OTP itself."""
+    try:
+        normalized_recipient = normalize_whatsapp_number(recipient)
+    except ValueError:
+        raise ValueError("Invalid Worker OTP recipient.") from None
+
+    db.flush()
+    existing = db.scalar(
+        select(OutboundWhatsAppMessage).where(
+            OutboundWhatsAppMessage.worker_otp_challenge_id == challenge.id
+        )
+    )
+    if existing is not None:
+        if (
+            existing.message_type is not OutboundMessageType.TEXT
+            or existing.recipient != normalized_recipient
+            or existing.body != "Worker login verification code"
+        ):
+            raise ValueError(
+                "Worker OTP challenge already has a different outbox message."
+            )
+        return existing
+
+    statement = (
+        postgresql_insert(OutboundWhatsAppMessage)
+        .values(
+            id=uuid.uuid4(),
+            worker_otp_challenge_id=challenge.id,
+            recipient=normalized_recipient,
+            body="Worker login verification code",
+            interactive_buttons=None,
+            message_type=OutboundMessageType.TEXT,
+            template_name=None,
+            template_language_code=None,
+            status=OutboundMessageStatus.PENDING,
+            attempts=0,
+        )
+        .on_conflict_do_nothing(
+            index_elements=[OutboundWhatsAppMessage.worker_otp_challenge_id]
+        )
+        .returning(OutboundWhatsAppMessage.id)
+    )
+    outbound_message_id = db.scalar(statement)
+    if outbound_message_id is None:
+        existing = db.scalar(
+            select(OutboundWhatsAppMessage).where(
+                OutboundWhatsAppMessage.worker_otp_challenge_id == challenge.id
+            )
+        )
+        if (
+            existing is None
+            or existing.message_type is not OutboundMessageType.TEXT
+            or existing.recipient != normalized_recipient
+            or existing.body != "Worker login verification code"
+        ):
+            raise ValueError(
+                "Worker OTP challenge already has a different outbox message."
+            )
+        return existing
+
+    outbound_message = db.get(OutboundWhatsAppMessage, outbound_message_id)
+    if outbound_message is None:
+        raise RuntimeError("Worker text outbox enqueue did not persist.")
+    return outbound_message
+
+
 async def dispatch_outbound_message(
     db: Session,
     outbound_message_id: uuid.UUID,
@@ -989,10 +1099,7 @@ async def dispatch_outbound_message(
     ):
         return False
 
-    if (
-        outbound_message.message_type is OutboundMessageType.TEMPLATE
-        and outbound_message.worker_otp_challenge_id is not None
-    ):
+    if outbound_message.worker_otp_challenge_id is not None:
         return await _dispatch_worker_otp_message(
             db,
             outbound_message,

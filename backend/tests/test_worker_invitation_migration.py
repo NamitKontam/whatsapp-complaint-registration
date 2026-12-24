@@ -33,7 +33,7 @@ _MIGRATION_PATH = (
     / "versions"
     / "e4b7c2d9a1f6_worker_invitation_consent_outbox.py"
 )
-_LATEST_SCHEMA_REVISION = "9d7c1a4b8e63"
+_LATEST_SCHEMA_REVISION = "a4d9f2c7b61e"
 _MIGRATION_SPEC = importlib.util.spec_from_file_location(
     "worker_invitation_consent_outbox_migration",
     _MIGRATION_PATH,

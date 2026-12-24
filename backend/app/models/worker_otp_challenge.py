@@ -74,6 +74,11 @@ class WorkerOtpChallenge(Base):
             "ix_worker_otp_challenges_expires_at",
             "expires_at",
         ),
+        Index(
+            "uq_worker_otp_challenges_login_request_id",
+            "login_request_id",
+            unique=True,
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -90,6 +95,16 @@ class WorkerOtpChallenge(Base):
             ondelete="CASCADE",
         ),
         nullable=False,
+    )
+
+    login_request_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "worker_login_requests.id",
+            name="fk_worker_otp_challenges_login_request_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
     )
 
     purpose: Mapped[WorkerOtpPurpose] = mapped_column(
@@ -162,3 +177,4 @@ class WorkerOtpChallenge(Base):
     )
 
     worker = relationship("Worker")
+    login_request = relationship("WorkerLoginRequest")

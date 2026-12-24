@@ -10,6 +10,10 @@ from app.core.config import Settings
 from app.models.department import Department
 from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.worker import Worker
+from app.models.worker_login_request import (
+    WorkerLoginRequest,
+    WorkerLoginRequestState,
+)
 from app.models.worker_otp_challenge import (
     WorkerOtpChallenge,
     WorkerOtpDeliveryState,
@@ -102,6 +106,23 @@ def _mark_api_accepted(db_session, challenge):
     db_session.commit()
 
 
+def _link_confirmed_login_request(db_session, worker, challenge):
+    now = datetime.now(UTC)
+    login_request = WorkerLoginRequest(
+        worker_id=worker.id,
+        request_code_digest=uuid4().hex + uuid4().hex,
+        created_at=now,
+        expires_at=now + timedelta(minutes=5),
+        state=WorkerLoginRequestState.CONFIRMED,
+        confirmed_at=now,
+    )
+    db_session.add(login_request)
+    db_session.flush()
+    challenge.login_request_id = login_request.id
+    db_session.commit()
+    return login_request.id
+
+
 def _verify(
     db_session,
     *,
@@ -109,6 +130,7 @@ def _verify(
     otp_code,
     client_ip="192.0.2.10",
     now=None,
+    login_request_id=None,
 ):
     return worker_otp_service.verify_worker_otp(
         db_session,
@@ -116,6 +138,7 @@ def _verify(
         otp_code=otp_code,
         client_ip=client_ip,
         now=now,
+        login_request_id=login_request_id,
     )
 
 
@@ -203,20 +226,41 @@ def test_correct_otp_is_consumed_once_and_wrong_attempt_is_counted(
     _request(db_session)
     challenge = _latest_challenge(db_session, worker.id)
     code = _otp_code(challenge)
-    assert _verify(db_session, otp_code=code) is None
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
+    assert _verify(
+        db_session,
+        otp_code=code,
+        login_request_id=login_request_id,
+    ) is None
     _mark_api_accepted(db_session, challenge)
     wrong_code = "000000" if code != "000000" else "000001"
 
-    assert _verify(db_session, otp_code=wrong_code) is None
+    assert _verify(
+        db_session,
+        otp_code=wrong_code,
+        login_request_id=login_request_id,
+    ) is None
     challenge = _latest_challenge(db_session, worker.id)
     assert challenge.failed_attempt_count == 1
 
-    authentication = _verify(db_session, otp_code=code)
+    authentication = _verify(
+        db_session,
+        otp_code=code,
+        login_request_id=login_request_id,
+    )
     assert authentication.worker_id == worker.id
     assert authentication.token_version == worker.token_version
     with pytest.raises(FrozenInstanceError):
         authentication.token_version = authentication.token_version + 1
-    assert _verify(db_session, otp_code=code) is None
+    assert _verify(
+        db_session,
+        otp_code=code,
+        login_request_id=login_request_id,
+    ) is None
     db_session.refresh(challenge)
     assert challenge.consumed_at is not None
     assert challenge.failed_attempt_count == 1
@@ -236,12 +280,130 @@ def test_delivered_otp_can_be_verified(db_session, monkeypatch):
     challenge.delivery_ciphertext = None
     db_session.commit()
 
-    authentication = _verify(db_session, otp_code=code)
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
+    authentication = _verify(
+        db_session,
+        otp_code=code,
+        login_request_id=login_request_id,
+    )
 
     assert authentication is not None
     assert authentication.worker_id == worker.id
     db_session.refresh(challenge)
     assert challenge.consumed_at is not None
+
+
+def test_legacy_challenge_cannot_be_verified_even_with_confirmed_request(
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker_otp_service,
+        "get_settings",
+        lambda: _settings(),
+    )
+    worker = _create_worker(db_session)
+    _request(db_session)
+    challenge = _latest_challenge(db_session, worker.id)
+    code = _otp_code(challenge)
+    _mark_api_accepted(db_session, challenge)
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
+    challenge.login_request_id = None
+    db_session.commit()
+
+    assert _verify(
+        db_session,
+        otp_code=code,
+        login_request_id=login_request_id,
+    ) is None
+    db_session.refresh(challenge)
+    assert challenge.consumed_at is None
+
+
+def test_missing_or_invalid_login_request_id_is_rejected(
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker_otp_service,
+        "get_settings",
+        lambda: _settings(),
+    )
+    worker = _create_worker(db_session)
+    _request(db_session)
+    challenge = _latest_challenge(db_session, worker.id)
+    code = _otp_code(challenge)
+    _mark_api_accepted(db_session, challenge)
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
+    challenge.login_request_id = login_request_id
+    db_session.commit()
+
+    assert _verify(db_session, otp_code=code) is None
+    assert _verify(
+        db_session,
+        otp_code=code,
+        login_request_id="not-a-uuid",
+    ) is None
+    db_session.refresh(challenge)
+    assert challenge.consumed_at is None
+
+
+def test_otp_cannot_be_verified_with_another_login_request(
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker_otp_service,
+        "get_settings",
+        lambda: _settings(),
+    )
+    worker = _create_worker(db_session)
+    _request(db_session)
+    challenge = _latest_challenge(db_session, worker.id)
+    code = _otp_code(challenge)
+    _mark_api_accepted(db_session, challenge)
+    linked_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
+    now = datetime.now(UTC)
+    other_request = WorkerLoginRequest(
+        worker_id=worker.id,
+        request_code_digest=uuid4().hex + uuid4().hex,
+        created_at=now,
+        expires_at=now + timedelta(minutes=5),
+        state=WorkerLoginRequestState.CONFIRMED,
+        confirmed_at=now,
+    )
+    db_session.add(other_request)
+    db_session.commit()
+
+    assert _verify(
+        db_session,
+        otp_code=code,
+        login_request_id=other_request.id,
+    ) is None
+    authentication = _verify(
+        db_session,
+        otp_code=code,
+        login_request_id=linked_request_id,
+    )
+
+    assert authentication is not None
+    assert authentication.worker_id == worker.id
 
 
 def test_failed_delivery_cannot_be_verified(db_session, monkeypatch):
@@ -254,11 +416,20 @@ def test_failed_delivery_cannot_be_verified(db_session, monkeypatch):
     _request(db_session)
     challenge = _latest_challenge(db_session, worker.id)
     code = _otp_code(challenge)
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
     challenge.delivery_state = WorkerOtpDeliveryState.FAILED
     challenge.delivery_ciphertext = None
     db_session.commit()
 
-    assert _verify(db_session, otp_code=code) is None
+    assert _verify(
+        db_session,
+        otp_code=code,
+        login_request_id=login_request_id,
+    ) is None
 
 
 def test_expired_otp_is_rejected(db_session, monkeypatch):
@@ -275,11 +446,17 @@ def test_expired_otp_is_rejected(db_session, monkeypatch):
     )
     challenge = _latest_challenge(db_session, worker.id)
     code = _otp_code(challenge)
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
 
     assert _verify(
         db_session,
         otp_code=code,
         now=current_time,
+        login_request_id=login_request_id,
     ) is None
     challenge = _latest_challenge(db_session, worker.id)
     assert challenge.consumed_at is None
@@ -315,6 +492,11 @@ def test_resend_cooldown_and_resend_supersede_previous_challenge(
     db_session.refresh(first_challenge)
     second_challenge = _latest_challenge(db_session, worker.id)
     second_code = _otp_code(second_challenge)
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        second_challenge,
+    )
 
     assert first_challenge.superseded_at is not None
     assert first_challenge.delivery_ciphertext is None
@@ -323,17 +505,20 @@ def test_resend_cooldown_and_resend_supersede_previous_challenge(
         db_session,
         otp_code=first_code,
         now=second_issue_time,
+        login_request_id=login_request_id,
     ) is None
     assert _verify(
         db_session,
         otp_code=second_code,
         now=second_issue_time,
+        login_request_id=login_request_id,
     ) is None
     _mark_api_accepted(db_session, second_challenge)
     assert _verify(
         db_session,
         otp_code=second_code,
         now=second_issue_time,
+        login_request_id=login_request_id,
     ).worker_id == worker.id
 
 
@@ -350,10 +535,19 @@ def test_maximum_failed_attempts_lock_the_challenge(
     worker = _create_worker(db_session)
     _request(db_session)
     challenge = _latest_challenge(db_session, worker.id)
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
     _mark_api_accepted(db_session, challenge)
 
     for _ in range(settings.worker_otp_max_attempts):
-        assert _verify(db_session, otp_code="999999") is None
+        assert _verify(
+            db_session,
+            otp_code="999999",
+            login_request_id=login_request_id,
+        ) is None
 
     challenge = _latest_challenge(db_session, worker.id)
     assert challenge.failed_attempt_count == settings.worker_otp_max_attempts
@@ -361,6 +555,7 @@ def test_maximum_failed_attempts_lock_the_challenge(
     assert _verify(
         db_session,
         otp_code=_otp_code(challenge) if challenge.delivery_ciphertext else "000000",
+        login_request_id=login_request_id,
     ) is None
 
 
@@ -399,6 +594,11 @@ def test_worker_deactivation_invalidates_an_issued_otp(
     worker = _create_worker(db_session)
     _request(db_session)
     challenge = _latest_challenge(db_session, worker.id)
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
     code = _otp_code(challenge)
     worker.is_active = False
     db_session.commit()
@@ -406,6 +606,7 @@ def test_worker_deactivation_invalidates_an_issued_otp(
     assert _verify(
         db_session,
         otp_code=code,
+        login_request_id=login_request_id,
     ) is None
     challenge = _latest_challenge(db_session, worker.id)
     assert challenge.consumed_at is None
@@ -461,8 +662,23 @@ def test_request_limits_apply_to_phone_and_ip_without_disclosing_worker(
     assert db_session.scalar(
         select(func.count(OutboundWhatsAppMessage.id))
     ) == 1
+    expected_keys = [
+        worker_otp_service._rate_limit_key_digest(
+            _DIGEST_SECRET.encode(),
+            scope=scope,
+            value=value,
+        )
+        for scope, value in (
+            ("REQUEST_PHONE", "+12025550123"),
+            ("REQUEST_PHONE", "+12025550124"),
+            ("REQUEST_IP", "192.0.2.10"),
+            ("REQUEST_IP", "192.0.2.11"),
+        )
+    ]
     assert db_session.scalar(
-        select(func.count(WorkerOtpRateLimitBucket.id))
+        select(func.count(WorkerOtpRateLimitBucket.id)).where(
+            WorkerOtpRateLimitBucket.key_digest.in_(expected_keys)
+        )
     ) == 4
 
 
@@ -482,14 +698,24 @@ def test_verification_limits_apply_without_counting_a_blocked_attempt(
     worker = _create_worker(db_session)
     _request(db_session)
     challenge = _latest_challenge(db_session, worker.id)
+    login_request_id = _link_confirmed_login_request(
+        db_session,
+        worker,
+        challenge,
+    )
     _mark_api_accepted(db_session, challenge)
-    assert _verify(db_session, otp_code="999999") is None
+    assert _verify(
+        db_session,
+        otp_code="999999",
+        login_request_id=login_request_id,
+    ) is None
     challenge = _latest_challenge(db_session, worker.id)
     assert challenge.failed_attempt_count == 1
     assert _verify(
         db_session,
         otp_code="999999",
         client_ip="192.0.2.11",
+        login_request_id=login_request_id,
     ) is None
     db_session.refresh(challenge)
     assert challenge.failed_attempt_count == 1

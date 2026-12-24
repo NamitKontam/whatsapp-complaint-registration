@@ -48,7 +48,8 @@ class OutboundWhatsAppMessage(Base):
             name="ck_outbox_one_inbound_source",
         ),
         CheckConstraint(
-            "(worker_otp_challenge_id IS NULL OR message_type = 'TEMPLATE') AND "
+            "(worker_otp_challenge_id IS NULL OR "
+            "message_type IN ('TEXT', 'TEMPLATE')) AND "
             "(worker_invitation_id IS NULL OR message_type = 'TEMPLATE')",
             name="ck_outbox_worker_notifications_use_templates",
         ),

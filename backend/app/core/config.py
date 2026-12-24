@@ -82,7 +82,13 @@ class Settings(BaseSettings):
     worker_otp_delivery_mode: Literal[
         "disabled",
         "whatsapp_template",
+        "whatsapp_text",
     ] = "disabled"
+    worker_login_request_expiry_seconds: int = Field(
+        default=600,
+        gt=0,
+        le=86400,
+    )
     worker_otp_auth_template_name: str | None = Field(
         default=None,
         min_length=1,
@@ -141,6 +147,7 @@ class Settings(BaseSettings):
     whatsapp_access_token: str | None = None
     whatsapp_phone_number_id: str | None = None
     whatsapp_business_account_id: str | None = None
+    whatsapp_business_display_number: str | None = None
     whatsapp_api_version: str | None = None
 
     # Meta webhook configuration
@@ -502,18 +509,21 @@ class Settings(BaseSettings):
                     "authentication and digest secrets"
                 )
 
-        if self.worker_otp_delivery_mode == "whatsapp_template":
+        if self.worker_otp_delivery_mode in {
+            "whatsapp_template",
+            "whatsapp_text",
+        }:
             if digest_secret is None:
                 raise ValueError(
                     "WORKER_OTP_DIGEST_SECRET is required when "
-                    "WORKER_OTP_DELIVERY_MODE=whatsapp_template"
+                    "Worker OTP delivery is enabled"
                 )
             if encryption_secret is None:
                 raise ValueError(
                     "WORKER_OTP_ENCRYPTION_KEY is required when "
-                    "WORKER_OTP_DELIVERY_MODE=whatsapp_template"
+                    "Worker OTP delivery is enabled"
                 )
-            if (
+            if self.worker_otp_delivery_mode == "whatsapp_template" and (
                 self.worker_otp_auth_template_name is None
                 or self.worker_otp_auth_template_language_code is None
             ):
@@ -574,6 +584,11 @@ class Settings(BaseSettings):
             missing.append("META_APP_SECRET")
         if self.whatsapp_verify_token is None or not self.whatsapp_verify_token.strip():
             missing.append("WHATSAPP_VERIFY_TOKEN")
+        if (
+            self.whatsapp_business_display_number is None
+            or not self.whatsapp_business_display_number.strip()
+        ):
+            missing.append("WHATSAPP_BUSINESS_DISPLAY_NUMBER")
         admin_rate_limit_secret = self.admin_login_rate_limit_secret.get_secret_value()
         if (
             not admin_rate_limit_secret.strip()
@@ -586,9 +601,9 @@ class Settings(BaseSettings):
                 + ", ".join(missing)
             )
 
-        if self.worker_otp_delivery_mode != "whatsapp_template":
+        if self.worker_otp_delivery_mode != "whatsapp_text":
             raise ValueError(
-                "WORKER_OTP_DELIVERY_MODE must be whatsapp_template in production"
+                "WORKER_OTP_DELIVERY_MODE must be whatsapp_text in production"
             )
 
         admin_jwt_secret = self.jwt_secret_key
@@ -607,20 +622,24 @@ class Settings(BaseSettings):
             "WORKER_JWT_SECRET_KEY": worker_jwt_secret,
             "ADMIN_LOGIN_RATE_LIMIT_SECRET": admin_rate_limit_secret,
         }
-        if self.worker_otp_delivery_mode == "whatsapp_template":
+        if self.worker_otp_delivery_mode in {
+            "whatsapp_template",
+            "whatsapp_text",
+        }:
             if self.worker_otp_digest_secret is None:
                 raise ValueError(
                     "WORKER_OTP_DIGEST_SECRET is required when "
-                    "WORKER_OTP_DELIVERY_MODE=whatsapp_template"
+                    "Worker OTP delivery is enabled"
                 )
             if self.worker_otp_encryption_key is None:
                 raise ValueError(
                     "WORKER_OTP_ENCRYPTION_KEY is required when "
-                    "WORKER_OTP_DELIVERY_MODE=whatsapp_template"
+                    "Worker OTP delivery is enabled"
                 )
             independent_secrets["WORKER_OTP_DIGEST_SECRET"] = (
                 self.worker_otp_digest_secret.get_secret_value()
             )
+
 
         secret_items = list(independent_secrets.items())
         for index, (name, value) in enumerate(secret_items):

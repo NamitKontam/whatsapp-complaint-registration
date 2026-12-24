@@ -14,17 +14,21 @@ from app.schemas.worker_auth import (
     WorkerProfileResponse,
     WorkerTokenResponse,
 )
+from app.services.worker_login_service import (
+    WorkerLoginConfigurationError,
+    create_worker_login_request,
+)
 from app.services.worker_otp_encryption import WorkerOtpEncryptionError
 from app.services.worker_otp_service import (
     WorkerOtpConfigurationError,
-    request_worker_otp,
+    WorkerOtpPersistenceError,
     verify_worker_otp,
 )
 
 router = APIRouter(prefix="/worker", tags=["Worker Authentication"])
 
 _GENERIC_OTP_REQUEST_MESSAGE = (
-    "If the phone number is registered and active, an OTP will be sent."
+    "If the phone number is registered and active, continue in WhatsApp to receive an OTP."
 )
 _GENERIC_AUTHENTICATION_ERROR = "Invalid phone number or OTP"
 _WORKER_LOGIN_UNAVAILABLE_MESSAGE = "Worker login is temporarily unavailable"
@@ -41,7 +45,7 @@ def post_worker_otp_request(
     db: Session = Depends(get_db),
 ) -> WorkerOtpRequestResponse:
     try:
-        request_worker_otp(
+        login_request = create_worker_login_request(
             db,
             phone_number=payload.phone_number,
             client_ip=resolve_client_ip(
@@ -49,13 +53,20 @@ def post_worker_otp_request(
                 get_settings().trusted_proxy_ips,
             ),
         )
-    except (WorkerOtpConfigurationError, WorkerOtpEncryptionError):
+    except (
+        WorkerLoginConfigurationError,
+        WorkerOtpConfigurationError,
+        WorkerOtpPersistenceError,
+        WorkerOtpEncryptionError,
+    ):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_WORKER_LOGIN_UNAVAILABLE_MESSAGE,
         ) from None
     return WorkerOtpRequestResponse(
         message=_GENERIC_OTP_REQUEST_MESSAGE,
+        whatsapp_link=login_request.whatsapp_link,
+        login_request_id=login_request.login_request_id,
     )
 
 
@@ -77,6 +88,7 @@ def post_worker_otp_verification(
                 request,
                 get_settings().trusted_proxy_ips,
             ),
+            login_request_id=payload.login_request_id,
         )
     except WorkerOtpConfigurationError:
         raise HTTPException(

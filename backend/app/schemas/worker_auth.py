@@ -18,10 +18,13 @@ class WorkerOtpRequest(BaseModel):
 
 class WorkerOtpVerifyRequest(WorkerOtpRequest):
     otp: str = Field(pattern=r"^\d{6}$")
+    login_request_id: uuid.UUID
 
 
 class WorkerOtpRequestResponse(BaseModel):
     message: str
+    whatsapp_link: str
+    login_request_id: uuid.UUID
 
 
 class WorkerTokenResponse(BaseModel):

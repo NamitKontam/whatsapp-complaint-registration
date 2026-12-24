@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.api.routes import admin_auth as admin_auth_route
@@ -529,6 +529,9 @@ def test_admin_login_failures_do_not_touch_worker_otp_rate_limit_buckets(
     monkeypatch,
 ):
     admin = _create_admin(db_session)
+    worker_otp_bucket_count = db_session.scalar(
+        select(func.count(WorkerOtpRateLimitBucket.id))
+    )
     monkeypatch.setattr(
         admin_auth_service,
         "verify_password",
@@ -542,7 +545,9 @@ def test_admin_login_failures_do_not_touch_worker_otp_rate_limit_buckets(
         client_ip="198.51.100.17",
     )
 
-    assert db_session.scalar(select(WorkerOtpRateLimitBucket.id).limit(1)) is None
+    assert db_session.scalar(
+        select(func.count(WorkerOtpRateLimitBucket.id))
+    ) == worker_otp_bucket_count
     assert len(_rate_limit_rows(db_session)) == 2
 
 

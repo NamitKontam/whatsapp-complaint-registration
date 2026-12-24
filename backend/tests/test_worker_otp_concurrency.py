@@ -1,6 +1,7 @@
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Barrier, Lock
 from uuid import uuid4
 
@@ -14,6 +15,10 @@ from app.models.outbound_whatsapp_message import (
     OutboundWhatsAppMessage,
 )
 from app.models.worker import Worker
+from app.models.worker_login_request import (
+    WorkerLoginRequest,
+    WorkerLoginRequestState,
+)
 from app.models.worker_otp_challenge import (
     WorkerOtpChallenge,
     WorkerOtpDeliveryState,
@@ -99,6 +104,11 @@ def _cleanup(
         db_session.execute(
             delete(WorkerOtpChallenge).where(
                 WorkerOtpChallenge.worker_id == worker_id
+            )
+        )
+        db_session.execute(
+            delete(WorkerLoginRequest).where(
+                WorkerLoginRequest.worker_id == worker_id
             )
         )
         db_session.execute(delete(Worker).where(Worker.id == worker_id))
@@ -189,6 +199,19 @@ def test_concurrent_verification_consumes_challenge_exactly_once(
                 WorkerOtpChallenge.worker_id == worker_id
             )
         )
+        now = datetime.now(UTC)
+        login_request = WorkerLoginRequest(
+            worker_id=worker_id,
+            request_code_digest=uuid4().hex + uuid4().hex,
+            created_at=now,
+            expires_at=now + timedelta(minutes=5),
+            state=WorkerLoginRequestState.CONFIRMED,
+            confirmed_at=now,
+        )
+        setup.add(login_request)
+        setup.flush()
+        challenge.login_request_id = login_request.id
+        login_request_id = login_request.id
         code = decrypt_worker_otp_delivery_material(
             challenge.delivery_ciphertext,
             worker_id=challenge.worker_id,
@@ -210,6 +233,7 @@ def test_concurrent_verification_consumes_challenge_exactly_once(
                 phone_number=_PHONE_NUMBER,
                 otp_code=code,
                 client_ip=_CLIENT_IP,
+                login_request_id=login_request_id,
             )
 
     try:

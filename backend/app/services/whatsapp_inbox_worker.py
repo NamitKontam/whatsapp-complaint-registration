@@ -22,6 +22,7 @@ from app.services.whatsapp_inbox_service import (
 from app.services.whatsapp_media_service import WhatsAppMediaDownloadError
 from app.services.whatsapp_payload_service import NormalizedStatus
 from app.services.whatsapp_status_service import process_whatsapp_status_callback
+from app.services.worker_login_service import confirm_worker_login_request
 
 logger = logging.getLogger(__name__)
 
@@ -310,12 +311,20 @@ async def process_one_inbound_event(
 
         if event_type == InboundEventType.MESSAGE:
             message = IncomingWhatsAppMessage.model_validate(event_payload)
-            await process_incoming_message(
-                db=db,
-                message=message,
-                inbox_event_id=event_id,
-                worker_id=worker_id,
-            )
+            if message.is_worker_login_command:
+                lock_inbound_event_claim(
+                    db,
+                    event_id=event_id,
+                    worker_id=worker_id,
+                )
+                confirm_worker_login_request(db, message=message)
+            else:
+                await process_incoming_message(
+                    db=db,
+                    message=message,
+                    inbox_event_id=event_id,
+                    worker_id=worker_id,
+                )
         elif event_type == InboundEventType.STATUS_CALLBACK:
             status_event = NormalizedStatus.model_validate(event_payload)
             lock_inbound_event_claim(

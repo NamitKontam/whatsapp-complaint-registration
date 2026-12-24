@@ -7,12 +7,14 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.models.inbound_whatsapp_event import (
     InboundEventStatus,
     InboundEventType,
     InboundWhatsAppEvent,
 )
 from app.services.whatsapp_payload_service import ParsedWebhookPayload
+from app.services.worker_login_code import redact_worker_login_command
 
 
 class InboundEventLeaseLostError(RuntimeError):
@@ -61,6 +63,20 @@ def _event_key(value: str) -> str:
 def _event_rows(parsed_payload: ParsedWebhookPayload) -> list[dict[str, object]]:
     rows = []
     for message in parsed_payload.messages:
+        persisted_message = message
+        if message.text_content is not None:
+            is_login_command, code_digest = redact_worker_login_command(
+                message.text_content,
+                get_settings(),
+            )
+            if is_login_command:
+                persisted_message = message.model_copy(
+                    update={
+                        "text_content": "[worker login command redacted]",
+                        "is_worker_login_command": True,
+                        "login_request_code_digest": code_digest,
+                    }
+                )
         rows.append(
             {
                 "id": uuid.uuid4(),
@@ -70,7 +86,7 @@ def _event_rows(parsed_payload: ParsedWebhookPayload) -> list[dict[str, object]]
                 "whatsapp_message_id": message.whatsapp_message_id,
                 "sender_identifier": message.whatsapp_number,
                 "provider_timestamp": message.timestamp,
-                "event_payload": message.model_dump(mode="json"),
+                "event_payload": persisted_message.model_dump(mode="json"),
                 "attempt_count": 0,
             }
         )

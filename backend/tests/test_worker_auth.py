@@ -3,7 +3,8 @@ import base64
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from urllib.parse import parse_qs, urlsplit
+from uuid import UUID, uuid4
 
 import jwt
 import pytest
@@ -27,15 +28,26 @@ from app.models.worker_assignment import (
     WorkerAssignment,
     WorkerAssignmentStatus,
 )
+from app.models.worker_login_request import (
+    WorkerLoginRequest,
+    WorkerLoginRequestState,
+)
 from app.models.worker_otp_challenge import (
     WorkerOtpChallenge,
     WorkerOtpDeliveryState,
 )
+from app.schemas.whatsapp_message import IncomingWhatsAppMessage, MessageKind
 from app.schemas.worker_auth import WorkerOtpVerifyRequest
-from app.services import whatsapp_outbox_service, worker_otp_service
+from app.services import (
+    whatsapp_outbox_service,
+    worker_login_service,
+    worker_otp_service,
+)
 from app.services.whatsapp_outbox_service import dispatch_outbound_message
 from app.services.whatsapp_payload_service import NormalizedStatus
 from app.services.whatsapp_status_service import process_whatsapp_status_callback
+from app.services.worker_login_code import digest_worker_login_code
+from app.services.worker_login_service import confirm_worker_login_request
 from app.services.worker_otp_encryption import (
     decrypt_worker_otp_delivery_material,
 )
@@ -57,9 +69,8 @@ def worker_auth_context(db_session, monkeypatch):
         worker_jwt_secret_key=_WORKER_SECRET,
         worker_otp_digest_secret=_OTP_SECRET,
         worker_otp_encryption_key=_OTP_ENCRYPTION_KEY,
-        worker_otp_delivery_mode="whatsapp_template",
-        worker_otp_auth_template_name="worker_login_otp",
-        worker_otp_auth_template_language_code="en_US",
+        worker_otp_delivery_mode="whatsapp_text",
+        whatsapp_business_display_number="12025550999",
         whatsapp_access_token="test-token",
         whatsapp_phone_number_id="test-phone-id",
         whatsapp_api_version="v99.0",
@@ -68,6 +79,11 @@ def worker_auth_context(db_session, monkeypatch):
     monkeypatch.setattr(worker_jwt, "get_settings", lambda: settings)
     monkeypatch.setattr(
         worker_otp_service,
+        "get_settings",
+        lambda: settings,
+    )
+    monkeypatch.setattr(
+        worker_login_service,
         "get_settings",
         lambda: settings,
     )
@@ -87,6 +103,7 @@ def worker_auth_context(db_session, monkeypatch):
             client=client,
             db=db_session,
             settings=settings,
+            login_request_ids={},
         )
     finally:
         app.dependency_overrides.clear()
@@ -137,16 +154,44 @@ def _auth_header(token):
 
 
 def _request_otp(context, phone_number=_PHONE):
-    return context.client.post(
+    response = context.client.post(
         "/api/worker/auth/request-otp",
         json={"phone_number": phone_number},
     )
+    if response.status_code == 202:
+        request = response.json()
+        text = parse_qs(urlsplit(request["whatsapp_link"]).query)["text"][0]
+        code = text.removeprefix("LOGIN ")
+        context.login_request_ids[phone_number] = request["login_request_id"]
+        confirm_worker_login_request(
+            context.db,
+            message=IncomingWhatsAppMessage(
+                whatsapp_number=phone_number,
+                whatsapp_message_id=f"wamid.test-{uuid4()}",
+                timestamp=datetime.now(UTC),
+                message_type=MessageKind.TEXT,
+                text_content="[worker login command redacted]",
+                is_worker_login_command=True,
+                login_request_code_digest=digest_worker_login_code(
+                    code,
+                    context.settings,
+                ),
+            ),
+        )
+    return response
 
 
 def _verify_otp(context, otp, phone_number=_PHONE):
     return context.client.post(
         "/api/worker/auth/verify-otp",
-        json={"phone_number": phone_number, "otp": otp},
+        json={
+            "phone_number": phone_number,
+            "otp": otp,
+            "login_request_id": context.login_request_ids.get(
+                phone_number,
+                str(uuid4()),
+            ),
+        },
     )
 
 
@@ -181,7 +226,9 @@ def test_unknown_and_inactive_workers_get_same_generic_otp_response(
     inactive = _request_otp(context)
 
     assert unknown.status_code == inactive.status_code == 202
-    assert unknown.json() == inactive.json()
+    assert unknown.json()["message"] == inactive.json()["message"]
+    assert unknown.json().keys() == inactive.json().keys()
+    assert unknown.json()["whatsapp_link"].startswith("https://wa.me/12025550999?")
     assert context.db.query(WorkerOtpChallenge).count() == 0
 
 
@@ -189,8 +236,11 @@ def test_otp_request_never_returns_code_and_rate_limit_is_generic(
     worker_auth_context,
 ):
     context = worker_auth_context
-    _create_worker(context.db)
-    _create_worker(context.db, phone_number="+12025550124")
+    first_worker = _create_worker(context.db)
+    rate_limited_worker = _create_worker(
+        context.db,
+        phone_number="+12025550124",
+    )
     context.settings.worker_otp_request_phone_limit = 10
     context.settings.worker_otp_request_ip_limit = 1
 
@@ -206,20 +256,15 @@ def test_otp_request_never_returns_code_and_rate_limit_is_generic(
     )
 
     assert first.status_code == limited.status_code == 202
-    assert first.json() == limited.json()
-    worker = context.db.query(Worker).filter_by(phone_number=_PHONE).one()
-    challenge = _challenge(context, worker)
-    otp = _otp_code(context, worker)
-    outbound = (
-        context.db.query(OutboundWhatsAppMessage)
-        .filter_by(worker_otp_challenge_id=challenge.id)
-        .one()
-    )
-    assert otp not in first.text
-    assert otp not in limited.text
-    assert challenge.delivery_state is WorkerOtpDeliveryState.QUEUED
-    assert outbound.body is None
-    assert outbound.interactive_buttons is None
+    assert first.json()["message"] == limited.json()["message"]
+    assert first.json().keys() == limited.json().keys()
+    requests = context.db.query(WorkerLoginRequest).all()
+    assert len(requests) == 1
+    assert requests[0].worker_id == first_worker.id
+    assert requests[0].worker_id != rate_limited_worker.id
+    assert context.db.query(WorkerOtpChallenge).count() == 0
+    assert "otp" not in first.json()
+    assert "otp" not in limited.json()
 
 
 def test_disabled_otp_request_returns_503_without_persisting_otp(
@@ -229,7 +274,10 @@ def test_disabled_otp_request_returns_503_without_persisting_otp(
     _create_worker(context.db)
     context.settings.worker_otp_delivery_mode = "disabled"
 
-    response = _request_otp(context)
+    response = context.client.post(
+        "/api/worker/auth/request-otp",
+        json={"phone_number": _PHONE},
+    )
 
     assert response.status_code == 503
     assert response.json() == {
@@ -274,11 +322,12 @@ def test_missing_otp_digest_secret_returns_generic_503(
         "detail": "Worker login is temporarily unavailable",
     }
     assert _OTP_SECRET not in response.text
+    assert context.db.query(WorkerLoginRequest).count() == 0
     assert context.db.query(WorkerOtpChallenge).count() == 0
     assert context.db.query(OutboundWhatsAppMessage).count() == 0
 
 
-def test_missing_otp_template_configuration_returns_503_without_lookup(
+def test_missing_authentication_template_configuration_does_not_block_text_flow(
     worker_auth_context,
 ):
     context = worker_auth_context
@@ -286,10 +335,7 @@ def test_missing_otp_template_configuration_returns_503_without_lookup(
 
     response = _verify_otp(context, "000042")
 
-    assert response.status_code == 503
-    assert response.json() == {
-        "detail": "Worker login is temporarily unavailable",
-    }
+    assert response.status_code == 401
     assert context.db.query(WorkerOtpChallenge).count() == 0
 
 
@@ -316,24 +362,44 @@ def test_otp_request_remains_generic_while_delivery_is_queued(
     context = worker_auth_context
     worker = _create_worker(context.db)
 
-    response = _request_otp(context)
+    response = context.client.post(
+        "/api/worker/auth/request-otp",
+        json={"phone_number": _PHONE},
+    )
 
     assert response.status_code == 202
-    assert response.json() == {
-        "message": (
-            "If the phone number is registered and active, an OTP will be sent."
-        ),
+    assert response.json()["message"] == (
+        "If the phone number is registered and active, continue in WhatsApp to receive an OTP."
+    )
+    assert set(response.json()) == {
+        "message",
+        "whatsapp_link",
+        "login_request_id",
     }
-    assert _challenge(context, worker).delivery_state is WorkerOtpDeliveryState.QUEUED
+    assert context.db.query(WorkerOtpChallenge).count() == 0
+    assert context.db.query(WorkerLoginRequest).filter_by(
+        worker_id=worker.id,
+        state=WorkerLoginRequestState.PENDING,
+    ).count() == 1
 
 
 def test_otp_schema_preserves_leading_zeroes():
     request = WorkerOtpVerifyRequest(
         phone_number=_PHONE,
         otp="000042",
+        login_request_id=uuid4(),
     )
 
     assert request.otp == "000042"
+
+
+def test_otp_verification_requires_login_request_id(worker_auth_context):
+    response = worker_auth_context.client.post(
+        "/api/worker/auth/verify-otp",
+        json={"phone_number": _PHONE, "otp": "000042"},
+    )
+
+    assert response.status_code == 422
 
 
 def test_verification_issues_separate_worker_token_and_safe_profile(
@@ -427,38 +493,31 @@ def test_worker_otp_delivery_callback_verification_and_assignment_access_flow(
     )
     assert requested.status_code == 202
     assert challenge.delivery_state is WorkerOtpDeliveryState.QUEUED
-    assert outbound.body is None
+    assert outbound.body == "Worker login verification code"
 
     monkeypatch.setattr(
         whatsapp_outbox_service,
         "get_settings",
         lambda: context.settings,
     )
-    sent_templates = []
+    sent_texts = []
 
-    async def accept_template(**kwargs):
-        sent_templates.append(
-            {
-                **kwargs,
-                "body_parameters": kwargs["body_parameters"].copy(),
-            }
-        )
+    async def accept_text(**kwargs):
+        sent_texts.append(kwargs.copy())
         return {"messages": [{"id": "wamid.worker-auth-flow"}]}
 
-    send_template = AsyncMock(side_effect=accept_template)
+    send_text = AsyncMock(side_effect=accept_text)
     monkeypatch.setattr(
         whatsapp_outbox_service,
-        "send_whatsapp_template_message",
-        send_template,
+        "send_whatsapp_text_message",
+        send_text,
     )
     assert asyncio.run(dispatch_outbound_message(context.db, outbound.id)) is True
-    send_template.assert_awaited_once()
-    assert sent_templates == [
+    send_text.assert_awaited_once()
+    assert sent_texts == [
         {
             "recipient": _PHONE,
-            "template_name": "worker_login_otp",
-            "language_code": "en_US",
-            "body_parameters": [otp],
+            "text": f"Your Worker login code is {otp}.",
         },
     ]
     assert challenge.delivery_state is WorkerOtpDeliveryState.API_ACCEPTED
@@ -526,7 +585,7 @@ def test_worker_otp_delivery_callback_verification_and_assignment_access_flow(
     assert assignment.is_current is True
     assert complaint.status is ComplaintStatus.SUBMITTED
     assert challenge.delivery_ciphertext is None
-    assert outbound.body is None
+    assert outbound.body == "Worker login verification code"
 
 
 @pytest.mark.parametrize(
@@ -557,6 +616,7 @@ def test_invalid_or_unusable_otp_never_issues_a_token(
                 phone_number=_PHONE,
                 otp_code=otp,
                 client_ip=_CLIENT_IP,
+                login_request_id=UUID(context.login_request_ids[_PHONE]),
             ).worker_id
             == worker.id
         )
@@ -932,8 +992,14 @@ def test_worker_otp_request_passes_resolved_proxy_ip_to_rate_limiter(
     resolved_ips = []
     monkeypatch.setattr(
         worker_auth_route,
-        "request_worker_otp",
-        lambda _db, **kwargs: resolved_ips.append(kwargs["client_ip"]),
+        "create_worker_login_request",
+        lambda _db, **kwargs: (
+            resolved_ips.append(kwargs["client_ip"])
+            or SimpleNamespace(
+                whatsapp_link="https://wa.me/12025550999?text=LOGIN%20decoy",
+                login_request_id=uuid4(),
+            )
+        ),
     )
     trusted_proxy_client = TestClient(
         app,
@@ -969,7 +1035,11 @@ def test_worker_otp_verification_passes_resolved_proxy_ip_to_rate_limiter(
 
     response = trusted_proxy_client.post(
         "/api/worker/auth/verify-otp",
-        json={"phone_number": _PHONE, "otp": "123456"},
+        json={
+            "phone_number": _PHONE,
+            "otp": "123456",
+            "login_request_id": str(uuid4()),
+        },
         headers={"X-Forwarded-For": "203.0.113.9, 10.0.0.1"},
     )
 

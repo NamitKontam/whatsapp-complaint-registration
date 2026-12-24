@@ -50,6 +50,11 @@ class IncomingWhatsAppMessage(BaseModel):
     message_type: MessageKind
 
     text_content: str | None = None
+    is_worker_login_command: bool = False
+    login_request_code_digest: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+    )
     whatsapp_profile_name: str | None = Field(default=None, max_length=255)
 
     media_id: str | None = None
