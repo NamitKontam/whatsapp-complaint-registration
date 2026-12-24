@@ -9,7 +9,11 @@ import {
 } from "react";
 import {
   fetchWorkerProfile,
+  requestWorkerLogout,
   requestWorkerOtp,
+  runWorkerSessionChange,
+  WORKER_ACCESS_TOKEN_REFRESHED_EVENT,
+  WORKER_SESSION_EXPIRED_EVENT,
   verifyWorkerOtp,
 } from "./workerApi";
 import {
@@ -49,7 +53,7 @@ export function WorkerAuthProvider({ children }) {
   );
   const profileRequestId = useRef(0);
 
-  const logout = useCallback((notice = "") => {
+  const clearWorkerAuthState = useCallback((notice = "") => {
     profileRequestId.current += 1;
     tokenRef.current = null;
     clearWorkerSession();
@@ -64,6 +68,59 @@ export function WorkerAuthProvider({ children }) {
     setLoginNotice(typeof notice === "string" ? notice : "");
   }, []);
 
+  const logout = useCallback(
+    (notice = "") => {
+      const loginNotice = typeof notice === "string" ? notice : "";
+      clearWorkerAuthState(loginNotice);
+      return runWorkerSessionChange(async (isCurrent) => {
+        try {
+          const response = await requestWorkerLogout();
+          if (!isCurrent()) return;
+          return response;
+        } catch (error) {
+          if (isCurrent()) {
+            setLoginNotice(
+              `${loginNotice ? `${loginNotice} ` : ""}Signed out locally, but server logout could not be completed.`
+            );
+          }
+          return error;
+        }
+      });
+    },
+    [clearWorkerAuthState]
+  );
+
+  useEffect(() => {
+    const handleRefreshedToken = (event) => {
+      const refreshedToken = event.detail?.accessToken;
+      if (!refreshedToken) return;
+      tokenRef.current = refreshedToken;
+      setWorkerAccessToken(refreshedToken);
+      setHasSession(true);
+    };
+    const handleExpiredSession = () =>
+      clearWorkerAuthState("Your Worker session expired. Sign in again.");
+
+    window.addEventListener(
+      WORKER_ACCESS_TOKEN_REFRESHED_EVENT,
+      handleRefreshedToken
+    );
+    window.addEventListener(
+      WORKER_SESSION_EXPIRED_EVENT,
+      handleExpiredSession
+    );
+    return () => {
+      window.removeEventListener(
+        WORKER_ACCESS_TOKEN_REFRESHED_EVENT,
+        handleRefreshedToken
+      );
+      window.removeEventListener(
+        WORKER_SESSION_EXPIRED_EVENT,
+        handleExpiredSession
+      );
+    };
+  }, [clearWorkerAuthState]);
+
   const refreshWorker = useCallback(async () => {
     const requestId = ++profileRequestId.current;
     const requestToken = tokenRef.current;
@@ -75,18 +132,11 @@ export function WorkerAuthProvider({ children }) {
     setProfileError(null);
     try {
       const profile = await fetchWorkerProfile();
-      if (
-        profileRequestId.current !== requestId ||
-        tokenRef.current !== requestToken
-      ) {
-        return null;
-      }
+      if (profileRequestId.current !== requestId) return null;
       setWorker(profile);
       return profile;
     } catch (error) {
-      const isCurrent =
-        profileRequestId.current === requestId &&
-        tokenRef.current === requestToken;
+      const isCurrent = profileRequestId.current === requestId;
       if (isCurrent && error.status === 401) {
         logout("Your Worker session expired. Sign in again.");
       } else if (isCurrent) {
@@ -94,12 +144,7 @@ export function WorkerAuthProvider({ children }) {
       }
       throw error;
     } finally {
-      if (
-        profileRequestId.current === requestId &&
-        tokenRef.current === requestToken
-      ) {
-        setLoading(false);
-      }
+      if (profileRequestId.current === requestId) setLoading(false);
     }
   }, [logout]);
 
@@ -146,26 +191,31 @@ export function WorkerAuthProvider({ children }) {
       if (!/^\d{6}$/.test(otp)) {
         throw new Error("Enter the six-digit OTP.");
       }
-      const response = await verifyWorkerOtp(
-        pendingPhone,
-        otp,
-        pendingLoginRequestId
-      );
-      if (typeof response?.access_token !== "string") {
-        throw new Error("Unable to sign in. Request a new OTP.");
-      }
+      await runWorkerSessionChange(async (isCurrent) => {
+        const response = await verifyWorkerOtp(
+          pendingPhone,
+          otp,
+          pendingLoginRequestId
+        );
+        if (!isCurrent()) {
+          throw new Error("Worker login was superseded by a newer session");
+        }
+        if (typeof response?.access_token !== "string") {
+          throw new Error("Unable to sign in. Request a new OTP.");
+        }
 
-      profileRequestId.current += 1;
-      tokenRef.current = response.access_token;
-      setWorkerAccessToken(response.access_token);
-      clearWorkerPendingLogin();
-      setHasSession(true);
-      setWorker(null);
-      setPendingPhoneState("");
-      setPendingLoginRequestId("");
-      setWhatsappLink("");
-      setOtpRequestedAt(0);
-      setLoginNotice("");
+        profileRequestId.current += 1;
+        tokenRef.current = response.access_token;
+        setWorkerAccessToken(response.access_token);
+        clearWorkerPendingLogin();
+        setHasSession(true);
+        setWorker(null);
+        setPendingPhoneState("");
+        setPendingLoginRequestId("");
+        setWhatsappLink("");
+        setOtpRequestedAt(0);
+        setLoginNotice("");
+      });
       return refreshWorker();
     },
     [pendingLoginRequestId, pendingPhone, refreshWorker]

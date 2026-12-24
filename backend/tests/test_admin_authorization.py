@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import require_admin_role
+from app.api.routes import admin_auth as admin_auth_route
 from app.api.routes.admin_auth import (
     admin_auth_validation_exception_handler,
 )
@@ -20,6 +21,7 @@ from app.api.routes.admin_auth import (
     router as admin_auth_router,
 )
 from app.core import jwt as jwt_module
+from app.core.config import Settings
 from app.core.jwt import create_access_token, decode_access_token
 from app.core.security import hash_password, verify_password
 from app.db.session import get_db
@@ -36,6 +38,7 @@ from app.schemas.admin_auth import (
 from app.services.admin_auth_service import change_admin_password
 
 TEST_JWT_SECRET = "test-admin-authorization-secret-value-32-bytes"
+ADMIN_ORIGIN = "https://admin.example.test"
 _MISSING = object()
 
 
@@ -59,12 +62,19 @@ def test_password_change_schema_rejects_oversized_passwords(payload):
 
 @pytest.fixture
 def superadmin_guard_client(db_session, monkeypatch):
-    settings = SimpleNamespace(
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        cors_allowed_origins=ADMIN_ORIGIN,
         jwt_secret_key=TEST_JWT_SECRET,
         jwt_algorithm="HS256",
         access_token_expire_minutes=30,
+        admin_login_rate_limit_secret=(
+            "admin-authorization-rate-limit-secret-at-least-32-bytes"
+        ),
     )
     monkeypatch.setattr(jwt_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(admin_auth_route, "get_settings", lambda: settings)
 
     test_app = FastAPI()
     test_app.add_exception_handler(
@@ -84,7 +94,11 @@ def superadmin_guard_client(db_session, monkeypatch):
         }
 
     test_app.dependency_overrides[get_db] = lambda: db_session
-    with TestClient(test_app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(
+        test_app,
+        client=("127.0.0.1", 50000),
+        headers={"Origin": ADMIN_ORIGIN},
+    ) as client:
         yield client
     test_app.dependency_overrides.clear()
 

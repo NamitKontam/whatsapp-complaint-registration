@@ -8,6 +8,9 @@ import {
   useState,
 } from "react";
 import {
+  ADMIN_ACCESS_TOKEN_REFRESHED_EVENT,
+  ADMIN_SESSION_EXPIRED_EVENT,
+  runAdminSessionChange,
   updateCurrentAdminProfile as updateCurrentAdminProfileApi,
 } from "../services/adminApi";
 import { requestAdminProfile } from "../services/adminProfile";
@@ -51,7 +54,68 @@ export function AuthProvider({ children }) {
       setProfileError(null);
       setLoginNotice(loginNotification);
     }
+    return runAdminSessionChange(async (isCurrent) => {
+      try {
+        const response = await fetchApi("/api/admin/auth/logout", {
+          method: "POST",
+          credentials: "include",
+        });
+        if (!response.ok) {
+          throw new Error(`Admin logout failed (${response.status})`);
+        }
+      } catch (error) {
+        if (isCurrent() && isMountedRef.current) {
+          setLoginNotice(
+            `${loginNotification ? `${loginNotification} ` : ""}Signed out locally, but server logout could not be completed.`
+          );
+        }
+        return error;
+      }
+    });
   }, []);
+
+  const clearExpiredSession = useCallback(() => {
+    sessionVersionRef.current += 1;
+    profileRequestIdRef.current += 1;
+    profileUpdateRequestIdRef.current += 1;
+    tokenRef.current = null;
+    localStorage.removeItem("admin_token");
+    if (isMountedRef.current) {
+      setToken(null);
+      setAdmin(null);
+      setLoading(false);
+      setProfileError(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleRefreshedToken = (event) => {
+      const refreshedToken = event.detail?.accessToken;
+      if (!refreshedToken) return;
+      tokenRef.current = refreshedToken;
+      if (isMountedRef.current) setToken(refreshedToken);
+    };
+    const handleExpiredSession = () => clearExpiredSession();
+
+    window.addEventListener(
+      ADMIN_ACCESS_TOKEN_REFRESHED_EVENT,
+      handleRefreshedToken
+    );
+    window.addEventListener(
+      ADMIN_SESSION_EXPIRED_EVENT,
+      handleExpiredSession
+    );
+    return () => {
+      window.removeEventListener(
+        ADMIN_ACCESS_TOKEN_REFRESHED_EVENT,
+        handleRefreshedToken
+      );
+      window.removeEventListener(
+        ADMIN_SESSION_EXPIRED_EVENT,
+        handleExpiredSession
+      );
+    };
+  }, [clearExpiredSession]);
 
   const refreshAdmin = useCallback(async () => {
     const requestToken = tokenRef.current;
@@ -64,8 +128,7 @@ export function AuthProvider({ children }) {
     const isCurrent = () =>
       isMountedRef.current &&
       sessionVersionRef.current === sessionVersion &&
-      profileRequestIdRef.current === requestId &&
-      tokenRef.current === requestToken;
+      profileRequestIdRef.current === requestId;
 
     if (isMountedRef.current) {
       setLoading(true);
@@ -109,26 +172,29 @@ export function AuthProvider({ children }) {
 
   const login = useCallback(async (email, password) => {
     if (isMountedRef.current) setLoginNotice("");
-    const res = await fetchApi("/api/admin/auth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password }),
+    return runAdminSessionChange(async (isCurrent) => {
+      const res = await fetchApi("/api/admin/auth/login", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "Invalid email or password");
+      }
+      const data = await res.json();
+      if (!isCurrent() || !isMountedRef.current) return;
+      localStorage.setItem("admin_token", data.access_token);
+      tokenRef.current = data.access_token;
+      sessionVersionRef.current += 1;
+      profileRequestIdRef.current += 1;
+      profileUpdateRequestIdRef.current += 1;
+      setAdmin(null);
+      setProfileError(null);
+      setLoading(true);
+      setToken(data.access_token);
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || "Invalid email or password");
-    }
-    const data = await res.json();
-    if (!isMountedRef.current) return;
-    localStorage.setItem("admin_token", data.access_token);
-    tokenRef.current = data.access_token;
-    sessionVersionRef.current += 1;
-    profileRequestIdRef.current += 1;
-    profileUpdateRequestIdRef.current += 1;
-    setAdmin(null);
-    setProfileError(null);
-    setLoading(true);
-    setToken(data.access_token);
   }, []);
 
   const updateAdminProfile = useCallback(
@@ -143,8 +209,7 @@ export function AuthProvider({ children }) {
       const isCurrent = () =>
         isMountedRef.current &&
         sessionVersionRef.current === sessionVersion &&
-        profileUpdateRequestIdRef.current === requestId &&
-        tokenRef.current === requestToken;
+        profileUpdateRequestIdRef.current === requestId;
 
       return saveCurrentAdminProfile({
         token: requestToken,

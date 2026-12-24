@@ -1,26 +1,21 @@
-import { fetchApi } from "../apiBase.js";
+import { fetchAdminApiResponse } from "./adminApi.js";
 
 export async function requestAdminProfile(
   token,
   { isCurrent = () => true, onProfile = () => {}, onUnauthorized = () => {} } = {}
 ) {
-  const response = await fetchApi("/api/admin/auth/me", {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-
-  if (!response.ok) {
-    const errorBody = await response.json().catch(() => ({}));
-    const detail = errorBody?.detail ?? null;
-    const error = new Error(
-      typeof detail === "string" && detail
-        ? detail
-        : `Profile request failed (${response.status})`
-    );
-    error.status = response.status;
-    error.detail = detail;
-
-    if (response.status === 401 && isCurrent()) {
+  let response;
+  try {
+    response = await fetchAdminApiResponse("/api/admin/auth/me", token);
+  } catch (error) {
+    if (error.status === 401 && isCurrent()) {
       onUnauthorized();
+    }
+    if (error.status === 401 && typeof error.detail === "string") {
+      error.message = error.detail;
+    }
+    if (!error.detail && error.status) {
+      error.message = `Profile request failed (${error.status})`;
     }
     throw error;
   }

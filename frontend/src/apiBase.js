@@ -62,11 +62,18 @@ export function fetchApi(
   options = {},
   configuredOrigin = readApiBaseUrl()
 ) {
+  const requestOptions = {
+    ...options,
+    credentials: options.credentials ?? "same-origin",
+  };
   if (!shouldAddNgrokWarningHeader(configuredOrigin)) {
-    return fetch(buildApiUrl(path, configuredOrigin), options);
+    return fetch(buildApiUrl(path, configuredOrigin), requestOptions);
   }
 
-  const headers = new Headers(options.headers || {});
+  const headers = new Headers(requestOptions.headers || {});
   headers.set("ngrok-skip-browser-warning", "true");
-  return fetch(buildApiUrl(path, configuredOrigin), { ...options, headers });
+  return fetch(buildApiUrl(path, configuredOrigin), {
+    ...requestOptions,
+    headers,
+  });
 }

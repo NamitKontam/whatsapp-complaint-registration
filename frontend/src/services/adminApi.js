@@ -1,5 +1,56 @@
 import { fetchApi } from "../apiBase.js";
 
+export const ADMIN_ACCESS_TOKEN_REFRESHED_EVENT =
+  "admin-access-token-refreshed";
+export const ADMIN_SESSION_EXPIRED_EVENT = "admin-session-expired";
+
+let refreshRequest = null;
+let adminSessionGeneration = 0;
+let sessionChangeTail = null;
+let pendingSessionChanges = 0;
+
+export function invalidateAdminRefreshSession() {
+  adminSessionGeneration += 1;
+  refreshRequest = null;
+}
+
+export function runAdminSessionChange(operation) {
+  const refreshToSettle = refreshRequest;
+  invalidateAdminRefreshSession();
+  const operationGeneration = adminSessionGeneration;
+  const previous = sessionChangeTail;
+  let releaseSessionChange;
+  const sessionChange = new Promise((resolve) => {
+    releaseSessionChange = resolve;
+  });
+  const queuedSessionChange = previous
+    ? previous.then(() => sessionChange)
+    : sessionChange;
+  sessionChangeTail = queuedSessionChange;
+  pendingSessionChanges += 1;
+
+  const result = (async () => {
+    if (previous) await previous;
+    if (refreshToSettle) {
+      try {
+        await refreshToSettle;
+      } catch {
+        // A failed refresh must not prevent the requested login or logout.
+      }
+    }
+    if (operationGeneration !== adminSessionGeneration) return undefined;
+    return operation(() => operationGeneration === adminSessionGeneration);
+  })();
+
+  return result.finally(() => {
+    pendingSessionChanges -= 1;
+    releaseSessionChange();
+    if (sessionChangeTail === queuedSessionChange) {
+      sessionChangeTail = null;
+    }
+  });
+}
+
 function getRequestHeaders(token, options) {
   const headers = {
     "Content-Type": "application/json",
@@ -12,28 +63,142 @@ function getRequestHeaders(token, options) {
   return headers;
 }
 
-async function fetchApiResponse(url, token, options = {}) {
+function createResponseError(response, errorBody = {}) {
+  const detail = errorBody?.detail ?? null;
+  const message =
+    response.status === 401
+      ? "UNAUTHORIZED"
+      : typeof detail === "string" && detail
+        ? detail
+        : `Request failed (${response.status})`;
+  const error = new Error(message);
+  error.status = response.status;
+  error.detail = detail;
+  return error;
+}
+
+function dispatchAdminEvent(eventName, detail = {}) {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new window.CustomEvent(eventName, { detail }));
+  }
+}
+
+function storeAdminAccessToken(accessToken) {
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem("admin_token", accessToken);
+  }
+  dispatchAdminEvent(ADMIN_ACCESS_TOKEN_REFRESHED_EVENT, { accessToken });
+}
+
+function clearAdminAccessToken() {
+  invalidateAdminRefreshSession();
+  if (typeof window !== "undefined") {
+    window.localStorage.removeItem("admin_token");
+  }
+  dispatchAdminEvent(ADMIN_SESSION_EXPIRED_EVENT);
+}
+
+async function responseError(response) {
+  const errorBody = await response.json().catch(() => ({}));
+  return createResponseError(response, errorBody);
+}
+
+async function refreshAdminAccessToken(requestGeneration) {
+  if (pendingSessionChanges > 0 && sessionChangeTail) {
+    await sessionChangeTail;
+  }
+  if (requestGeneration !== adminSessionGeneration) {
+    throw new Error("Admin refresh was superseded by a newer session");
+  }
+  if (!refreshRequest) {
+    let requestPromise;
+    requestPromise = (async () => {
+      const response = await fetchApi("/api/admin/auth/refresh", {
+        method: "POST",
+        credentials: "include",
+      });
+
+      if (requestGeneration !== adminSessionGeneration) {
+        throw new Error("Admin refresh was superseded by a newer session");
+      }
+      if (response.status === 401) {
+        clearAdminAccessToken();
+        throw await responseError(response);
+      }
+      if (!response.ok) {
+        throw await responseError(response);
+      }
+
+      const data = await response.json();
+      if (requestGeneration !== adminSessionGeneration) {
+        throw new Error("Admin refresh was superseded by a newer session");
+      }
+      if (typeof data?.access_token !== "string" || !data.access_token) {
+        throw new Error("Admin refresh response did not include an access token");
+      }
+      storeAdminAccessToken(data.access_token);
+      return data.access_token;
+    })().finally(() => {
+      if (refreshRequest === requestPromise) {
+        refreshRequest = null;
+      }
+    });
+    refreshRequest = requestPromise;
+  }
+  return refreshRequest;
+}
+
+function getCurrentAdminToken(fallbackToken) {
+  if (typeof window === "undefined") return fallbackToken;
+  return window.localStorage.getItem("admin_token");
+}
+
+async function fetchWithToken(url, token, options) {
   const headers = getRequestHeaders(token, options);
-  const res = await fetchApi(url, { ...options, headers });
+  return fetchApi(url, {
+    ...options,
+    credentials: "include",
+    headers,
+  });
+}
+
+export async function fetchAdminApiResponse(url, token, options = {}) {
+  const requestGeneration = adminSessionGeneration;
+  const currentToken = getCurrentAdminToken(token);
+  const res = await fetchWithToken(url, currentToken, options);
+  if (res.status === 401 && currentToken) {
+    if (requestGeneration !== adminSessionGeneration) {
+      throw new Error("Admin request belongs to a superseded session");
+    }
+    const latestToken = getCurrentAdminToken(currentToken);
+    const refreshedToken =
+      latestToken && latestToken !== currentToken
+        ? latestToken
+        : await refreshAdminAccessToken(requestGeneration);
+    if (requestGeneration !== adminSessionGeneration) {
+      throw new Error("Admin request belongs to a superseded session");
+    }
+    const retryResponse = await fetchWithToken(url, refreshedToken, options);
+    if (requestGeneration !== adminSessionGeneration) {
+      throw new Error("Admin request belongs to a superseded session");
+    }
+    if (retryResponse.status === 401) {
+      clearAdminAccessToken();
+      throw await responseError(retryResponse);
+    }
+    if (!retryResponse.ok) {
+      throw await responseError(retryResponse);
+    }
+    return retryResponse;
+  }
   if (!res.ok) {
-    const errorBody = await res.json().catch(() => ({}));
-    const detail = errorBody?.detail ?? null;
-    const message =
-      res.status === 401
-        ? "UNAUTHORIZED"
-        : typeof detail === "string" && detail
-          ? detail
-          : `Request failed (${res.status})`;
-    const error = new Error(message);
-    error.status = res.status;
-    error.detail = detail;
-    throw error;
+    throw await responseError(res);
   }
   return res;
 }
 
 async function apiRequest(url, token, options = {}) {
-  const res = await fetchApiResponse(url, token, options);
+  const res = await fetchAdminApiResponse(url, token, options);
   return res.json();
 }
 
@@ -318,7 +483,7 @@ export function updateCurrentAdminProfile(token, profile) {
 }
 
 export async function changeCurrentAdminPassword(token, passwordChange) {
-  await fetchApiResponse("/api/admin/auth/me/password", token, {
+  await fetchAdminApiResponse("/api/admin/auth/me/password", token, {
     method: "PATCH",
     body: JSON.stringify(passwordChange),
   });
@@ -450,7 +615,7 @@ export function fetchComplaintStatusHistory(token, complaintId) {
 }
 
 export async function fetchComplaintMedia(token, messageId, { signal } = {}) {
-  const res = await fetchApiResponse(
+  const res = await fetchAdminApiResponse(
     `/api/admin/complaints/media/${encodeURIComponent(messageId)}`,
     token,
     { signal }

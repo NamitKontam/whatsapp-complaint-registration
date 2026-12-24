@@ -10,6 +10,7 @@ let createRoot;
 let RootRoutes;
 let WorkerAuthProvider;
 let useWorkerAuth;
+let workerApi;
 let WorkerLoginPage;
 let WorkerVerifyOtpPage;
 let WorkerAssignmentsPage;
@@ -20,6 +21,7 @@ let root;
 let originalFetch;
 let originalNavigator;
 let originalActEnvironment;
+let workerAuth;
 
 const profile = {
   id: "worker-1",
@@ -75,10 +77,12 @@ function assignment(overrides = {}) {
 
 function createDeferred() {
   let resolve;
-  const promise = new Promise((resolvePromise) => {
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
     resolve = resolvePromise;
+    reject = rejectPromise;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 function render(element) {
@@ -166,6 +170,19 @@ function WorkerAuthStateProbe() {
   );
 }
 
+function WorkerAuthSessionProbe() {
+  workerAuth = useWorkerAuth();
+  return createElement(
+    "output",
+    { "data-testid": "worker-auth-session" },
+    JSON.stringify({
+      hasSession: workerAuth.hasSession,
+      worker: workerAuth.worker,
+      profileError: workerAuth.profileError?.message || null,
+    })
+  );
+}
+
 function createDetailHarness() {
   return createRoutedHarness("/worker/assignments/assignment-1", [
     [
@@ -204,12 +221,14 @@ before(async () => {
     server.ssrLoadModule("/src/worker/WorkerVerifyOtpPage.jsx"),
     server.ssrLoadModule("/src/worker/WorkerAssignmentsPage.jsx"),
     server.ssrLoadModule("/src/worker/WorkerAssignmentDetailPage.jsx"),
+    server.ssrLoadModule("/src/worker/workerApi.js"),
   ]);
   ({ WorkerAuthProvider, useWorkerAuth } = modules[0]);
   WorkerLoginPage = modules[1].default;
   WorkerVerifyOtpPage = modules[2].default;
   WorkerAssignmentsPage = modules[3].default;
   WorkerAssignmentDetailPage = modules[4].default;
+  workerApi = modules[5];
   ({ RootRoutes } = await server.ssrLoadModule("/src/AppRouter.jsx"));
 });
 
@@ -334,10 +353,12 @@ test("Worker login verifies OTP and keeps credentials separate from Admin", asyn
     loginRequestId
   );
   assert.equal(calls[1].options.headers.Authorization, undefined);
+  assert.equal(calls[1].options.credentials, "include");
   assert.equal(
     calls[2].options.headers.Authorization,
     "Bearer worker-session-token"
   );
+  assert.equal(calls[2].options.credentials, "include");
   assert.doesNotMatch(container.textContent, /worker-session-token/);
   await unmount();
 });
@@ -359,7 +380,8 @@ test("Worker sign out clears only the Worker session", async () => {
   dom.window.sessionStorage.setItem("worker_otp_requested_at", "1234");
   dom.window.localStorage.setItem("admin_token", "admin-session-token");
   const calls = [];
-  globalThis.fetch = async (input) => {
+  let logoutOptions;
+  globalThis.fetch = async (input, options = {}) => {
     const url = new URL(input, "http://localhost");
     calls.push(url.pathname);
     if (url.pathname.endsWith("/me")) return jsonResponse(profile);
@@ -370,6 +392,10 @@ test("Worker sign out clears only the Worker session", async () => {
         page: 1,
         page_size: 20,
       });
+    }
+    if (url.pathname.endsWith("/auth/logout")) {
+      logoutOptions = options;
+      return jsonResponse({ message: "Logged out" });
     }
     throw new Error(`Unexpected request: ${url.pathname}`);
   };
@@ -398,8 +424,504 @@ test("Worker sign out clears only the Worker session", async () => {
     null
   );
   assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
+  assert.ok(calls.includes("/api/worker/auth/logout"));
+  assert.equal(logoutOptions.method, "POST");
+  assert.equal(logoutOptions.credentials, "include");
   assert.ok(calls.every((path) => path.startsWith("/api/worker/")));
   await unmount();
+});
+
+test("Worker API refreshes after 401 and retries with the new token and options", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_access_token", "old-worker-token");
+  dom.window.localStorage.setItem("admin_token", "admin-session-token");
+  const calls = [];
+  let assignmentRequests = 0;
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    calls.push({ path: url.pathname, options });
+    if (url.pathname === "/api/worker/auth/refresh") {
+      return jsonResponse({ access_token: "new-worker-token" });
+    }
+    assignmentRequests += 1;
+    if (assignmentRequests === 1) {
+      return jsonResponse({ detail: "Expired access token" }, 401);
+    }
+    return jsonResponse({ updated: true });
+  };
+
+  const result = await workerApi.reportWorkerAssignmentIssue(
+    "assignment-1",
+    "Needs another inspection"
+  );
+  const refreshCall = calls.find(
+    (call) => call.path === "/api/worker/auth/refresh"
+  );
+  const retriedCall = calls[calls.length - 1];
+
+  assert.deepEqual(result, { updated: true });
+  assert.equal(refreshCall.options.method, "POST");
+  assert.equal(refreshCall.options.credentials, "include");
+  assert.equal(retriedCall.options.method, "PATCH");
+  assert.equal(retriedCall.options.credentials, "include");
+  assert.equal(
+    retriedCall.options.headers.Authorization,
+    "Bearer new-worker-token"
+  );
+  assert.equal(
+    retriedCall.options.body,
+    JSON.stringify({ description: "Needs another inspection" })
+  );
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_access_token"),
+    "new-worker-token"
+  );
+  assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
+});
+
+test("concurrent Worker 401 responses share one refresh request", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_access_token", "old-worker-token");
+  const refreshResponse = createDeferred();
+  const refreshStarted = createDeferred();
+  const bothInitialRequests = createDeferred();
+  const requestCounts = new Map();
+  let refreshRequests = 0;
+  let initial401s = 0;
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    if (url.pathname === "/api/worker/auth/refresh") {
+      refreshRequests += 1;
+      refreshStarted.resolve();
+      return refreshResponse.promise;
+    }
+    const count = (requestCounts.get(url.pathname) || 0) + 1;
+    requestCounts.set(url.pathname, count);
+    if (count === 1) {
+      initial401s += 1;
+      if (initial401s === 2) bothInitialRequests.resolve();
+      return jsonResponse({ detail: "Expired" }, 401);
+    }
+    assert.equal(
+      options.headers.Authorization,
+      "Bearer shared-worker-token"
+    );
+    return jsonResponse({ ok: true, path: url.pathname });
+  };
+
+  const first = workerApi.fetchWorkerAssignments();
+  const second = workerApi.fetchWorkerAssignment("assignment-1");
+  await bothInitialRequests.promise;
+  await refreshStarted.promise;
+  refreshResponse.resolve(
+    jsonResponse({ access_token: "shared-worker-token" })
+  );
+  const results = await Promise.all([first, second]);
+
+  assert.equal(refreshRequests, 1);
+  assert.equal(results[0].ok, true);
+  assert.equal(results[1].ok, true);
+});
+
+test("Worker refresh 401 expires its session but leaves Admin authentication intact", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_access_token", "expired-worker-token");
+  dom.window.localStorage.setItem("admin_token", "admin-session-token");
+  const calls = [];
+  globalThis.fetch = async (input) => {
+    const path = new URL(input, "http://localhost").pathname;
+    calls.push(path);
+    if (path === "/api/worker/auth/refresh") {
+      return jsonResponse({ detail: "Refresh expired" }, 401);
+    }
+    return jsonResponse({ detail: "Access expired" }, 401);
+  };
+
+  await assert.rejects(workerApi.fetchWorkerProfile(), { status: 401 });
+
+  assert.deepEqual(calls, [
+    "/api/worker/me",
+    "/api/worker/auth/refresh",
+  ]);
+  assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
+  assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
+});
+
+test("Worker refresh server and network failures preserve the stored session", async () => {
+  for (const failure of ["server", "network"]) {
+    dom.window.sessionStorage.clear();
+    dom.window.sessionStorage.setItem("worker_access_token", "worker-token");
+    const networkError = new TypeError("Network unavailable");
+    globalThis.fetch = async (input) => {
+      const path = new URL(input, "http://localhost").pathname;
+      if (path === "/api/worker/auth/refresh") {
+        if (failure === "network") throw networkError;
+        return jsonResponse({ detail: "Refresh unavailable" }, 503);
+      }
+      return jsonResponse({ detail: "Access expired" }, 401);
+    };
+
+    await assert.rejects(
+      workerApi.fetchWorkerProfile(),
+      (error) =>
+        failure === "network"
+          ? error === networkError
+          : error.status === 503
+    );
+    assert.equal(
+      dom.window.sessionStorage.getItem("worker_access_token"),
+      "worker-token"
+    );
+  }
+});
+
+test("Worker profile loads after its access token is refreshed", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_access_token", "old-worker-token");
+  let profileRequests = 0;
+  globalThis.fetch = async (input) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path === "/api/worker/auth/refresh") {
+      return jsonResponse({ access_token: "refreshed-worker-token" });
+    }
+    profileRequests += 1;
+    return profileRequests === 1
+      ? jsonResponse({ detail: "Access expired" }, 401)
+      : jsonResponse(profile);
+  };
+
+  await render(
+    createElement(
+      WorkerAuthProvider,
+      null,
+      createElement(WorkerAuthSessionProbe)
+    )
+  );
+  await flushReact();
+  await flushReact();
+
+  assert.equal(workerAuth.worker.id, profile.id);
+  assert.equal(workerAuth.loading, false);
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_access_token"),
+    "refreshed-worker-token"
+  );
+  await unmount();
+});
+
+test("Worker refresh failures preserve provider authentication state", async () => {
+  for (const failure of ["server", "network"]) {
+    dom.window.sessionStorage.clear();
+    dom.window.sessionStorage.setItem("worker_access_token", "worker-token");
+    const networkError = new TypeError("Network unavailable");
+    globalThis.fetch = async (input) => {
+      const path = new URL(input, "http://localhost").pathname;
+      if (path === "/api/worker/auth/refresh") {
+        if (failure === "network") throw networkError;
+        return jsonResponse({ detail: "Refresh unavailable" }, 503);
+      }
+      return jsonResponse({ detail: "Access expired" }, 401);
+    };
+
+    await render(
+      createElement(
+        WorkerAuthProvider,
+        null,
+        createElement(WorkerAuthSessionProbe)
+      )
+    );
+    await flushReact();
+    await flushReact();
+
+    assert.equal(workerAuth.hasSession, true);
+    assert.equal(
+      dom.window.sessionStorage.getItem("worker_access_token"),
+      "worker-token"
+    );
+    assert.ok(workerAuth.profileError);
+    await unmount();
+  }
+});
+
+test("Worker refresh 401 expires the provider session", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_access_token", "expired-worker-token");
+  dom.window.localStorage.setItem("admin_token", "admin-session-token");
+  globalThis.fetch = async () =>
+    jsonResponse({ detail: "Expired" }, 401);
+
+  await render(
+    createElement(
+      WorkerAuthProvider,
+      null,
+      createElement(WorkerAuthSessionProbe)
+    )
+  );
+  await flushReact();
+  await flushReact();
+
+  assert.equal(workerAuth.hasSession, false);
+  assert.equal(workerAuth.worker, null);
+  assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
+  assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
+  await unmount();
+});
+
+test("Worker logout remains local when the server logout request fails", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_access_token", "worker-token");
+  globalThis.fetch = async (input) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path === "/api/worker/me") return jsonResponse(profile);
+    if (path === "/api/worker/auth/logout") {
+      return jsonResponse({ detail: "Logout unavailable" }, 503);
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  await render(
+    createElement(
+      WorkerAuthProvider,
+      null,
+      createElement(WorkerAuthSessionProbe)
+    )
+  );
+  await flushReact();
+  await act(async () => workerAuth.logout());
+
+  assert.equal(workerAuth.hasSession, false);
+  assert.equal(workerAuth.worker, null);
+  assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
+  assert.match(workerAuth.loginNotice, /Signed out locally/);
+  await unmount();
+});
+
+test("Worker logout waits for a pending refresh and uses the latest cookie", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_access_token", "old-worker-token");
+  dom.window.localStorage.setItem("admin_token", "admin-session-token");
+  const refreshResponse = createDeferred();
+  const refreshStarted = createDeferred();
+  const requestOrder = [];
+  let simulatedRefreshCookie = "old-worker-cookie";
+  let cookieAtLogout;
+  globalThis.fetch = async (input) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path === "/api/worker/me") {
+      return jsonResponse({ detail: "Expired" }, 401);
+    }
+    if (path === "/api/worker/auth/refresh") {
+      refreshStarted.resolve();
+      return refreshResponse.promise.then((response) => {
+        simulatedRefreshCookie = "rotated-worker-cookie";
+        requestOrder.push("refresh-settled");
+        return response;
+      });
+    }
+    if (path === "/api/worker/auth/logout") {
+      cookieAtLogout = simulatedRefreshCookie;
+      simulatedRefreshCookie = null;
+      requestOrder.push("logout-request");
+      return jsonResponse({ message: "Logged out" });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  await render(
+    createElement(
+      WorkerAuthProvider,
+      null,
+      createElement(WorkerAuthSessionProbe)
+    )
+  );
+  await refreshStarted.promise;
+  let logoutPromise;
+  await act(async () => {
+    logoutPromise = workerAuth.logout();
+    await Promise.resolve();
+  });
+  assert.equal(requestOrder.includes("logout-request"), false);
+  assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
+  refreshResponse.resolve(jsonResponse({ access_token: "stale-worker-token" }));
+  await act(async () => logoutPromise);
+
+  assert.equal(cookieAtLogout, "rotated-worker-cookie");
+  assert.equal(simulatedRefreshCookie, null);
+  assert.equal(workerAuth.hasSession, false);
+  assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
+  assert.ok(
+    requestOrder.indexOf("refresh-settled") <
+      requestOrder.indexOf("logout-request")
+  );
+  await unmount();
+});
+
+test("Worker OTP verification waits for refresh and supersedes its stale result", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_access_token", "old-worker-token");
+  dom.window.sessionStorage.setItem("worker_pending_phone", profile.phone_number);
+  dom.window.sessionStorage.setItem("worker_login_request_id", "login-request-1");
+  dom.window.sessionStorage.setItem("worker_otp_requested_at", "1234");
+  const refreshResponse = createDeferred();
+  const refreshStarted = createDeferred();
+  const requestOrder = [];
+  let profileRequests = 0;
+  let simulatedRefreshCookie = "old-worker-cookie";
+  let cookieAtVerify;
+  globalThis.fetch = async (input) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path === "/api/worker/me") {
+      profileRequests += 1;
+      return profileRequests === 1
+        ? jsonResponse({ detail: "Expired" }, 401)
+        : jsonResponse(profile);
+    }
+    if (path === "/api/worker/auth/refresh") {
+      refreshStarted.resolve();
+      return refreshResponse.promise.then((response) => {
+        simulatedRefreshCookie = "rotated-old-worker-cookie";
+        requestOrder.push("refresh-settled");
+        return response;
+      });
+    }
+    if (path === "/api/worker/auth/verify-otp") {
+      requestOrder.push("verify-request");
+      cookieAtVerify = simulatedRefreshCookie;
+      simulatedRefreshCookie = "new-worker-login-cookie";
+      return jsonResponse({ access_token: "new-worker-token" });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  await render(
+    createElement(
+      WorkerAuthProvider,
+      null,
+      createElement(WorkerAuthSessionProbe)
+    )
+  );
+  await refreshStarted.promise;
+  let verifyPromise;
+  await act(async () => {
+    verifyPromise = workerAuth.verifyOtp("123456");
+    await Promise.resolve();
+  });
+  assert.equal(requestOrder.includes("verify-request"), false);
+  refreshResponse.resolve(jsonResponse({ access_token: "stale-worker-token" }));
+  await act(async () => verifyPromise);
+  await flushReact();
+
+  assert.ok(
+    requestOrder.indexOf("refresh-settled") <
+      requestOrder.indexOf("verify-request")
+  );
+  assert.equal(cookieAtVerify, "rotated-old-worker-cookie");
+  assert.equal(simulatedRefreshCookie, "new-worker-login-cookie");
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_access_token"),
+    "new-worker-token"
+  );
+  assert.equal(workerAuth.worker.id, profile.id);
+  await unmount();
+});
+
+test("Worker failed refresh does not block OTP verification or logout", async () => {
+  for (const action of ["verify", "logout"]) {
+    dom.window.sessionStorage.clear();
+    dom.window.sessionStorage.setItem("worker_access_token", "old-worker-token");
+    dom.window.sessionStorage.setItem("worker_pending_phone", profile.phone_number);
+    dom.window.sessionStorage.setItem("worker_login_request_id", "login-request-1");
+    const refreshResponse = createDeferred();
+    const refreshStarted = createDeferred();
+    const requestOrder = [];
+    let profileRequests = 0;
+    globalThis.fetch = async (input) => {
+      const path = new URL(input, "http://localhost").pathname;
+      if (path === "/api/worker/me") {
+        profileRequests += 1;
+        return profileRequests === 1
+          ? jsonResponse({ detail: "Expired" }, 401)
+          : jsonResponse(profile);
+      }
+      if (path === "/api/worker/auth/refresh") {
+        refreshStarted.resolve();
+        return refreshResponse.promise.catch((error) => {
+          requestOrder.push("refresh-failed");
+          throw error;
+        });
+      }
+      if (path === "/api/worker/auth/verify-otp") {
+        requestOrder.push("verify-request");
+        return jsonResponse({ access_token: "new-worker-token" });
+      }
+      if (path === "/api/worker/auth/logout") {
+        requestOrder.push("logout-request");
+        return jsonResponse({ message: "Logged out" });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    };
+
+    await render(
+      createElement(
+        WorkerAuthProvider,
+        null,
+        createElement(WorkerAuthSessionProbe)
+      )
+    );
+    await refreshStarted.promise;
+    let operationPromise;
+    await act(async () => {
+      operationPromise =
+        action === "verify"
+          ? workerAuth.verifyOtp("123456")
+          : workerAuth.logout();
+      await Promise.resolve();
+    });
+    const operationPath =
+      action === "verify" ? "verify-request" : "logout-request";
+    assert.equal(requestOrder.includes(operationPath), false);
+    refreshResponse.reject(new TypeError("Refresh network unavailable"));
+    await act(async () => operationPromise);
+
+    assert.ok(
+      requestOrder.indexOf("refresh-failed") <
+        requestOrder.indexOf(operationPath)
+    );
+    if (action === "verify") {
+      assert.equal(
+        dom.window.sessionStorage.getItem("worker_access_token"),
+        "new-worker-token"
+      );
+    } else {
+      assert.equal(
+        dom.window.sessionStorage.getItem("worker_access_token"),
+        null
+      );
+    }
+    await unmount();
+  }
+});
+
+test("a retried Worker request returning 401 does not refresh again", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem("worker_access_token", "old-worker-token");
+  let refreshRequests = 0;
+  let assignmentRequests = 0;
+  globalThis.fetch = async (input) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path === "/api/worker/auth/refresh") {
+      refreshRequests += 1;
+      return jsonResponse({ access_token: "new-worker-token" });
+    }
+    assignmentRequests += 1;
+    return jsonResponse({ detail: "Still unauthorized" }, 401);
+  };
+
+  await assert.rejects(workerApi.fetchWorkerAssignments(), { status: 401 });
+
+  assert.equal(refreshRequests, 1);
+  assert.equal(assignmentRequests, 2);
+  assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
 });
 
 test("invalid OTP displays an error and does not store a Worker token", async () => {

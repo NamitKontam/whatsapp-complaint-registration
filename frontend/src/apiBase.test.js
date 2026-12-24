@@ -133,6 +133,86 @@ test("ordinary production and local API origins do not get the ngrok header", as
   );
 });
 
+test("fetchApi includes cookies when requested and preserves fetch options", async () => {
+  const originalFetch = globalThis.fetch;
+  const controller = new AbortController();
+  let captured;
+  globalThis.fetch = async (input, options) => {
+    captured = { input: String(input), options };
+    return { ok: true, status: 200 };
+  };
+
+  const fetchOptions = {
+    method: "POST",
+    body: JSON.stringify({ value: "test" }),
+    signal: controller.signal,
+    credentials: "include",
+    cache: "no-store",
+    headers: {
+      Accept: "application/json",
+      "X-Caller-Header": "preserved",
+    },
+  };
+
+  try {
+    await fetchApi(
+      "/api/worker/auth/refresh",
+      fetchOptions,
+      "https://api.example.com",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(captured.input, "https://api.example.com/api/worker/auth/refresh");
+  assert.equal(captured.options.method, "POST");
+  assert.equal(captured.options.body, fetchOptions.body);
+  assert.equal(captured.options.signal, controller.signal);
+  assert.equal(captured.options.credentials, "include");
+  assert.equal(captured.options.cache, "no-store");
+  assert.deepEqual(captured.options.headers, fetchOptions.headers);
+});
+
+test("ngrok default header overrides caller value and preserves other options", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured;
+  globalThis.fetch = async (input, options) => {
+    captured = { input: String(input), options };
+    return { ok: true, status: 200 };
+  };
+
+  try {
+    await fetchApi(
+      "/api/admin/auth/refresh",
+      {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          Accept: "application/json",
+          "X-Caller-Header": "preserved",
+          "ngrok-skip-browser-warning": "caller-value",
+        },
+      },
+      "https://staging.ngrok-free.dev",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(
+    captured.input,
+    "https://staging.ngrok-free.dev/api/admin/auth/refresh",
+  );
+  assert.equal(captured.options.method, "POST");
+  assert.equal(captured.options.credentials, "include");
+  assert.equal(captured.options.headers.get("accept"), "application/json");
+  assert.equal(captured.options.headers.get("x-caller-header"), "preserved");
+  assert.equal(
+    captured.options.headers.get("ngrok-skip-browser-warning"),
+    "true",
+  );
+});
+
 test("Vercel configuration provides SPA fallback without rewriting API routes", async () => {
   const config = JSON.parse(
     await readFile(new URL("../vercel.json", import.meta.url), "utf8"),

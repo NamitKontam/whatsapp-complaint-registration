@@ -58,6 +58,7 @@ _OTP_SECRET = "worker-auth-otp-digest-secret-at-least-32-bytes"
 _OTP_ENCRYPTION_KEY = base64.b64encode(b"a" * 32).decode()
 _PHONE = "+12025550123"
 _CLIENT_IP = "198.51.100.20"
+_ORIGIN = "https://worker.example.test"
 
 
 @pytest.fixture
@@ -65,6 +66,7 @@ def worker_auth_context(db_session, monkeypatch):
     settings = Settings(
         _env_file=None,
         app_env="test",
+        cors_allowed_origins=_ORIGIN,
         jwt_secret_key=_ADMIN_SECRET,
         worker_jwt_secret_key=_WORKER_SECRET,
         worker_otp_digest_secret=_OTP_SECRET,
@@ -98,6 +100,7 @@ def worker_auth_context(db_session, monkeypatch):
         client = TestClient(
             app,
             client=(_CLIENT_IP, 54321),
+            headers={"Origin": _ORIGIN},
         )
         yield SimpleNamespace(
             client=client,
@@ -1031,6 +1034,7 @@ def test_worker_otp_verification_passes_resolved_proxy_ip_to_rate_limiter(
     trusted_proxy_client = TestClient(
         app,
         client=("10.0.0.2", 54323),
+        headers={"Origin": _ORIGIN},
     )
 
     response = trusted_proxy_client.post(

@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     app_env: str = "development"
     trusted_proxy_ips: str = ""
     cors_allowed_origins: str = ""
+    admin_refresh_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    worker_refresh_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
 
     # Admin authentication / JWT configuration
     jwt_secret_key: str | None = None

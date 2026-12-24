@@ -14,6 +14,7 @@ import {
   fetchAllAdminAccounts,
   fetchAllDepartmentMembers,
   fetchAdminAccount,
+  fetchAdminApiResponse,
   fetchAdminAccounts,
   fetchAdminActivity,
   fetchAllActiveDepartments,
@@ -942,4 +943,135 @@ test("media requests preserve the existing API error conventions", async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("Admin requests refresh after 401 and retry once with the new token", async () => {
+  const requests = [];
+  await withMockedFetch(async (url, options) => {
+    requests.push({ url, options });
+    if (url === "/api/admin/auth/refresh") {
+      return jsonResponse(200, { access_token: "refreshed-token" });
+    }
+    if (requests.filter((request) => request.url === url).length === 1) {
+      return jsonResponse(401, { detail: "Expired access token" });
+    }
+    return jsonResponse(200, { ok: true });
+  }, async () => {
+    const response = await fetchAdminApiResponse(
+      "/api/admin/management/accounts",
+      "expired-token",
+      { method: "GET", headers: { Accept: "application/json" } }
+    );
+    assert.deepEqual(await response.json(), { ok: true });
+  });
+
+  assert.equal(requests.length, 3);
+  assert.equal(requests[0].options.headers.Authorization, "Bearer expired-token");
+  assert.equal(requests[1].url, "/api/admin/auth/refresh");
+  assert.equal(requests[1].options.method, "POST");
+  assert.equal(requests[1].options.credentials, "include");
+  assert.equal(requests[2].options.headers.Authorization, "Bearer refreshed-token");
+  assert.equal(requests[2].options.headers.Accept, "application/json");
+  assert.equal(requests[2].options.credentials, "include");
+});
+
+test("simultaneous Admin 401 responses share one refresh request", async () => {
+  let releaseRefresh;
+  const refreshGate = new Promise((resolve) => {
+    releaseRefresh = resolve;
+  });
+  let refreshRequests = 0;
+  const requestCounts = new Map();
+  await withMockedFetch(async (url, options) => {
+    if (url === "/api/admin/auth/refresh") {
+      refreshRequests += 1;
+      await refreshGate;
+      return jsonResponse(200, { access_token: "shared-token" });
+    }
+    const count = (requestCounts.get(url) || 0) + 1;
+    requestCounts.set(url, count);
+    if (count === 1) return jsonResponse(401, { detail: "Expired" });
+    assert.equal(options.headers.Authorization, "Bearer shared-token");
+    return jsonResponse(200, { url });
+  }, async () => {
+    const first = fetchAdminApiResponse("/api/admin/management/first", "old-token");
+    const second = fetchAdminApiResponse("/api/admin/management/second", "old-token");
+    while (refreshRequests === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    releaseRefresh();
+    const results = await Promise.all([first, second]);
+    assert.equal((await results[0].json()).url, "/api/admin/management/first");
+    assert.equal((await results[1].json()).url, "/api/admin/management/second");
+  });
+
+  assert.equal(refreshRequests, 1);
+});
+
+test("refresh 401 clears access, while refresh server and network failures preserve errors", async (t) => {
+  await t.test("unauthorized refresh", async () => {
+    const calls = [];
+    await withMockedFetch(async (url) => {
+      calls.push(url);
+      return url === "/api/admin/auth/refresh"
+        ? jsonResponse(401, { detail: "Refresh expired" })
+        : jsonResponse(401, { detail: "Access expired" });
+    }, async () => {
+      await assert.rejects(
+        fetchAdminApiResponse("/api/admin/management/accounts", "old-token"),
+        (error) => error.status === 401 && error.message === "UNAUTHORIZED"
+      );
+    });
+    assert.deepEqual(calls, [
+      "/api/admin/management/accounts",
+      "/api/admin/auth/refresh",
+    ]);
+  });
+
+  await t.test("server failure", async () => {
+    await withMockedFetch(async (url) =>
+      url === "/api/admin/auth/refresh"
+        ? jsonResponse(503, { detail: "Refresh unavailable" })
+        : jsonResponse(401, { detail: "Access expired" }), async () => {
+      await assert.rejects(
+        fetchAdminApiResponse("/api/admin/management/accounts", "old-token"),
+        (error) => error.status === 503 && error.message === "Refresh unavailable"
+      );
+    });
+  });
+
+  await t.test("network failure", async () => {
+    const networkError = new TypeError("Network unavailable");
+    await withMockedFetch(async (url) => {
+      if (url === "/api/admin/auth/refresh") throw networkError;
+      return jsonResponse(401, { detail: "Access expired" });
+    }, async () => {
+      await assert.rejects(
+        fetchAdminApiResponse("/api/admin/management/accounts", "old-token"),
+        (error) => error === networkError
+      );
+    });
+  });
+});
+
+test("an API retry that returns 401 does not trigger a second refresh", async () => {
+  let refreshRequests = 0;
+  let apiRequests = 0;
+  await withMockedFetch(async (url) => {
+    if (url === "/api/admin/auth/refresh") {
+      refreshRequests += 1;
+      return jsonResponse(200, { access_token: "new-token" });
+    }
+    apiRequests += 1;
+    return jsonResponse(401, { detail: "Still unauthorized" });
+  }, async () => {
+    await assert.rejects(
+      fetchAdminApiResponse("/api/admin/management/accounts", "old-token"),
+      (error) => error.status === 401
+    );
+  });
+
+  assert.equal(refreshRequests, 1);
+  assert.equal(apiRequests, 2);
 });

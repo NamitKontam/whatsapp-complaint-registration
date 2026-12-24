@@ -35,7 +35,7 @@ def test_allowed_cors_origin_succeeds():
 
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == ALLOWED_ORIGIN
-    assert "access-control-allow-credentials" not in response.headers
+    assert response.headers["access-control-allow-credentials"] == "true"
 
 
 def test_unlisted_cors_origin_is_not_allowed():
@@ -46,6 +46,7 @@ def test_unlisted_cors_origin_is_not_allowed():
 
     assert response.status_code == 200
     assert "access-control-allow-origin" not in response.headers
+    assert response.headers["access-control-allow-credentials"] == "true"
 
 
 def test_api_request_headers_preflight_succeeds():
@@ -63,6 +64,7 @@ def test_api_request_headers_preflight_succeeds():
 
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == ALLOWED_ORIGIN
+    assert response.headers["access-control-allow-credentials"] == "true"
     allowed_headers = response.headers["access-control-allow-headers"].lower()
     assert "authorization" in allowed_headers
     assert "content-type" in allowed_headers

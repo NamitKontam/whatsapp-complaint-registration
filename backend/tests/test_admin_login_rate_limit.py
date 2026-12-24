@@ -22,6 +22,7 @@ from app.services import admin_auth_service
 
 _RATE_LIMIT_SECRET = "admin-login-rate-limit-test-secret-32-bytes"
 _PASSWORD = "Correct-admin-password-123!"
+_ADMIN_ORIGIN = "https://admin.example.test"
 _PERSISTENCE_IP = "198.51.100.15"
 _CONCURRENT_IP = "198.51.100.16"
 
@@ -35,6 +36,7 @@ def _settings(
     return Settings(
         _env_file=None,
         app_env="test",
+        cors_allowed_origins=_ADMIN_ORIGIN,
         admin_login_rate_limit_secret=_RATE_LIMIT_SECRET,
         admin_login_account_ip_failure_limit=pair_limit,
         admin_login_ip_failure_limit=ip_limit,
@@ -483,13 +485,22 @@ def test_unknown_and_inactive_accounts_return_same_generic_login_error(
             jwt_secret_key="test-admin-login-rate-limit-jwt-secret",
         ),
     )
+    monkeypatch.setattr(
+        admin_auth_route,
+        "get_settings",
+        lambda: settings,
+    )
     inactive_admin = _create_admin(db_session, is_active=False)
     active_admin = _create_admin(db_session)
 
     app = FastAPI()
     app.include_router(admin_auth_router, prefix="/api/admin/auth")
     app.dependency_overrides[get_db] = lambda: db_session
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(
+        app,
+        client=("127.0.0.1", 50000),
+        headers={"Origin": _ADMIN_ORIGIN},
+    ) as client:
         unknown = client.post(
             "/api/admin/auth/login",
             json={"email": "unknown-account@example.com", "password": "bad"},
@@ -577,7 +588,11 @@ def test_admin_login_uses_resolved_ip_for_ip_and_account_ip_buckets(
     test_app = FastAPI()
     test_app.include_router(admin_auth_router, prefix="/api/admin/auth")
     test_app.dependency_overrides[get_db] = lambda: db_session
-    client = TestClient(test_app, client=("10.0.0.2", 54321))
+    client = TestClient(
+        test_app,
+        client=("10.0.0.2", 54321),
+        headers={"Origin": _ADMIN_ORIGIN},
+    )
 
     response = client.post(
         "/api/admin/auth/login",
