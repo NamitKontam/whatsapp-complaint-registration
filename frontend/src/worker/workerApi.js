@@ -52,10 +52,14 @@ export function requestWorkerOtp(phoneNumber) {
   });
 }
 
-export function verifyWorkerOtp(phoneNumber, otp) {
+export function verifyWorkerOtp(phoneNumber, otp, loginRequestId) {
   return workerRequest(`${WORKER_API_PREFIX}auth/verify-otp`, {
     method: "POST",
-    body: JSON.stringify({ phone_number: phoneNumber, otp }),
+    body: JSON.stringify({
+      phone_number: phoneNumber,
+      otp,
+      login_request_id: loginRequestId,
+    }),
     authenticated: false,
   });
 }

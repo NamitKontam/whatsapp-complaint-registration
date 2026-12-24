@@ -13,11 +13,14 @@ import {
   verifyWorkerOtp,
 } from "./workerApi";
 import {
+  clearWorkerPendingLogin,
   clearWorkerSession,
   getWorkerAccessToken,
+  getWorkerLoginRequestId,
   getWorkerOtpRequestedAt,
   getWorkerPendingPhone,
   setWorkerAccessToken,
+  setWorkerLoginRequestId,
   setWorkerOtpRequestedAt,
   setWorkerPendingPhone,
 } from "./workerSession";
@@ -37,6 +40,10 @@ export function WorkerAuthProvider({ children }) {
   const [pendingPhone, setPendingPhoneState] = useState(
     getWorkerPendingPhone()
   );
+  const [pendingLoginRequestId, setPendingLoginRequestId] = useState(
+    getWorkerLoginRequestId()
+  );
+  const [whatsappLink, setWhatsappLink] = useState("");
   const [otpRequestedAt, setOtpRequestedAt] = useState(
     getWorkerOtpRequestedAt()
   );
@@ -51,6 +58,8 @@ export function WorkerAuthProvider({ children }) {
     setLoading(false);
     setProfileError(null);
     setPendingPhoneState("");
+    setPendingLoginRequestId("");
+    setWhatsappLink("");
     setOtpRequestedAt(0);
     setLoginNotice(typeof notice === "string" ? notice : "");
   }, []);
@@ -105,27 +114,43 @@ export function WorkerAuthProvider({ children }) {
     if (!normalizedPhone) {
       throw new Error("Enter a valid international phone number.");
     }
-    await requestWorkerOtp(normalizedPhone);
+    const response = await requestWorkerOtp(normalizedPhone);
+    if (
+      typeof response?.login_request_id !== "string" ||
+      !response.login_request_id ||
+      typeof response?.whatsapp_link !== "string" ||
+      !response.whatsapp_link
+    ) {
+      throw new Error("Worker login request response was incomplete.");
+    }
+
     const requestedAt = Date.now();
+    setWorkerLoginRequestId(response.login_request_id);
     setWorkerPendingPhone(normalizedPhone);
     setWorkerOtpRequestedAt(requestedAt);
     setPendingPhoneState(normalizedPhone);
+    setPendingLoginRequestId(response.login_request_id);
+    setWhatsappLink(response.whatsapp_link);
     setOtpRequestedAt(requestedAt);
     setLoginNotice(
-      "Your request was submitted. If this number is linked to an active Worker account, an OTP will be sent."
+      "Your login request is ready. Confirm it in WhatsApp, then return here to enter your OTP."
     );
-    return normalizedPhone;
+    return response;
   }, []);
 
   const verifyOtp = useCallback(
     async (otp) => {
-      if (!pendingPhone) {
+      if (!pendingPhone || !pendingLoginRequestId) {
         throw new Error("Request an OTP before verifying it.");
       }
       if (!/^\d{6}$/.test(otp)) {
         throw new Error("Enter the six-digit OTP.");
       }
-      const response = await verifyWorkerOtp(pendingPhone, otp);
+      const response = await verifyWorkerOtp(
+        pendingPhone,
+        otp,
+        pendingLoginRequestId
+      );
       if (typeof response?.access_token !== "string") {
         throw new Error("Unable to sign in. Request a new OTP.");
       }
@@ -133,12 +158,17 @@ export function WorkerAuthProvider({ children }) {
       profileRequestId.current += 1;
       tokenRef.current = response.access_token;
       setWorkerAccessToken(response.access_token);
+      clearWorkerPendingLogin();
       setHasSession(true);
       setWorker(null);
+      setPendingPhoneState("");
+      setPendingLoginRequestId("");
+      setWhatsappLink("");
+      setOtpRequestedAt(0);
       setLoginNotice("");
       return refreshWorker();
     },
-    [pendingPhone, refreshWorker]
+    [pendingLoginRequestId, pendingPhone, refreshWorker]
   );
 
   const clearLoginNotice = useCallback(() => setLoginNotice(""), []);
@@ -151,6 +181,8 @@ export function WorkerAuthProvider({ children }) {
       profileError,
       loginNotice,
       pendingPhone,
+      pendingLoginRequestId,
+      whatsappLink,
       otpRequestedAt,
       requestOtp,
       verifyOtp,
@@ -165,6 +197,8 @@ export function WorkerAuthProvider({ children }) {
       profileError,
       loginNotice,
       pendingPhone,
+      pendingLoginRequestId,
+      whatsappLink,
       otpRequestedAt,
       requestOtp,
       verifyOtp,

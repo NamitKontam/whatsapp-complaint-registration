@@ -62,7 +62,7 @@ export default function WorkerLoginPage() {
 
         <p className="mb-6 text-sm leading-6 text-muted">
           Enter the phone number registered to your Worker account. We'll send
-          a one-time code if the account is eligible.
+          a one-time code after WhatsApp confirmation if the account is eligible.
         </p>
 
         {loginNotice && (

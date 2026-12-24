@@ -9,6 +9,7 @@ let server;
 let createRoot;
 let RootRoutes;
 let WorkerAuthProvider;
+let useWorkerAuth;
 let WorkerLoginPage;
 let WorkerVerifyOtpPage;
 let WorkerAssignmentsPage;
@@ -34,6 +35,17 @@ function jsonResponse(body, status = 200) {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+function workerLoginRequestResponse(loginRequestId, requestCode) {
+  return jsonResponse(
+    {
+      message: "Request submitted",
+      whatsapp_link: `https://wa.me/12025550999?text=LOGIN%20${requestCode}`,
+      login_request_id: loginRequestId,
+    },
+    202
+  );
 }
 
 function assignment(overrides = {}) {
@@ -139,6 +151,21 @@ function createRootHarness(initialPath) {
   );
 }
 
+function WorkerAuthStateProbe() {
+  const { pendingPhone, pendingLoginRequestId, whatsappLink, otpRequestedAt } =
+    useWorkerAuth();
+  return createElement(
+    "output",
+    { "data-testid": "worker-auth-pending-state" },
+    JSON.stringify({
+      pendingPhone,
+      pendingLoginRequestId,
+      whatsappLink,
+      otpRequestedAt,
+    })
+  );
+}
+
 function createDetailHarness() {
   return createRoutedHarness("/worker/assignments/assignment-1", [
     [
@@ -178,7 +205,7 @@ before(async () => {
     server.ssrLoadModule("/src/worker/WorkerAssignmentsPage.jsx"),
     server.ssrLoadModule("/src/worker/WorkerAssignmentDetailPage.jsx"),
   ]);
-  WorkerAuthProvider = modules[0].WorkerAuthProvider;
+  ({ WorkerAuthProvider, useWorkerAuth } = modules[0]);
   WorkerLoginPage = modules[1].default;
   WorkerVerifyOtpPage = modules[2].default;
   WorkerAssignmentsPage = modules[3].default;
@@ -205,13 +232,19 @@ after(async () => {
 
 test("Worker login verifies OTP and keeps credentials separate from Admin", async () => {
   const calls = [];
+  const loginRequestId = "login-request-1";
+  const whatsappLink =
+    "https://wa.me/12025550999?text=LOGIN%20abcdef0123456789abcdef0123456789";
   dom.window.sessionStorage.clear();
   dom.window.localStorage.setItem("admin_token", "admin-session-token");
   globalThis.fetch = async (input, options = {}) => {
     const url = new URL(input, "http://localhost");
     calls.push({ path: url.pathname, options });
     if (url.pathname.endsWith("/auth/request-otp")) {
-      return jsonResponse({ message: "Request submitted" }, 202);
+      return workerLoginRequestResponse(
+        loginRequestId,
+        "abcdef0123456789abcdef0123456789"
+      );
     }
     if (url.pathname.endsWith("/auth/verify-otp")) {
       return jsonResponse({ access_token: "worker-session-token" });
@@ -226,7 +259,12 @@ test("Worker login verifies OTP and keeps credentials separate from Admin", asyn
       ["/worker/verify-otp", createElement(WorkerVerifyOtpPage)],
       [
         "/worker/assignments",
-        createElement("p", null, "Worker dashboard"),
+        createElement(
+          "div",
+          null,
+          createElement("p", null, "Worker dashboard"),
+          createElement(WorkerAuthStateProbe)
+        ),
       ],
     ])
   );
@@ -240,6 +278,16 @@ test("Worker login verifies OTP and keeps credentials separate from Admin", asyn
   });
   await flushReact();
   assert.match(container.textContent, /Enter your OTP/);
+  assert.match(container.textContent, /Continue to WhatsApp/);
+  assert.match(container.textContent, /send the prefilled LOGIN/);
+  assert.equal(
+    container.querySelector('a[target="_blank"]').getAttribute("href"),
+    whatsappLink
+  );
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_login_request_id"),
+    loginRequestId
+  );
 
   await setInputValue(
     container.querySelector('input[aria-label="Six-digit OTP"]'),
@@ -252,6 +300,27 @@ test("Worker login verifies OTP and keeps credentials separate from Admin", asyn
 
   assert.match(container.textContent, /Worker dashboard/);
   assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), "worker-session-token");
+  assert.equal(dom.window.sessionStorage.getItem("worker_pending_phone"), null);
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_login_request_id"),
+    null
+  );
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_otp_requested_at"),
+    null
+  );
+  assert.deepEqual(
+    JSON.parse(
+      container.querySelector('[data-testid="worker-auth-pending-state"]')
+        .textContent
+    ),
+    {
+      pendingPhone: "",
+      pendingLoginRequestId: "",
+      whatsappLink: "",
+      otpRequestedAt: 0,
+    }
+  );
   assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
   assert.equal(calls.length, 3);
   assert.equal(
@@ -260,6 +329,10 @@ test("Worker login verifies OTP and keeps credentials separate from Admin", asyn
   );
   assert.equal(calls[0].options.headers.Authorization, undefined);
   assert.equal(JSON.parse(calls[1].options.body).otp, "000123");
+  assert.equal(
+    JSON.parse(calls[1].options.body).login_request_id,
+    loginRequestId
+  );
   assert.equal(calls[1].options.headers.Authorization, undefined);
   assert.equal(
     calls[2].options.headers.Authorization,
@@ -278,6 +351,10 @@ test("Worker sign out clears only the Worker session", async () => {
   dom.window.sessionStorage.setItem(
     "worker_pending_phone",
     profile.phone_number
+  );
+  dom.window.sessionStorage.setItem(
+    "worker_login_request_id",
+    "worker-login-request"
   );
   dom.window.sessionStorage.setItem("worker_otp_requested_at", "1234");
   dom.window.localStorage.setItem("admin_token", "admin-session-token");
@@ -313,6 +390,10 @@ test("Worker sign out clears only the Worker session", async () => {
   assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
   assert.equal(dom.window.sessionStorage.getItem("worker_pending_phone"), null);
   assert.equal(
+    dom.window.sessionStorage.getItem("worker_login_request_id"),
+    null
+  );
+  assert.equal(
     dom.window.sessionStorage.getItem("worker_otp_requested_at"),
     null
   );
@@ -326,7 +407,10 @@ test("invalid OTP displays an error and does not store a Worker token", async ()
   globalThis.fetch = async (input) => {
     const path = new URL(input, "http://localhost").pathname;
     if (path.endsWith("/auth/request-otp")) {
-      return jsonResponse({ message: "Request submitted" }, 202);
+      return workerLoginRequestResponse(
+        "login-request-invalid-otp",
+        "abcdef0123456789abcdef0123456789"
+      );
     }
     return jsonResponse({ detail: "Invalid authentication" }, 401);
   };
@@ -356,12 +440,158 @@ test("invalid OTP displays an error and does not store a Worker token", async ()
 
   assert.match(container.textContent, /invalid or expired/i);
   assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_login_request_id"),
+    "login-request-invalid-otp"
+  );
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_pending_phone"),
+    profile.phone_number
+  );
+  assert.ok(
+    dom.window.sessionStorage.getItem("worker_otp_requested_at")
+  );
+  assert.ok(container.querySelector('a[target="_blank"]'));
   await unmount();
+});
+
+test("Worker login request failures stay on login and show an error", async () => {
+  dom.window.sessionStorage.clear();
+  globalThis.fetch = async () =>
+    jsonResponse({ detail: "Unavailable" }, 503);
+
+  await render(
+    createRoutedHarness("/worker/login", [
+      ["/worker/login", createElement(WorkerLoginPage)],
+      ["/worker/verify-otp", createElement(WorkerVerifyOtpPage)],
+    ])
+  );
+  await setInputValue(
+    container.querySelector('input[aria-label="Phone number"]'),
+    "+12025550123"
+  );
+  await act(async () => {
+    container.querySelector('form button[type="submit"]').click();
+  });
+  await flushReact();
+
+  assert.match(container.textContent, /Unable to submit the OTP request/);
+  assert.match(container.textContent, /Sign in to your workspace/);
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_login_request_id"),
+    null
+  );
+  assert.equal(container.querySelector('a[href^="https://wa.me/"]'), null);
+  await unmount();
+});
+
+test("Worker resend replaces the login request ID and WhatsApp link", async () => {
+  dom.window.sessionStorage.clear();
+  const originalDateNow = Date.now;
+  const originalSetInterval = dom.window.setInterval;
+  const originalClearInterval = dom.window.clearInterval;
+  let currentTime = originalDateNow();
+  let updateClock;
+  let requestCount = 0;
+  let verificationBody;
+  Date.now = () => currentTime;
+  dom.window.setInterval = (callback) => {
+    updateClock = callback;
+    return 1;
+  };
+  dom.window.clearInterval = () => {};
+  globalThis.fetch = async (input, options = {}) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path.endsWith("/auth/request-otp")) {
+      requestCount += 1;
+      return workerLoginRequestResponse(
+        `login-request-${requestCount}`,
+        requestCount === 1
+          ? "abcdef0123456789abcdef0123456789"
+          : "0123456789abcdef0123456789abcdef"
+      );
+    }
+    if (path.endsWith("/auth/verify-otp")) {
+      verificationBody = JSON.parse(options.body);
+      return jsonResponse({ access_token: "worker-session-token" });
+    }
+    if (path.endsWith("/me")) return jsonResponse(profile);
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  try {
+    await render(
+      createRoutedHarness("/worker/login", [
+        ["/worker/login", createElement(WorkerLoginPage)],
+        ["/worker/verify-otp", createElement(WorkerVerifyOtpPage)],
+        [
+          "/worker/assignments",
+          createElement("p", null, "Worker dashboard"),
+        ],
+      ])
+    );
+    await setInputValue(
+      container.querySelector('input[aria-label="Phone number"]'),
+      "+12025550123"
+    );
+    await act(async () => {
+      container.querySelector('form button[type="submit"]').click();
+    });
+    await flushReact();
+
+    const whatsappLink = container.querySelector('a[target="_blank"]');
+    const firstLink = whatsappLink.getAttribute("href");
+    assert.equal(
+      dom.window.sessionStorage.getItem("worker_login_request_id"),
+      "login-request-1"
+    );
+
+    currentTime += 61_000;
+    await act(async () => updateClock());
+    const resendButton = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent.includes("Resend OTP")
+    );
+    assert.ok(resendButton);
+    await act(async () => resendButton.click());
+    await flushReact();
+
+    assert.equal(requestCount, 2);
+    assert.equal(
+      dom.window.sessionStorage.getItem("worker_login_request_id"),
+      "login-request-2"
+    );
+    assert.notEqual(
+      container.querySelector('a[target="_blank"]').getAttribute("href"),
+      firstLink
+    );
+    assert.equal(
+      container.querySelector('a[target="_blank"]').getAttribute("href"),
+      "https://wa.me/12025550999?text=LOGIN%200123456789abcdef0123456789abcdef"
+    );
+    await setInputValue(
+      container.querySelector('input[aria-label="Six-digit OTP"]'),
+      "000123"
+    );
+    await act(async () => {
+      container.querySelector('form button[type="submit"]').click();
+    });
+    await flushReact();
+    assert.equal(verificationBody.login_request_id, "login-request-2");
+  } finally {
+    await unmount();
+    Date.now = originalDateNow;
+    dom.window.setInterval = originalSetInterval;
+    dom.window.clearInterval = originalClearInterval;
+  }
 });
 
 test("OTP resend respects persisted cooldown and recovers from request errors", async () => {
   dom.window.sessionStorage.clear();
   dom.window.sessionStorage.setItem("worker_pending_phone", profile.phone_number);
+  dom.window.sessionStorage.setItem(
+    "worker_login_request_id",
+    "old-login-request"
+  );
   dom.window.sessionStorage.setItem(
     "worker_otp_requested_at",
     String(Date.now())
@@ -377,7 +607,10 @@ test("OTP resend respects persisted cooldown and recovers from request errors", 
     });
     return requestCount === 1
       ? jsonResponse({ detail: "Unavailable" }, 503)
-      : jsonResponse({ message: "Request submitted" }, 202);
+      : workerLoginRequestResponse(
+          "new-login-request",
+          "0123456789abcdef0123456789abcdef"
+        );
   };
 
   await render(
@@ -418,6 +651,10 @@ test("OTP resend respects persisted cooldown and recovers from request errors", 
     Number(dom.window.sessionStorage.getItem("worker_otp_requested_at")),
     previousRequestAt
   );
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_login_request_id"),
+    "old-login-request"
+  );
 
   resendButton = Array.from(container.querySelectorAll("button")).find(
     (button) => button.textContent.includes("Resend OTP")
@@ -425,6 +662,14 @@ test("OTP resend respects persisted cooldown and recovers from request errors", 
   await act(async () => resendButton.click());
   await flushReact();
   assert.equal(requestCount, 2);
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_login_request_id"),
+    "new-login-request"
+  );
+  assert.equal(
+    container.querySelector('a[target="_blank"]').getAttribute("href"),
+    "https://wa.me/12025550999?text=LOGIN%200123456789abcdef0123456789abcdef"
+  );
   assert.deepEqual(resendCalls, [
     {
       path: "/api/worker/auth/request-otp",
@@ -435,7 +680,7 @@ test("OTP resend respects persisted cooldown and recovers from request errors", 
       phone_number: profile.phone_number,
     },
   ]);
-  assert.match(container.textContent, /Your request was submitted/);
+  assert.match(container.textContent, /Your login request is ready/);
   assert.equal(
     Array.from(container.querySelectorAll("button")).find((button) =>
       button.textContent.includes("Resend available in")
@@ -909,6 +1154,15 @@ test("RootRoutes matches Worker login and OTP paths under the Worker parent rout
 
   dom.window.sessionStorage.setItem("worker_pending_phone", profile.phone_number);
   dom.window.sessionStorage.setItem("worker_otp_requested_at", "1234");
+  await render(createRootHarness("/worker/verify-otp"));
+  await flushReact();
+  assert.match(container.textContent, /Sign in to your workspace/);
+  await unmount();
+
+  dom.window.sessionStorage.setItem(
+    "worker_login_request_id",
+    "worker-login-request"
+  );
   await render(createRootHarness("/worker/verify-otp"));
   await flushReact();
   assert.match(container.textContent, /Enter your OTP/);

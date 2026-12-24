@@ -83,21 +83,38 @@ function WorkerLoginGate() {
 }
 
 function WorkerVerifyGate() {
-  const { loading, worker, hasSession, profileError, pendingPhone } =
-    useWorkerAuth();
+  const {
+    loading,
+    worker,
+    hasSession,
+    profileError,
+    pendingPhone,
+    pendingLoginRequestId,
+  } = useWorkerAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
     if (worker) navigate("/worker/assignments", { replace: true });
-    else if (!loading && !hasSession && !pendingPhone) {
+    else if (
+      !loading &&
+      !hasSession &&
+      (!pendingPhone || !pendingLoginRequestId)
+    ) {
       navigate("/worker/login", { replace: true });
     }
-  }, [hasSession, loading, navigate, pendingPhone, worker]);
+  }, [
+    hasSession,
+    loading,
+    navigate,
+    pendingLoginRequestId,
+    pendingPhone,
+    worker,
+  ]);
 
   if (loading) return <WorkerLoading />;
   if (worker) return <WorkerLoading />;
   if (hasSession && profileError) return <WorkerProfileError />;
-  if (!pendingPhone) return <WorkerLoading />;
+  if (!pendingPhone || !pendingLoginRequestId) return <WorkerLoading />;
   return <WorkerVerifyOtpPage />;
 }
 

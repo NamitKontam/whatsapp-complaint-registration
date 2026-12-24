@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, KeyRound, RefreshCw } from "lucide-react";
+import { ArrowLeft, ExternalLink, KeyRound, RefreshCw } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { useWorkerAuth, WORKER_OTP_RESEND_COOLDOWN_SECONDS } from "./WorkerAuthContext";
 import { getWorkerApiErrorMessage } from "./workerApi";
@@ -12,6 +12,7 @@ export default function WorkerVerifyOtpPage() {
   const navigate = useNavigate();
   const {
     pendingPhone,
+    whatsappLink,
     otpRequestedAt,
     loginNotice,
     clearLoginNotice,
@@ -127,6 +128,28 @@ export default function WorkerVerifyOtpPage() {
           Enter the six-digit code sent to{" "}
           <span className="font-semibold text-body">{pendingPhone}</span>.
         </p>
+
+        {whatsappLink && (
+          <div className="mb-5 rounded-xl border border-line bg-surface p-4">
+            <p className="text-sm leading-6 text-body">
+              First, continue to WhatsApp and manually send the prefilled{" "}
+              <code className="rounded bg-wa-tint px-1 py-0.5 font-semibold text-wa-teal-dark">
+                LOGIN &lt;request-code&gt;
+              </code>{" "}
+              message from your registered phone number. Return here after
+              sending it to enter your OTP.
+            </p>
+            <a
+              href={whatsappLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`${PRIMARY_BUTTON_CLASS} mt-4 no-underline`}
+            >
+              Continue to WhatsApp
+              <ExternalLink className="h-4 w-4" aria-hidden="true" />
+            </a>
+          </div>
+        )}
 
         {loginNotice && (
           <p
