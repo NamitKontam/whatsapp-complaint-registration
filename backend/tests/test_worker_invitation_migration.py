@@ -33,7 +33,7 @@ _MIGRATION_PATH = (
     / "versions"
     / "e4b7c2d9a1f6_worker_invitation_consent_outbox.py"
 )
-_LATEST_SCHEMA_REVISION = "a4d9f2c7b61e"
+_LATEST_SCHEMA_REVISION = "c6e8f4a1b293"
 _MIGRATION_SPEC = importlib.util.spec_from_file_location(
     "worker_invitation_consent_outbox_migration",
     _MIGRATION_PATH,
@@ -62,6 +62,28 @@ _INBOX_RETENTION_MIGRATION = importlib.util.module_from_spec(
     _INBOX_RETENTION_MIGRATION_SPEC
 )
 _INBOX_RETENTION_MIGRATION_SPEC.loader.exec_module(_INBOX_RETENTION_MIGRATION)
+
+_REFRESH_SESSION_MIGRATION_PATH = (
+    Path(__file__).parents[1]
+    / "alembic"
+    / "versions"
+    / "c6e8f4a1b293_create_refresh_sessions.py"
+)
+_REFRESH_SESSION_MIGRATION_SPEC = importlib.util.spec_from_file_location(
+    "refresh_sessions_migration",
+    _REFRESH_SESSION_MIGRATION_PATH,
+)
+if (
+    _REFRESH_SESSION_MIGRATION_SPEC is None
+    or _REFRESH_SESSION_MIGRATION_SPEC.loader is None
+):
+    raise RuntimeError("Unable to load refresh sessions migration")
+_REFRESH_SESSION_MIGRATION = importlib.util.module_from_spec(
+    _REFRESH_SESSION_MIGRATION_SPEC
+)
+_REFRESH_SESSION_MIGRATION_SPEC.loader.exec_module(
+    _REFRESH_SESSION_MIGRATION
+)
 
 
 @pytest.fixture
@@ -336,6 +358,30 @@ def test_worker_invitation_migration_downgrade_succeeds_when_empty(
         migration_connection.scalar(sa.text("SELECT to_regclass('worker_invitations')"))
         is None
     )
+
+
+def test_refresh_sessions_downgrade_removes_table_and_indexes(
+    migration_connection,
+):
+    assert migration_connection.scalar(
+        sa.text("SELECT to_regclass('public.refresh_sessions')")
+    ) is not None
+
+    with Operations.context(MigrationContext.configure(migration_connection)):
+        _REFRESH_SESSION_MIGRATION.downgrade()
+
+    assert migration_connection.scalar(
+        sa.text("SELECT to_regclass('public.refresh_sessions')")
+    ) is None
+    for index_name in (
+        "ix_refresh_sessions_admin_id",
+        "ix_refresh_sessions_worker_id",
+        "ix_refresh_sessions_family_id",
+    ):
+        assert migration_connection.scalar(
+            sa.text("SELECT to_regclass(:index_name)"),
+            {"index_name": f"public.{index_name}"},
+        ) is None
 
 
 def test_worker_invitation_migration_downgrade_refuses_existing_invitation(
