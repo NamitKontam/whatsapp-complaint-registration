@@ -394,10 +394,16 @@ def update_complaint_status(
     complaint_id: uuid.UUID,
     new_status: ComplaintStatus,
     admin_id: uuid.UUID,
+    actor_role: AdminRole,
     access_scope: ComplaintAccessScope,
     remarks: str | None = None,
 ) -> ComplaintStatusUpdateResponse:
     """Update a complaint's status and record its audit history."""
+    if actor_role is not AdminRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Department Admins can change complaint status",
+        )
     complaint = db.scalar(
         access_scope.apply(
             select(Complaint).where(Complaint.id == complaint_id)

@@ -3,9 +3,9 @@ import uuid
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_admin
+from app.api.dependencies import require_admin_role
 from app.db.session import get_db
-from app.models.admin import Admin
+from app.models.admin import Admin, AdminRole
 from app.schemas.worker_assignments import (
     WorkerAssignmentCreateRequest,
     WorkerAssignmentHistoryResponse,
@@ -32,7 +32,9 @@ def post_complaint_worker_assignment(
     complaint_id: uuid.UUID,
     payload: WorkerAssignmentCreateRequest,
     response: Response,
-    current_admin: Admin = Depends(get_current_admin),
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.ADMIN)
+    ),
     db: Session = Depends(get_db),
 ) -> WorkerAssignmentResponse:
     assignment, created = assign_worker_to_complaint(
@@ -52,7 +54,9 @@ def post_complaint_worker_assignment(
 )
 def read_complaint_worker_assignments(
     complaint_id: uuid.UUID,
-    current_admin: Admin = Depends(get_current_admin),
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.ADMIN)
+    ),
     db: Session = Depends(get_db),
 ) -> WorkerAssignmentHistoryResponse:
     return list_complaint_worker_assignments(
@@ -69,7 +73,9 @@ def read_complaint_worker_assignments(
 def patch_worker_assignment_request_rework(
     complaint_id: uuid.UUID,
     assignment_id: uuid.UUID,
-    current_admin: Admin = Depends(get_current_admin),
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.ADMIN)
+    ),
     db: Session = Depends(get_db),
 ) -> WorkerAssignmentResponse:
     return request_worker_assignment_rework(
@@ -94,7 +100,9 @@ def read_worker_assignments(
         alias="status",
     ),
     is_current: bool | None = Query(default=None),
-    current_admin: Admin = Depends(get_current_admin),
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.ADMIN)
+    ),
     db: Session = Depends(get_db),
 ) -> WorkerAssignmentListResponse:
     return list_worker_assignments(

@@ -220,7 +220,8 @@ export function ComplaintRoutingInformation({ complaint }) {
 }
 
 export default function ComplaintDetailPage({ complaintId, onBack }) {
-  const { token, logout } = useAuth();
+  const { token, logout, admin } = useAuth();
+  const isDepartmentAdmin = admin?.role === "ADMIN";
   const [detail, setDetail] = useState(null);
   const [detailError, setDetailError] = useState("");
   const [detailRequestVersion, setDetailRequestVersion] = useState(0);
@@ -445,27 +446,31 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
           </div>
         </div>
 
-        <ComplaintStatusControls
-          status={detail.status}
-          selectedStatus={selectedStatus}
-          saving={saving}
-          onStatusChange={(status) => {
-            setStatusUpdateError("");
-            setStatusSelection({ complaintId, status })
-          }}
-          onRequestUpdate={() => {
-            setStatusUpdateError("");
-            setConfirmOpen(true);
-          }}
-        />
+        {isDepartmentAdmin && (
+          <ComplaintStatusControls
+            status={detail.status}
+            selectedStatus={selectedStatus}
+            saving={saving}
+            onStatusChange={(status) => {
+              setStatusUpdateError("");
+              setStatusSelection({ complaintId, status })
+            }}
+            onRequestUpdate={() => {
+              setStatusUpdateError("");
+              setConfirmOpen(true);
+            }}
+          />
+        )}
       </div>
 
       <ComplaintRoutingInformation complaint={detail} />
 
-      <ComplaintWorkerAssignmentPanel
-        key={complaintId}
-        complaint={{ ...detail, id: complaintId }}
-      />
+      {isDepartmentAdmin && (
+        <ComplaintWorkerAssignmentPanel
+          key={complaintId}
+          complaint={{ ...detail, id: complaintId }}
+        />
+      )}
 
       <ComplaintStatusHistorySection
         items={statusHistory}

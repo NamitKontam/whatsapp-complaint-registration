@@ -105,9 +105,12 @@ def get_complaint_detail(db_session, **kwargs):
 
 
 def update_complaint_status(db_session, **kwargs):
+    admin = db_session.get(Admin, kwargs["admin_id"])
+    actor_role = admin.role if admin is not None else AdminRole.ADMIN
     return _update_complaint_status(
         db_session,
         access_scope=_super_admin_access_scope(db_session),
+        actor_role=actor_role,
         **kwargs,
     )
 
@@ -756,17 +759,14 @@ def test_super_admin_can_access_complaints_across_departments_and_unclassified(
         headers=headers,
         json={"status": ComplaintStatus.UNDER_REVIEW.value},
     )
-    assert status_update.status_code == 200
-    assert status_update.json()["status"] == ComplaintStatus.UNDER_REVIEW.value
+    assert status_update.status_code == 403
 
     history = client.get(
         f"/api/admin/complaints/{unclassified_complaint.id}/history",
         headers=headers,
     )
     assert history.status_code == 200
-    assert len(history.json()["items"]) == 1
-    assert history.json()["items"][0]["changed_by_admin_id"] == str(admin.id)
-    assert history.json()["items"][0]["changed_by_admin_name"] == admin.name
+    assert history.json()["items"] == []
 
     media = client.get(
         f"/api/admin/complaints/media/{message.id}",
@@ -775,6 +775,37 @@ def test_super_admin_can_access_complaints_across_departments_and_unclassified(
     assert media.status_code == 200
     assert media.content == media_bytes
     assert media.headers["content-type"] == "image/jpeg"
+
+@pytest.mark.parametrize(
+    "target_status",
+    [ComplaintStatus.RESOLVED, ComplaintStatus.REJECTED],
+)
+def test_super_admin_cannot_resolve_or_reject_complaints(
+    admin_media_client,
+    db_session,
+    target_status,
+):
+    client, _ = admin_media_client
+    superadmin = _create_media_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    category = _create_category(db_session)
+    _create_department_category(db_session, department, category)
+    complaint = _create_routed_complaint(
+        db_session,
+        department,
+        category,
+        status=ComplaintStatus.UNDER_REVIEW,
+    )
+
+    response = client.patch(
+        f"/api/admin/complaints/{complaint.id}/status",
+        headers=_media_auth_headers(superadmin),
+        json={"status": target_status.value},
+    )
+
+    assert response.status_code == 403
+    db_session.refresh(complaint)
+    assert complaint.status is ComplaintStatus.UNDER_REVIEW
 
 
 def test_regular_admin_list_scopes_all_active_memberships_before_pagination(
@@ -1511,13 +1542,13 @@ def _create_status_history_subject(
         name="First Admin",
         email="first.admin@example.com",
         password_hash="test-hash",
-        role=AdminRole.SUPER_ADMIN,
+        role=AdminRole.ADMIN,
     )
     second_admin = Admin(
         name="Second Admin",
         email="second.admin@example.com",
         password_hash="test-hash",
-        role=AdminRole.SUPER_ADMIN,
+        role=AdminRole.ADMIN,
     )
     db_session.add_all([user, first_admin, second_admin])
     db_session.flush()
@@ -1895,6 +1926,12 @@ def test_status_update_api_returns_422_and_rolls_back_for_invalid_recipient(
     db_session,
 ):
     complaint, admin, _ = _create_status_history_subject(db_session)
+    department = _create_department(db_session)
+    category = _create_category(db_session)
+    _create_department_category(db_session, department, category)
+    _create_membership(db_session, department, admin)
+    complaint.department_id = department.id
+    complaint.category_id = category.id
     complaint_id = complaint.id
     complaint.user.whatsapp_number = "123"
     db_session.commit()

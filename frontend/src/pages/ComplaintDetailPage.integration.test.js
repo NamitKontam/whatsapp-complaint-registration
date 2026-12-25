@@ -36,7 +36,7 @@ function routeFetch({ detailStatus = 200 } = {}) {
       return jsonResponse({
         id: "admin-1",
         name: "Test Admin",
-        role: "SUPER_ADMIN",
+        role: "ADMIN",
         is_active: true,
       });
     }

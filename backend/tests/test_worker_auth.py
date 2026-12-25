@@ -21,6 +21,7 @@ from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_category import ComplaintCategory
 from app.models.department import Department
 from app.models.department_category import DepartmentCategory
+from app.models.department_membership import DepartmentMembership
 from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.user import User
 from app.models.worker import Worker
@@ -138,11 +139,22 @@ def _create_admin(db_session):
         name="Worker Auth Admin",
         email=f"worker-auth-{uuid4()}@example.com",
         password_hash="unused-test-password-hash",
-        role=AdminRole.SUPER_ADMIN,
+        role=AdminRole.ADMIN,
     )
     db_session.add(admin)
     db_session.flush()
     return admin
+
+
+def _add_department_membership(db_session, admin, worker):
+    membership = DepartmentMembership(
+        department_id=worker.department_id,
+        admin_id=admin.id,
+        is_active=True,
+    )
+    db_session.add(membership)
+    db_session.flush()
+    return membership
 
 
 def _worker_token(worker):
@@ -700,10 +712,10 @@ def test_worker_dependency_rejects_invalid_worker_jwts(
     case,
 ):
     context = worker_auth_context
-    _create_worker(context.db)
+    worker = _create_worker(context.db)
     now = datetime.now(UTC)
     payload = {
-        "sub": str(context.db.query(Worker).one().id),
+        "sub": str(worker.id),
         "aud": "worker",
         "token_type": "worker",
         "token_version": 0,
@@ -782,6 +794,8 @@ def test_worker_signing_fails_without_worker_key_instead_of_falling_back(
     worker_auth_context,
     monkeypatch,
 ):
+    monkeypatch.delenv("WORKER_JWT_SECRET_KEY", raising=False)
+
     settings_without_worker_key = Settings(
         _env_file=None,
         jwt_secret_key=_ADMIN_SECRET,
@@ -803,6 +817,7 @@ def test_worker_token_rejected_after_worker_deactivation(
     worker = _create_worker(context.db)
     token = _worker_token(worker)
     admin = _create_admin(context.db)
+    _add_department_membership(context.db, admin, worker)
 
     response = context.client.patch(
         f"/api/admin/workers/{worker.id}/status",
@@ -832,6 +847,7 @@ def test_noop_worker_updates_do_not_increment_token_version(
     context = worker_auth_context
     worker = _create_worker(context.db)
     admin = _create_admin(context.db)
+    _add_department_membership(context.db, admin, worker)
     headers = _auth_header(
         admin_jwt.create_access_token(
             str(admin.id),
@@ -867,6 +883,7 @@ def test_phone_change_revokes_worker_token_transactionally(
     worker = _create_worker(context.db)
     token = _worker_token(worker)
     admin = _create_admin(context.db)
+    _add_department_membership(context.db, admin, worker)
 
     response = context.client.patch(
         f"/api/admin/workers/{worker.id}",
@@ -901,6 +918,7 @@ def test_phone_change_invalidates_an_outstanding_otp(
     otp = _otp_code(context, worker)
     _mark_api_accepted(context, challenge)
     admin = _create_admin(context.db)
+    _add_department_membership(context.db, admin, worker)
 
     changed = context.client.patch(
         f"/api/admin/workers/{worker.id}",

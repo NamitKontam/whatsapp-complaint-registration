@@ -218,7 +218,9 @@ def test_production_rejects_development_only_otp_delivery_mode():
         _production_settings(worker_otp_delivery_mode="development_console")
 
 
-def test_development_and_test_settings_remain_partial_and_practical():
+def test_development_and_test_settings_remain_partial_and_practical(monkeypatch):
+    monkeypatch.delenv("WORKER_OTP_DELIVERY_MODE", raising=False)
+
     assert Settings(_env_file=None).app_env == "development"
     development_settings = Settings(
         _env_file=None,

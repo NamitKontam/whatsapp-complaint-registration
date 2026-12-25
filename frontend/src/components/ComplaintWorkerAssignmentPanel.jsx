@@ -24,7 +24,7 @@ function formatTimestamp(value) {
   return value ? new Date(value).toLocaleString() : "—";
 }
 
-export default function ComplaintWorkerAssignmentPanel({ complaint }) {
+export function DepartmentAdminWorkerAssignmentPanel({ complaint }) {
   const { token, logout } = useAuth();
   const availability = getWorkerAssignmentAvailability(complaint);
   const assignmentLock = useRef(false);
@@ -545,4 +545,10 @@ function AssignmentTimestamp({ label, value }) {
       <dd className="mt-0.5 text-body">{formatTimestamp(value)}</dd>
     </div>
   );
+}
+
+export default function ComplaintWorkerAssignmentPanel(props) {
+  const { admin } = useAuth();
+  if (admin?.role !== "ADMIN") return null;
+  return <DepartmentAdminWorkerAssignmentPanel {...props} />;
 }

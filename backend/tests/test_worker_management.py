@@ -125,6 +125,43 @@ def test_worker_endpoints_require_authentication(worker_management_client):
     assert departments_response.status_code == 401
 
 
+def test_superadmin_cannot_manage_workers(
+    worker_management_client,
+    db_session,
+):
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    worker = _create_worker(db_session, department)
+    headers = _auth_headers(superadmin)
+
+    listed = worker_management_client.get("/api/admin/workers", headers=headers)
+    departments = worker_management_client.get(
+        "/api/admin/workers/departments",
+        headers=headers,
+    )
+    created = worker_management_client.post(
+        "/api/admin/workers",
+        json=_worker_payload(department),
+        headers=headers,
+    )
+    updated = worker_management_client.patch(
+        f"/api/admin/workers/{worker.id}",
+        json={"name": "Unauthorized"},
+        headers=headers,
+    )
+    status_update = worker_management_client.patch(
+        f"/api/admin/workers/{worker.id}/status",
+        json={"is_active": False},
+        headers=headers,
+    )
+
+    assert listed.status_code == 403
+    assert departments.status_code == 403
+    assert created.status_code == 403
+    assert updated.status_code == 403
+    assert status_update.status_code == 403
+
+
 def test_worker_department_options_are_limited_to_active_admin_memberships(
     worker_management_client,
     db_session,
@@ -199,31 +236,23 @@ def test_superadmin_worker_department_options_include_all_active_departments(
     db_session,
 ):
     superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
-    first_department = _create_department(db_session)
-    second_department = _create_department(db_session)
-    inactive_department = _create_department(db_session, is_active=False)
+    _create_department(db_session)
+    _create_department(db_session)
+    _create_department(db_session, is_active=False)
 
     response = worker_management_client.get(
         "/api/admin/workers/departments?page=1&page_size=100",
         headers=_auth_headers(superadmin),
     )
 
-    assert response.status_code == 200
-    assert response.json()["total"] == 2
-    assert response.json()["page"] == 1
-    assert response.json()["page_size"] == 100
-    assert {item["id"] for item in response.json()["items"]} == {
-        str(first_department.id),
-        str(second_department.id),
-    }
-    assert str(inactive_department.id) not in response.text
+    assert response.status_code == 403
 
 
-def test_superadmin_worker_lifecycle(worker_management_client, db_session):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+def test_department_admin_worker_lifecycle(worker_management_client, db_session):
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
-    second_department = _create_department(db_session)
-    headers = _auth_headers(superadmin)
+    _add_membership(db_session, admin, department)
+    headers = _auth_headers(admin)
 
     created = worker_management_client.post(
         "/api/admin/workers",
@@ -260,14 +289,12 @@ def test_superadmin_worker_lifecycle(worker_management_client, db_session):
         json={
             "name": "Alex Updated",
             "phone_number": "12025550101",
-            "department_id": str(second_department.id),
         },
         headers=headers,
     )
     assert updated.status_code == 200
     assert updated.json()["name"] == "Alex Updated"
     assert updated.json()["phone_number"] == "+12025550101"
-    assert updated.json()["department_id"] == str(second_department.id)
 
     deactivated = worker_management_client.patch(
         f"/api/admin/workers/{worker_id}/status",
@@ -291,13 +318,14 @@ def test_worker_creation_without_consent_does_not_enqueue_invitation(
     worker_management_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
 
     response = worker_management_client.post(
         "/api/admin/workers",
         json=_worker_payload(department),
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
 
     assert response.status_code == 201
@@ -322,8 +350,9 @@ def test_worker_creation_with_consent_enqueues_one_invitation(
         "get_settings",
         _invitation_settings,
     )
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
     payload = _worker_payload(
         department,
         phone_number="+12025550129",
@@ -334,12 +363,12 @@ def test_worker_creation_with_consent_enqueues_one_invitation(
     created = worker_management_client.post(
         "/api/admin/workers",
         json=payload,
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
     duplicate = worker_management_client.post(
         "/api/admin/workers",
         json=payload,
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
 
     assert created.status_code == 201
@@ -409,8 +438,9 @@ def test_worker_and_invitation_enqueue_roll_back_atomically(
         "enqueue_worker_invitation_notification",
         fail_enqueue,
     )
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
     payload = WorkerCreateRequest(
         **_worker_payload(
             department,
@@ -422,7 +452,7 @@ def test_worker_and_invitation_enqueue_roll_back_atomically(
     with pytest.raises(RuntimeError, match="enqueue failure"):
         worker_management_service.create_worker(
             db_session,
-            admin=superadmin,
+            admin=admin,
             payload=payload,
         )
 
@@ -434,7 +464,7 @@ def test_worker_and_invitation_enqueue_roll_back_atomically(
     assert db_session.query(OutboundWhatsAppMessage).count() == 0
 
 
-def test_superadmin_can_grant_and_revoke_consent_without_changing_worker_tokens(
+def test_department_admin_can_grant_and_revoke_consent_without_changing_worker_tokens(
     worker_management_client,
     db_session,
     monkeypatch,
@@ -444,11 +474,12 @@ def test_superadmin_can_grant_and_revoke_consent_without_changing_worker_tokens(
         "get_settings",
         _invitation_settings,
     )
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
     worker = _create_worker(db_session, department)
     worker.token_version = 7
-    headers = _auth_headers(superadmin)
+    headers = _auth_headers(admin)
 
     granted = worker_management_client.patch(
         f"/api/admin/workers/{worker.id}",
@@ -506,8 +537,9 @@ def test_worker_phone_change_revokes_notification_consent(
         "get_settings",
         _invitation_settings,
     )
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
     payload = _worker_payload(
         department,
         phone_number="+12025550131",
@@ -516,14 +548,14 @@ def test_worker_phone_change_revokes_notification_consent(
     created = worker_management_client.post(
         "/api/admin/workers",
         json=payload,
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
     worker_id = created.json()["id"]
 
     updated = worker_management_client.patch(
         f"/api/admin/workers/{worker_id}",
         json={"phone_number": "+12025550132"},
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
 
     assert updated.status_code == 200
@@ -539,7 +571,7 @@ def test_worker_phone_change_revokes_notification_consent(
             "whatsapp_notification_consent": True,
             "whatsapp_notification_consent_source": "WRITTEN",
         },
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
 
     assert regranted.status_code == 200
@@ -736,9 +768,12 @@ def test_worker_creation_requires_an_existing_active_department(
     worker_management_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     inactive_department = _create_department(db_session, is_active=False)
-    headers = _auth_headers(superadmin)
+    active_department = _create_department(db_session)
+    _add_membership(db_session, admin, active_department)
+    _add_membership(db_session, admin, inactive_department)
+    headers = _auth_headers(admin)
 
     missing = worker_management_client.post(
         "/api/admin/workers",
@@ -756,18 +791,20 @@ def test_worker_creation_requires_an_existing_active_department(
     )
 
     assert missing.status_code == 404
-    assert inactive.status_code == 409
+    assert inactive.status_code == 404
 
 
-def test_superadmin_cannot_reassign_worker_to_missing_or_inactive_department(
+def test_department_admin_cannot_reassign_worker_to_missing_or_inactive_department(
     worker_management_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
     inactive_department = _create_department(db_session, is_active=False)
+    _add_membership(db_session, admin, department)
+    _add_membership(db_session, admin, inactive_department)
     worker = _create_worker(db_session, department)
-    headers = _auth_headers(superadmin)
+    headers = _auth_headers(admin)
 
     missing = worker_management_client.patch(
         f"/api/admin/workers/{worker.id}",
@@ -780,8 +817,8 @@ def test_superadmin_cannot_reassign_worker_to_missing_or_inactive_department(
         headers=headers,
     )
 
-    assert missing.status_code == 404
-    assert inactive.status_code == 409
+    assert missing.status_code == 403
+    assert inactive.status_code == 403
     assert db_session.get(Worker, worker.id).department_id == department.id
 
 
@@ -789,9 +826,10 @@ def test_duplicate_normalized_phone_number_returns_conflict(
     worker_management_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
-    headers = _auth_headers(superadmin)
+    _add_membership(db_session, admin, department)
+    headers = _auth_headers(admin)
 
     first = worker_management_client.post(
         "/api/admin/workers",
@@ -821,8 +859,9 @@ def test_worker_update_rejects_duplicate_normalized_phone_number(
     worker_management_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
     _create_worker(
         db_session,
         department,
@@ -837,7 +876,7 @@ def test_worker_update_rejects_duplicate_normalized_phone_number(
     response = worker_management_client.patch(
         f"/api/admin/workers/{worker_to_update.id}",
         json={"phone_number": "+1 (202) 555-0100"},
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
 
     assert response.status_code == 409
@@ -848,8 +887,10 @@ def test_invalid_worker_id_and_missing_worker_responses(
     worker_management_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
-    headers = _auth_headers(superadmin)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
+    department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
+    headers = _auth_headers(admin)
 
     invalid_id = worker_management_client.get(
         "/api/admin/workers/not-a-uuid",
@@ -902,9 +943,11 @@ def test_worker_list_pagination_filters_and_search(
     worker_management_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     first_department = _create_department(db_session)
     second_department = _create_department(db_session)
+    _add_membership(db_session, admin, first_department)
+    _add_membership(db_session, admin, second_department)
     alpha = _create_worker(
         db_session,
         first_department,
@@ -930,7 +973,7 @@ def test_worker_list_pagination_filters_and_search(
         name="Other Department Worker",
         phone_number="+12025550103",
     )
-    headers = _auth_headers(superadmin)
+    headers = _auth_headers(admin)
 
     first_page = worker_management_client.get(
         "/api/admin/workers",
@@ -1008,12 +1051,14 @@ def test_invalid_worker_create_payload_returns_validation_error(
     db_session,
     payload,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
+    department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
 
     response = worker_management_client.post(
         "/api/admin/workers",
         json=payload,
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
 
     assert response.status_code == 422
@@ -1023,19 +1068,20 @@ def test_invalid_worker_update_payload_returns_validation_error(
     worker_management_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
     worker = _create_worker(db_session, department)
 
     empty_update = worker_management_client.patch(
         f"/api/admin/workers/{worker.id}",
         json={},
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
     null_name = worker_management_client.patch(
         f"/api/admin/workers/{worker.id}",
         json={"name": None},
-        headers=_auth_headers(superadmin),
+        headers=_auth_headers(admin),
     )
 
     assert empty_update.status_code == 422

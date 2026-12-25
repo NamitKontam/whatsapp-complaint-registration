@@ -617,4 +617,9 @@ test("only the exact SUPER_ADMIN role passes the dashboard page guard", () => {
     canAccessDashboardPage("department-management", undefined),
     false
   );
+  assert.equal(canAccessDashboardPage("worker-management", "ADMIN"), true);
+  assert.equal(
+    canAccessDashboardPage("worker-management", "SUPER_ADMIN"),
+    false
+  );
 });

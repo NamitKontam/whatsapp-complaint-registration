@@ -25,7 +25,10 @@ def _whatsapp_settings(**overrides):
     return Settings(_env_file=None, **values)
 
 
-def test_worker_otp_defaults_are_disabled_and_bounded():
+def test_worker_otp_defaults_are_disabled_and_bounded(monkeypatch):
+    monkeypatch.delenv("WORKER_OTP_DELIVERY_MODE", raising=False)
+    monkeypatch.delenv("WORKER_OTP_ENCRYPTION_KEY", raising=False)
+
     settings = Settings(_env_file=None)
 
     assert settings.worker_otp_expiry_seconds == 300

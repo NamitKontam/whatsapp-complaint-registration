@@ -213,9 +213,13 @@ export function canAccessDashboardPage(page, role) {
     "admin-activity",
     "department-management",
   ];
-  return (
-    !superadminPages.includes(page) || hasSuperadminPageAccess(role)
-  );
+  if (superadminPages.includes(page)) {
+    return hasSuperadminPageAccess(role);
+  }
+  if (page === "worker-management") {
+    return role === "ADMIN";
+  }
+  return true;
 }
 
 function AccessDeniedPage({ message }) {

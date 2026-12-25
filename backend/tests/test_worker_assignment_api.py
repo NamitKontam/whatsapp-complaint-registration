@@ -205,12 +205,35 @@ def test_worker_assignment_endpoints_require_authentication(
     assert department_list.status_code == 401
 
 
+def test_superadmin_cannot_read_worker_assignment_endpoints(
+    worker_assignment_client,
+    db_session,
+):
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    complaint = _create_classified_complaint(db_session, department)
+    headers = _auth_headers(superadmin)
+
+    complaint_history = worker_assignment_client.get(
+        _assignment_path(complaint.id),
+        headers=headers,
+    )
+    assignment_list = worker_assignment_client.get(
+        "/api/admin/worker-assignments",
+        headers=headers,
+    )
+
+    assert complaint_history.status_code == 403
+    assert assignment_list.status_code == 403
+
+
 def test_initial_assignment_reassignment_idempotency_and_history(
     worker_assignment_client,
     db_session,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
     complaint = _create_classified_complaint(db_session, department)
     first_worker = _create_worker(db_session, department)
     second_worker = _create_worker(db_session, department)
@@ -295,9 +318,12 @@ def test_reclassification_deactivates_assignment_and_preserves_department_snapsh
     worker_assignment_client,
     db_session,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
     old_department = _create_department(db_session)
     new_department = _create_department(db_session)
+    _create_membership(db_session, admin, old_department)
+    _create_membership(db_session, admin, new_department)
     complaint = _create_classified_complaint(db_session, old_department)
     worker = _create_worker(db_session, old_department)
     response = _assign(
@@ -328,7 +354,7 @@ def test_reclassification_deactivates_assignment_and_preserves_department_snapsh
     db_session.flush()
     reclassified = _classify(
         worker_assignment_client,
-        admin,
+        superadmin,
         complaint,
         new_department.id,
         new_category.id,
@@ -364,8 +390,10 @@ def test_reclassification_with_same_department_keeps_assignment_current(
     worker_assignment_client,
     db_session,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
     department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
     complaint = _create_classified_complaint(db_session, department)
     worker = _create_worker(db_session, department)
     assignment_response = _assign(
@@ -385,7 +413,7 @@ def test_reclassification_with_same_department_keeps_assignment_current(
 
     reclassified = _classify(
         worker_assignment_client,
-        admin,
+        superadmin,
         complaint,
         department.id,
         new_category.id,
@@ -404,8 +432,9 @@ def test_worker_with_current_assignment_cannot_move_or_deactivate(
     worker_assignment_client,
     db_session,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
     target_department = _create_department(db_session)
     complaint = _create_classified_complaint(db_session, department)
     worker = _create_worker(db_session, department)
@@ -429,8 +458,7 @@ def test_worker_with_current_assignment_cannot_move_or_deactivate(
     )
 
     assert assigned.status_code == 201
-    assert moved.status_code == 409
-    assert "current assignments" in moved.json()["detail"]
+    assert moved.status_code == 403
     assert deactivated.status_code == 409
     assert "current assignments" in deactivated.json()["detail"]
     db_session.refresh(worker)
@@ -442,8 +470,9 @@ def test_worker_with_only_historical_assignments_can_move_and_deactivate(
     worker_assignment_client,
     db_session,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
     target_department = _create_department(db_session)
     complaint = _create_classified_complaint(db_session, department)
     worker = _create_worker(db_session, department)
@@ -470,8 +499,8 @@ def test_worker_with_only_historical_assignments_can_move_and_deactivate(
         headers=headers,
     )
 
-    assert moved.status_code == deactivated.status_code == 200
-    assert moved.json()["department_id"] == str(target_department.id)
+    assert moved.status_code == 403
+    assert deactivated.status_code == 200
     assert deactivated.json()["is_active"] is False
     db_session.refresh(assignment)
     assert assignment.is_current is False
@@ -504,8 +533,9 @@ def test_under_review_complaint_can_be_assigned(
     worker_assignment_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
     complaint = _create_classified_complaint(
         db_session,
         department,
@@ -515,7 +545,7 @@ def test_under_review_complaint_can_be_assigned(
 
     response = _assign(
         worker_assignment_client,
-        superadmin,
+        admin,
         complaint.id,
         worker.id,
     )
@@ -524,7 +554,7 @@ def test_under_review_complaint_can_be_assigned(
     assert response.json()["status"] == WorkerAssignmentStatus.ASSIGNED.value
 
 
-def test_superadmin_can_assign_in_another_department(
+def test_superadmin_cannot_assign_worker(
     worker_assignment_client,
     db_session,
 ):
@@ -540,8 +570,7 @@ def test_superadmin_can_assign_in_another_department(
         worker.id,
     )
 
-    assert response.status_code == 201
-    assert response.json()["department_id"] == str(department.id)
+    assert response.status_code == 403
 
 
 def test_department_admin_cannot_assign_or_read_another_department(
@@ -619,8 +648,9 @@ def test_assignment_rejects_inactive_worker_and_wrong_department_worker(
     worker_assignment_client,
     db_session,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
     other_department = _create_department(db_session)
     complaint = _create_classified_complaint(db_session, department)
     inactive_worker = _create_worker(
@@ -651,10 +681,11 @@ def test_assignment_rejects_unclassified_complaint(
     worker_assignment_client,
     db_session,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
-    complaint = _create_unclassified_complaint(db_session)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
     worker = _create_worker(db_session, department)
+    complaint = _create_unclassified_complaint(db_session)
 
     response = _assign(
         worker_assignment_client,
@@ -663,7 +694,8 @@ def test_assignment_rejects_unclassified_complaint(
         worker.id,
     )
 
-    assert response.status_code == 409
+    # Unclassified complaints have no department, so they are outside Department Admin scope.
+    assert response.status_code == 404
 
 
 @pytest.mark.parametrize(
@@ -675,8 +707,9 @@ def test_assignment_rejects_resolved_and_rejected_complaints(
     db_session,
     complaint_status,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
     complaint = _create_classified_complaint(
         db_session,
         department,
@@ -698,7 +731,7 @@ def test_worker_assignment_history_returns_404_for_missing_complaint(
     worker_assignment_client,
     db_session,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
 
     response = worker_assignment_client.get(
         _assignment_path(uuid4()),
@@ -712,8 +745,9 @@ def test_admin_can_review_worker_issue_and_request_rework(
     worker_assignment_client,
     db_session,
 ):
-    admin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
     complaint = _create_classified_complaint(db_session, department)
     worker = _create_worker(db_session, department)
     assigned = _assign(
@@ -754,6 +788,40 @@ def test_admin_can_review_worker_issue_and_request_rework(
     assert repeated_rework.status_code == 409
 
 
+def test_superadmin_cannot_request_worker_rework(
+    worker_assignment_client,
+    db_session,
+):
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    assert assigned.status_code == 201
+    assignment = db_session.get(
+        WorkerAssignment,
+        assigned.json()["id"],
+    )
+    assignment.status = WorkerAssignmentStatus.ISSUE_REPORTED
+    assignment.issue_description = "Needs rework"
+    db_session.commit()
+
+    rework = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        headers=_auth_headers(superadmin),
+    )
+
+    assert rework.status_code == 403
+
+
 def test_department_admin_cannot_request_rework_outside_department(
     worker_assignment_client,
     db_session,
@@ -790,9 +858,11 @@ def test_worker_assignment_list_filters_and_paginates(
     worker_assignment_client,
     db_session,
 ):
-    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
     first_department = _create_department(db_session)
     second_department = _create_department(db_session)
+    _create_membership(db_session, admin, first_department)
+    _create_membership(db_session, admin, second_department)
     first_worker = _create_worker(db_session, first_department)
     second_worker = _create_worker(db_session, first_department)
     other_worker = _create_worker(db_session, second_department)
@@ -817,7 +887,7 @@ def test_worker_assignment_list_filters_and_paginates(
             complaint_id=first_complaint.id,
             worker_id=first_worker.id,
             department_id=first_department.id,
-            assigned_by_admin_id=superadmin.id,
+            assigned_by_admin_id=admin.id,
             status=WorkerAssignmentStatus.ASSIGNED,
             is_current=True,
         ),
@@ -825,7 +895,7 @@ def test_worker_assignment_list_filters_and_paginates(
             complaint_id=second_complaint.id,
             worker_id=second_worker.id,
             department_id=first_department.id,
-            assigned_by_admin_id=superadmin.id,
+            assigned_by_admin_id=admin.id,
             status=WorkerAssignmentStatus.ACCEPTED,
             is_current=True,
         ),
@@ -833,7 +903,7 @@ def test_worker_assignment_list_filters_and_paginates(
             complaint_id=third_complaint.id,
             worker_id=first_worker.id,
             department_id=first_department.id,
-            assigned_by_admin_id=superadmin.id,
+            assigned_by_admin_id=admin.id,
             status=WorkerAssignmentStatus.WORK_COMPLETED,
             is_current=False,
         ),
@@ -841,14 +911,14 @@ def test_worker_assignment_list_filters_and_paginates(
             complaint_id=other_complaint.id,
             worker_id=other_worker.id,
             department_id=second_department.id,
-            assigned_by_admin_id=superadmin.id,
+            assigned_by_admin_id=admin.id,
             status=WorkerAssignmentStatus.ASSIGNED,
             is_current=True,
         ),
     ]
     db_session.add_all(assignments)
     db_session.flush()
-    headers = _auth_headers(superadmin)
+    headers = _auth_headers(admin)
 
     first_page = worker_assignment_client.get(
         "/api/admin/worker-assignments",
@@ -993,9 +1063,16 @@ def test_partial_unique_index_allows_only_one_current_assignment(
 
 
 def test_concurrent_worker_assignments_leave_one_current_record(test_engine):
+    admin_id = None
+    complaint_id = None
+    worker_ids = None
+    department_id = None
+    user_id = None
+    category_id = None
     with Session(test_engine) as setup:
-        admin = _create_admin(setup, role=AdminRole.SUPER_ADMIN)
+        admin = _create_admin(setup, role=AdminRole.ADMIN)
         department = _create_department(setup)
+        _create_membership(setup, admin, department)
         complaint = _create_classified_complaint(setup, department)
         first_worker = _create_worker(setup, department)
         second_worker = _create_worker(setup, department)
@@ -1037,31 +1114,47 @@ def test_concurrent_worker_assignments_leave_one_current_record(test_engine):
             assert len(assignments) == 2
             assert sum(assignment.is_current for assignment in assignments) == 1
     finally:
-        with Session(test_engine) as cleanup:
-            cleanup.execute(
-                delete(WorkerAssignment).where(
-                    WorkerAssignment.complaint_id == complaint_id
+        if all(
+            value is not None
+            for value in (
+                admin_id,
+                complaint_id,
+                worker_ids,
+                department_id,
+                user_id,
+                category_id,
+            )
+        ):
+            with Session(test_engine) as cleanup:
+                cleanup.execute(
+                    delete(WorkerAssignment).where(
+                        WorkerAssignment.complaint_id == complaint_id
+                    )
                 )
-            )
-            cleanup.execute(
-                delete(Complaint).where(Complaint.id == complaint_id)
-            )
-            cleanup.execute(delete(User).where(User.id == user_id))
-            cleanup.execute(
-                delete(Worker).where(Worker.id.in_(worker_ids))
-            )
-            cleanup.execute(
-                delete(DepartmentCategory).where(
-                    DepartmentCategory.department_id == department_id
+                cleanup.execute(
+                    delete(Complaint).where(Complaint.id == complaint_id)
                 )
-            )
-            cleanup.execute(
-                delete(ComplaintCategory).where(
-                    ComplaintCategory.id == category_id
+                cleanup.execute(delete(User).where(User.id == user_id))
+                cleanup.execute(
+                    delete(Worker).where(Worker.id.in_(worker_ids))
                 )
-            )
-            cleanup.execute(
-                delete(Department).where(Department.id == department_id)
-            )
-            cleanup.execute(delete(Admin).where(Admin.id == admin_id))
-            cleanup.commit()
+                cleanup.execute(
+                    delete(DepartmentCategory).where(
+                        DepartmentCategory.department_id == department_id
+                    )
+                )
+                cleanup.execute(
+                    delete(ComplaintCategory).where(
+                        ComplaintCategory.id == category_id
+                    )
+                )
+                cleanup.execute(
+                    delete(DepartmentMembership).where(
+                        DepartmentMembership.department_id == department_id
+                    )
+                )
+                cleanup.execute(
+                    delete(Department).where(Department.id == department_id)
+                )
+                cleanup.execute(delete(Admin).where(Admin.id == admin_id))
+                cleanup.commit()

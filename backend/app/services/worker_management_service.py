@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.models.admin import Admin
+from app.models.admin import Admin, AdminRole
 from app.models.department import Department
 from app.models.worker import Worker
 from app.models.worker_assignment import WorkerAssignment
@@ -31,6 +31,14 @@ from app.services.whatsapp_outbox_service import (
 
 _WORKER_PHONE_UNIQUE_INDEX = "ix_workers_phone_number"
 _WORKER_PHONE_CONFLICT = "A worker with this phone number already exists"
+
+
+def _require_department_admin(admin: Admin) -> None:
+    if admin.role is not AdminRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Department Admins can manage Workers",
+        )
 
 
 def _abort(
@@ -194,6 +202,7 @@ def create_worker(
     admin: Admin,
     payload: WorkerCreateRequest,
 ) -> WorkerResponse:
+    _require_department_admin(admin)
     department = _get_active_department(
         db,
         department_id=payload.department_id,
@@ -249,6 +258,7 @@ def list_workers(
     is_active: bool | None,
     search: str | None,
 ) -> WorkerListResponse:
+    _require_department_admin(admin)
     _, query = _worker_scope_query(db, admin)
     filters = []
     if department_id is not None:
@@ -299,6 +309,7 @@ def list_worker_departments(
     page: int,
     page_size: int,
 ) -> DepartmentListResponse:
+    _require_department_admin(admin)
     scope = get_complaint_access_scope(db, admin)
     query = select(Department).where(Department.is_active.is_(True))
     if not scope.is_super_admin:
@@ -324,6 +335,7 @@ def get_worker(
     worker_id: uuid.UUID,
     admin: Admin,
 ) -> WorkerResponse:
+    _require_department_admin(admin)
     return _worker_response(
         _get_worker(db, worker_id=worker_id, admin=admin)
     )
@@ -336,6 +348,7 @@ def update_worker(
     admin: Admin,
     payload: WorkerUpdateRequest,
 ) -> WorkerResponse:
+    _require_department_admin(admin)
     worker = _get_worker(
         db,
         worker_id=worker_id,
@@ -455,6 +468,7 @@ def update_worker_status(
     admin: Admin,
     is_active: bool,
 ) -> WorkerResponse:
+    _require_department_admin(admin)
     worker = _get_worker(
         db,
         worker_id=worker_id,

@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.admin import Admin
+from app.models.admin import Admin, AdminRole
 from app.models.complaint import Complaint, ComplaintStatus
 from app.models.department import Department
 from app.models.worker import Worker
@@ -120,6 +120,11 @@ def assign_worker_to_complaint(
     worker_id: uuid.UUID,
     admin: Admin,
 ) -> tuple[WorkerAssignmentResponse, bool]:
+    if admin.role is not AdminRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Department Admins can assign complaints to Workers",
+        )
     access_scope = get_complaint_access_scope(db, admin)
     complaint = _load_authorized_complaint(
         db,
@@ -218,6 +223,11 @@ def list_complaint_worker_assignments(
     complaint_id: uuid.UUID,
     admin: Admin,
 ) -> WorkerAssignmentHistoryResponse:
+    if admin.role is not AdminRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Department Admins can review Worker assignments",
+        )
     access_scope = get_complaint_access_scope(db, admin)
     _load_authorized_complaint(
         db,
@@ -245,6 +255,11 @@ def request_worker_assignment_rework(
     assignment_id: uuid.UUID,
     admin: Admin,
 ) -> WorkerAssignmentResponse:
+    if admin.role is not AdminRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Department Admins can review Worker submissions",
+        )
     access_scope = get_complaint_access_scope(db, admin)
     _load_authorized_complaint(
         db,
@@ -297,6 +312,11 @@ def list_worker_assignments(
     assignment_status: WorkerAssignmentStatus | None,
     is_current: bool | None,
 ) -> WorkerAssignmentListResponse:
+    if admin.role is not AdminRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Department Admins can review Worker assignments",
+        )
     access_scope = get_complaint_access_scope(db, admin)
     if department_id is not None:
         department_exists = db.scalar(

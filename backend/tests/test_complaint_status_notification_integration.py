@@ -9,8 +9,12 @@ from sqlalchemy import select
 
 from app.models.admin import Admin, AdminRole
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
+from app.models.complaint_category import ComplaintCategory
 from app.models.complaint_message import ComplaintMessage
 from app.models.complaint_status_history import ComplaintStatusHistory
+from app.models.department import Department
+from app.models.department_category import DepartmentCategory
+from app.models.department_membership import DepartmentMembership
 from app.models.inbound_whatsapp_event import (
     InboundEventStatus,
     InboundWhatsAppEvent,
@@ -53,13 +57,43 @@ def _create_status_subject(db_session, *, recipient=None):
         name="Status Notification Admin",
         email=f"status-admin-{uuid4().hex}@example.com",
         password_hash="test-hash",
-        role=AdminRole.SUPER_ADMIN,
+        role=AdminRole.ADMIN,
     )
     db_session.add_all([user, admin])
+    db_session.flush()
+    department = Department(
+        name=f"Status Department {uuid4()}",
+        is_active=True,
+    )
+    db_session.add(department)
+    db_session.flush()
+    db_session.add(
+        DepartmentMembership(
+            department_id=department.id,
+            admin_id=admin.id,
+            is_active=True,
+        )
+    )
+    category = ComplaintCategory(
+        name=f"Status Category {uuid4()}",
+        slug=f"status-category-{uuid4()}",
+        is_active=True,
+    )
+    db_session.add(category)
+    db_session.flush()
+    db_session.add(
+        DepartmentCategory(
+            department_id=department.id,
+            category_id=category.id,
+            is_active=True,
+        )
+    )
     db_session.flush()
 
     complaint = Complaint(
         user_id=user.id,
+        department_id=department.id,
+        category_id=category.id,
         complaint_number=f"CMP-E2E-{uuid4().hex[:12]}",
         status=ComplaintStatus.SUBMITTED,
         conversation_state=ConversationState.COMPLETED,
@@ -74,6 +108,7 @@ def update_complaint_status(db_session, **kwargs):
     return _update_complaint_status(
         db_session,
         access_scope=get_complaint_access_scope(db_session, admin),
+        actor_role=admin.role,
         **kwargs,
     )
 

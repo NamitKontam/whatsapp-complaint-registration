@@ -24,6 +24,7 @@ login_request_state = postgresql.ENUM(
     "EXPIRED",
     "SUPERSEDED",
     name="worker_login_request_state",
+    create_type=False,
 )
 
 

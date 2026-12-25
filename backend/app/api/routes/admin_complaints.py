@@ -123,7 +123,9 @@ def read_complaint_detail(
 def patch_complaint_status(
     complaint_id: uuid.UUID,
     payload: ComplaintStatusUpdateRequest,
-    current_admin: Admin = Depends(get_current_admin),
+    current_admin: Admin = Depends(
+        require_admin_role(AdminRole.ADMIN)
+    ),
     db: Session = Depends(get_db),
 ) -> ComplaintStatusUpdateResponse:
     """Update a complaint's status."""
@@ -133,6 +135,7 @@ def patch_complaint_status(
             complaint_id=complaint_id,
             new_status=payload.status,
             admin_id=current_admin.id,
+            actor_role=current_admin.role,
             access_scope=get_complaint_access_scope(db, current_admin),
             remarks=payload.remarks,
         )

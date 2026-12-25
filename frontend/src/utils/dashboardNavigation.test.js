@@ -9,14 +9,13 @@ import {
 test("navigation exposes management items only to exact SUPER_ADMIN role", () => {
   assert.deepEqual(
     getNavigationItems("ADMIN").map(({ id }) => id),
-    ["dashboard", "complaints", "worker-management", "my-account"]
+    ["dashboard", "complaints", "my-account", "worker-management"]
   );
   assert.deepEqual(
     getNavigationItems("SUPER_ADMIN").map(({ id }) => id),
     [
       "dashboard",
       "complaints",
-      "worker-management",
       "my-account",
       "admin-management",
       "admin-activity",
@@ -25,7 +24,7 @@ test("navigation exposes management items only to exact SUPER_ADMIN role", () =>
   );
   assert.deepEqual(
     getNavigationItems("SUPERADMIN").map(({ id }) => id),
-    ["dashboard", "complaints", "worker-management", "my-account"]
+    ["dashboard", "complaints", "my-account"]
   );
 });
 

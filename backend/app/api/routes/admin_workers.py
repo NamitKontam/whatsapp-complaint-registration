@@ -3,9 +3,9 @@ import uuid
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_admin
+from app.api.dependencies import get_current_admin, require_admin_role
 from app.db.session import get_db
-from app.models.admin import Admin
+from app.models.admin import Admin, AdminRole
 from app.schemas.department_management import DepartmentListResponse
 from app.schemas.worker_management import (
     WorkerCreateRequest,
@@ -23,7 +23,11 @@ from app.services.worker_management_service import (
     update_worker_status,
 )
 
-router = APIRouter(prefix="/admin/workers", tags=["Worker Management"])
+router = APIRouter(
+    prefix="/admin/workers",
+    tags=["Worker Management"],
+    dependencies=[Depends(require_admin_role(AdminRole.ADMIN))],
+)
 
 
 @router.post(

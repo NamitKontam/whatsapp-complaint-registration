@@ -1,8 +1,11 @@
 const COMMON_NAVIGATION_ITEMS = [
   { id: "dashboard", label: "Dashboard" },
   { id: "complaints", label: "Complaints" },
-  { id: "worker-management", label: "Worker Management" },
   { id: "my-account", label: "My Account" },
+];
+
+const ADMIN_NAVIGATION_ITEMS = [
+  { id: "worker-management", label: "Worker Management" },
 ];
 
 const SUPERADMIN_NAVIGATION_ITEMS = [
@@ -23,9 +26,13 @@ const PAGE_TITLES = {
 };
 
 export function getNavigationItems(role) {
-  return role === "SUPER_ADMIN"
-    ? [...COMMON_NAVIGATION_ITEMS, ...SUPERADMIN_NAVIGATION_ITEMS]
-    : COMMON_NAVIGATION_ITEMS;
+  if (role === "SUPER_ADMIN") {
+    return [...COMMON_NAVIGATION_ITEMS, ...SUPERADMIN_NAVIGATION_ITEMS];
+  }
+  if (role === "ADMIN") {
+    return [...COMMON_NAVIGATION_ITEMS, ...ADMIN_NAVIGATION_ITEMS];
+  }
+  return COMMON_NAVIGATION_ITEMS;
 }
 
 export function resolveDashboardView(activePage, selectedComplaintId) {
