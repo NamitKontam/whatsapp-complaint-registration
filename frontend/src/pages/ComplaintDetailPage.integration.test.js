@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { act, createElement } from "react";
+import { act, createElement, StrictMode } from "react";
 import { JSDOM } from "jsdom";
 import { createServer } from "vite";
 
@@ -15,6 +15,7 @@ let originalFetch;
 let originalGlobals;
 
 const complaintDetail = {
+  id: "complaint-1",
   complaint_number: "CMP-1",
   customer_name: "Test Customer",
   whatsapp_number: "+12025550123",
@@ -29,15 +30,41 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-function routeFetch({ detailStatus = 200 } = {}) {
+function routeFetch({
+  detailStatus = 200,
+  role = "ADMIN",
+  classificationStatus = 200,
+} = {}) {
   return async (input, options = {}) => {
     const path = new URL(input, "http://localhost").pathname;
     if (path === "/api/admin/auth/me") {
       return jsonResponse({
         id: "admin-1",
         name: "Test Admin",
-        role: "ADMIN",
+        role,
         is_active: true,
+      });
+    }
+    if (path === "/api/admin/departments") {
+      return jsonResponse({
+        items: [
+          { id: "department-1", name: "Public Works", is_active: true },
+        ],
+        total: 1,
+        page_size: 100,
+      });
+    }
+    if (path === "/api/admin/departments/department-1/categories") {
+      return jsonResponse({
+        items: [
+          {
+            department_id: "department-1",
+            category_id: "category-1",
+            category_name: "Road damage",
+            is_active: true,
+            category_is_active: true,
+          },
+        ],
       });
     }
     if (path === "/api/admin/complaints/complaint-1") {
@@ -46,6 +73,22 @@ function routeFetch({ detailStatus = 200 } = {}) {
           ? complaintDetail
           : { detail: "Server is unavailable" },
         detailStatus
+      );
+    }
+    if (
+      path ===
+      "/api/admin/complaints/complaint-1/classification"
+    ) {
+      return jsonResponse(
+        classificationStatus === 200
+          ? {
+              id: "complaint-1",
+              department_id: "department-1",
+              category_id: "category-1",
+              status: "SUBMITTED",
+            }
+          : { detail: "Classification is invalid" },
+        classificationStatus
       );
     }
     if (path === "/api/admin/complaints/complaint-1/status") {
@@ -71,24 +114,23 @@ async function flushReact() {
   });
 }
 
-async function renderComplaintPage(fetchMock) {
+async function renderComplaintPage(fetchMock, { strictMode = false } = {}) {
   globalThis.fetch = fetchMock;
   dom.window.localStorage.clear();
   dom.window.localStorage.setItem("admin_token", "admin-test-token");
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
+  const page = createElement(
+    AuthProvider,
+    null,
+    createElement(ComplaintDetailPage, {
+      complaintId: "complaint-1",
+      onBack() {},
+    })
+  );
   await act(async () => {
-    root.render(
-      createElement(
-        AuthProvider,
-        null,
-        createElement(ComplaintDetailPage, {
-          complaintId: "complaint-1",
-          onBack() {},
-        })
-      )
-    );
+    root.render(strictMode ? createElement(StrictMode, null, page) : page);
   });
   await flushReact();
 }
@@ -227,5 +269,132 @@ test("status update failures remain visible in the confirmation modal", async ()
     /Unable to update complaint status\. Please try again\./
   );
   assert.match(container.textContent, /Confirm Status Update/);
+  await unmount();
+});
+
+test("Super Admins can classify a complaint in place under Strict Mode", async () => {
+  const defaultFetch = routeFetch({ role: "SUPER_ADMIN" });
+  let classificationCall;
+  const fetchMock = async (input, options) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path.endsWith("/classification")) {
+      classificationCall = {
+        method: options.method,
+        body: JSON.parse(options.body),
+      };
+    }
+    return defaultFetch(input, options);
+  };
+  await renderComplaintPage(fetchMock, { strictMode: true });
+
+  const departmentSelect = container.querySelector(
+    'select[aria-label="Classification department"]'
+  );
+  assert.ok(departmentSelect);
+  departmentSelect.value = "department-1";
+  await act(async () => {
+    departmentSelect.dispatchEvent(
+      new dom.window.Event("change", { bubbles: true })
+    );
+  });
+  await flushReact();
+
+  const categorySelect = container.querySelector(
+    'select[aria-label="Complaint category"]'
+  );
+  assert.ok(categorySelect);
+  categorySelect.value = "category-1";
+  await act(async () => {
+    categorySelect.dispatchEvent(
+      new dom.window.Event("change", { bubbles: true })
+    );
+  });
+  await flushReact();
+
+  const saveButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Save classification")
+  );
+  assert.ok(saveButton);
+  await act(async () => saveButton.click());
+  await flushReact();
+
+  assert.deepEqual(classificationCall, {
+    method: "PATCH",
+    body: {
+      department_id: "department-1",
+      category_id: "category-1",
+    },
+  });
+  assert.match(container.textContent, /Complaint classification saved/);
+  assert.match(container.textContent, /Department for selected category: Public Works/);
+  assert.match(container.textContent, /Road damage/);
+  assert.match(container.textContent, /CMP-1/);
+  assert.ok(container.querySelector('select[aria-label="Complaint category"]'));
+  await unmount();
+});
+
+test("Department Admins see classification as read-only", async () => {
+  await renderComplaintPage(routeFetch({ role: "ADMIN" }));
+
+  assert.match(container.textContent, /Classification/);
+  assert.match(container.textContent, /Unclassified/);
+  assert.match(container.textContent, /Not classified/);
+  assert.equal(
+    container.querySelector('select[aria-label="Classification department"]'),
+    null
+  );
+  assert.equal(
+    container.querySelector('select[aria-label="Complaint category"]'),
+    null
+  );
+  assert.equal(
+    Array.from(container.querySelectorAll("button")).some((button) =>
+      button.textContent.includes("Save classification")
+    ),
+    false
+  );
+  await unmount();
+});
+
+test("classification validation errors stay on the details page", async () => {
+  await renderComplaintPage(
+    routeFetch({ role: "SUPER_ADMIN", classificationStatus: 422 })
+  );
+  assert.match(
+    container.textContent,
+    /Select an active department and category before saving/
+  );
+
+  const departmentSelect = container.querySelector(
+    'select[aria-label="Classification department"]'
+  );
+  departmentSelect.value = "department-1";
+  await act(async () => {
+    departmentSelect.dispatchEvent(
+      new dom.window.Event("change", { bubbles: true })
+    );
+  });
+  await flushReact();
+
+  const categorySelect = container.querySelector(
+    'select[aria-label="Complaint category"]'
+  );
+  categorySelect.value = "category-1";
+  await act(async () => {
+    categorySelect.dispatchEvent(
+      new dom.window.Event("change", { bubbles: true })
+    );
+  });
+  await flushReact();
+
+  const saveButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Save classification")
+  );
+  await act(async () => saveButton.click());
+  await flushReact();
+
+  assert.match(container.textContent, /Classification is invalid/);
+  assert.match(container.textContent, /CMP-1/);
+  assert.doesNotMatch(container.textContent, /Complaint classification saved/);
   await unmount();
 });

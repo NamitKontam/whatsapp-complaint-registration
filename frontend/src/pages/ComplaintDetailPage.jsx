@@ -12,10 +12,19 @@ import ComplaintAudioPlayer from "../components/ComplaintAudioPlayer";
 import ComplaintWorkerAssignmentPanel from "../components/ComplaintWorkerAssignmentPanel";
 import ComplaintStatusBadge from "../components/ComplaintStatusBadge";
 import {
+  classifyComplaint,
+  fetchAllActiveDepartments,
   fetchComplaintDetail,
   fetchComplaintStatusHistory,
+  fetchDepartmentCategories,
   updateComplaintStatus,
 } from "../services/adminApi";
+import {
+  canManageComplaintRouting,
+  canRouteComplaint,
+  getActiveDepartmentCategories,
+  getComplaintRoutingErrorMessage,
+} from "../utils/complaintRouting";
 import {
   getTimelineFallback,
   getTimelineItemLayout,
@@ -219,9 +228,333 @@ export function ComplaintRoutingInformation({ complaint }) {
   );
 }
 
+export function ComplaintClassificationSection({
+  complaint,
+  complaintId,
+  token,
+  isSuperAdmin,
+  onClassificationSaved,
+  onUnauthorized,
+}) {
+  const [departments, setDepartments] = useState([]);
+  const [departmentId, setDepartmentId] = useState(
+    complaint.department_id || ""
+  );
+  const [categories, setCategories] = useState([]);
+  const [categoryId, setCategoryId] = useState(complaint.category_id || "");
+  const [loadingDepartments, setLoadingDepartments] = useState(isSuperAdmin);
+  const [loadingCategories, setLoadingCategories] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const savingRef = useRef(false);
+  const activeViewRef = useRef(true);
+  const activeCategories = getActiveDepartmentCategories(categories);
+  const selectedDepartment = departments.find(
+    (department) => department.id === departmentId
+  );
+  const selectedCategory = activeCategories.find(
+    (category) => category.id === categoryId
+  );
+  const canEdit = isSuperAdmin && canRouteComplaint(complaint.status);
+
+  useEffect(() => {
+    activeViewRef.current = true;
+    return () => {
+      activeViewRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isSuperAdmin) return undefined;
+    let active = true;
+    setLoadingDepartments(true);
+    setError("");
+    fetchAllActiveDepartments(token)
+      .then((loadedDepartments) => {
+        if (active) setDepartments(loadedDepartments);
+      })
+      .catch((requestError) => {
+        if (!active) return;
+        if (
+          requestError.status === 401 ||
+          requestError.message === "UNAUTHORIZED"
+        ) {
+          onUnauthorized?.();
+        }
+        setError(
+          getComplaintRoutingErrorMessage(
+            requestError,
+            "Unable to load classification options."
+          )
+        );
+      })
+      .finally(() => {
+        if (active) setLoadingDepartments(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isSuperAdmin, onUnauthorized, token]);
+
+  useEffect(() => {
+    if (!isSuperAdmin || !departmentId) {
+      setCategories([]);
+      setLoadingCategories(false);
+      return undefined;
+    }
+
+    let active = true;
+    setLoadingCategories(true);
+    fetchDepartmentCategories(token, departmentId)
+      .then((response) => {
+        if (!active) return;
+        const loadedCategories = response.items || [];
+        const availableCategories =
+          getActiveDepartmentCategories(loadedCategories);
+        setCategories(loadedCategories);
+        setCategoryId((current) => {
+          if (availableCategories.some((category) => category.id === current)) {
+            return current;
+          }
+          return departmentId === complaint.department_id
+            ? complaint.category_id || ""
+            : "";
+        });
+      })
+      .catch((requestError) => {
+        if (!active) return;
+        if (
+          requestError.status === 401 ||
+          requestError.message === "UNAUTHORIZED"
+        ) {
+          onUnauthorized?.();
+        }
+        setError(
+          getComplaintRoutingErrorMessage(
+            requestError,
+            "Unable to load categories for this department."
+          )
+        );
+        setCategories([]);
+      })
+      .finally(() => {
+        if (active) setLoadingCategories(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    complaint.category_id,
+    complaint.department_id,
+    departmentId,
+    isSuperAdmin,
+    onUnauthorized,
+    token,
+  ]);
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+    if (
+      savingRef.current ||
+      !canEdit ||
+      !selectedDepartment?.is_active ||
+      !selectedCategory
+    ) {
+      setError("Select an active department and category before saving.");
+      return;
+    }
+
+    savingRef.current = true;
+    setSaving(true);
+    setError("");
+    setSuccess("");
+    try {
+      const updated = await classifyComplaint(
+        token,
+        complaint.id || complaintId,
+        departmentId,
+        categoryId
+      );
+      if (!activeViewRef.current) return;
+      onClassificationSaved({
+        department_id: updated.department_id,
+        department_name: selectedDepartment.name,
+        category_id: updated.category_id,
+        category_name: selectedCategory.name,
+      });
+      setSuccess("Complaint classification saved.");
+    } catch (requestError) {
+      if (!activeViewRef.current) return;
+      if (
+        requestError.status === 401 ||
+        requestError.message === "UNAUTHORIZED"
+      ) {
+        onUnauthorized?.();
+      }
+      setError(
+        getComplaintRoutingErrorMessage(
+          requestError,
+          "Unable to classify complaint."
+        )
+      );
+    } finally {
+      savingRef.current = false;
+      if (activeViewRef.current) setSaving(false);
+    }
+  }
+
+  return (
+    <section
+      aria-labelledby="complaint-classification-title"
+      className="rounded-xl border border-line bg-white p-5 shadow-[0_2px_8px_rgba(7,94,84,0.10)] dark:bg-[#111B21]"
+    >
+      <h3
+        id="complaint-classification-title"
+        className="text-base font-semibold text-ink"
+      >
+        Classification
+      </h3>
+      <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">
+        <div>
+          <dt className="text-muted">Department</dt>
+          <dd className="mt-1 font-medium text-ink">
+            {complaint.department_name || "Unclassified"}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-muted">Category</dt>
+          <dd className="mt-1 font-medium text-ink">
+            {complaint.category_name || "Not classified"}
+          </dd>
+        </div>
+      </dl>
+
+      {isSuperAdmin && (
+        <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+          {error && (
+            <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+              {error}
+            </p>
+          )}
+          {success && (
+            <p role="status" className="text-sm text-wa-teal-dark">
+              {success}
+            </p>
+          )}
+          {!canRouteComplaint(complaint.status) && (
+            <p className="text-sm text-muted">
+              Classification is available only for submitted or under-review complaints.
+            </p>
+          )}
+          {canEdit && !loadingDepartments && !selectedCategory && (
+            <p className="text-sm text-muted">
+              Select an active department and category before saving.
+            </p>
+          )}
+          {loadingDepartments ? (
+            <p role="status" className="text-sm text-muted">
+              Loading classification options...
+            </p>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="text-sm font-medium text-body">
+                Classification department
+                <select
+                  aria-label="Classification department"
+                  className="mt-1 w-full rounded-lg border border-line bg-white px-3 py-2.5 text-sm text-ink disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#182229]"
+                  value={departmentId}
+                  onChange={(event) => {
+                    setDepartmentId(event.target.value);
+                    setCategoryId("");
+                    setCategories([]);
+                    setError("");
+                    setSuccess("");
+                  }}
+                  disabled={!canEdit || loadingCategories || saving}
+                  required
+                >
+                  <option value="">Select department</option>
+                  {departments.map((department) => (
+                    <option key={department.id} value={department.id}>
+                      {department.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-sm font-medium text-body">
+                Complaint category
+                <select
+                  aria-label="Complaint category"
+                  className="mt-1 w-full rounded-lg border border-line bg-white px-3 py-2.5 text-sm text-ink disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#182229]"
+                  value={categoryId}
+                  onChange={(event) => {
+                    setCategoryId(event.target.value);
+                    setError("");
+                    setSuccess("");
+                  }}
+                  disabled={
+                    !canEdit ||
+                    !departmentId ||
+                    loadingCategories ||
+                    activeCategories.length === 0 ||
+                    saving
+                  }
+                  required
+                >
+                  <option value="">
+                    {loadingCategories
+                      ? "Loading categories..."
+                      : "Select category"}
+                  </option>
+                  {activeCategories.map((category) => (
+                    <option key={category.id} value={category.id}>
+                      {category.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
+          {departmentId && !loadingCategories && activeCategories.length === 0 && (
+            <p className="text-sm text-muted">
+              This department has no active categories available.
+            </p>
+          )}
+          {selectedCategory && selectedDepartment && (
+            <p className="text-sm text-muted">
+              Department for selected category: {selectedDepartment.name}
+            </p>
+          )}
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={
+                !canEdit ||
+                loadingDepartments ||
+                loadingCategories ||
+                !selectedDepartment?.is_active ||
+                !selectedCategory ||
+                saving ||
+                (departmentId === complaint.department_id &&
+                  categoryId === complaint.category_id)
+              }
+              className="rounded-lg bg-wa-teal px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-wa-teal-dark disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {saving ? "Saving..." : "Save classification"}
+            </button>
+          </div>
+        </form>
+      )}
+    </section>
+  );
+}
+
 export default function ComplaintDetailPage({ complaintId, onBack }) {
   const { token, logout, admin } = useAuth();
   const isDepartmentAdmin = admin?.role === "ADMIN";
+  const isSuperAdmin = canManageComplaintRouting(admin?.role);
   const [detail, setDetail] = useState(null);
   const [detailError, setDetailError] = useState("");
   const [detailRequestVersion, setDetailRequestVersion] = useState(0);
@@ -462,6 +795,18 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
           />
         )}
       </div>
+
+      <ComplaintClassificationSection
+        key={`classification-${complaintId}`}
+        complaint={detail}
+        complaintId={complaintId}
+        token={token}
+        isSuperAdmin={isSuperAdmin}
+        onClassificationSaved={(classification) =>
+          setDetail((current) => ({ ...current, ...classification }))
+        }
+        onUnauthorized={logout}
+      />
 
       <ComplaintRoutingInformation complaint={detail} />
 
