@@ -1,10 +1,97 @@
 import base64
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from app.core.config import Settings
+from app.services import worker_self_assignment_service
+
+
+def test_supabase_settings_load_from_environment(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://project-ref.supabase.co")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "test-server-secret")
+    monkeypatch.setenv("SUPABASE_STORAGE_BUCKET", "app-media")
+
+    settings = Settings(_env_file=None)
+
+    assert str(settings.supabase_url) == "https://project-ref.supabase.co/"
+    assert isinstance(settings.supabase_secret_key, SecretStr)
+    assert settings.supabase_secret_key.get_secret_value() == "test-server-secret"
+    assert settings.supabase_storage_bucket == "app-media"
+
+
+def test_supabase_settings_may_remain_unconfigured_locally():
+    settings = Settings(_env_file=None)
+
+    assert settings.supabase_url is None
+    assert settings.supabase_secret_key is None
+    assert settings.supabase_storage_bucket is None
+
+
+def test_supabase_root_url_is_accepted():
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        supabase_url="https://project-ref.supabase.co/",
+        supabase_secret_key="test-server-secret",
+        supabase_storage_bucket="app-media",
+    )
+
+    assert str(settings.supabase_url) == "https://project-ref.supabase.co/"
+
+
+def test_supabase_url_rejects_non_root_path():
+    with pytest.raises(
+        ValidationError,
+        match="SUPABASE_URL cannot contain a path",
+    ):
+        Settings(
+            _env_file=None,
+            app_env="test",
+            supabase_url="https://project-ref.supabase.co/storage",
+            supabase_secret_key="test-server-secret",
+            supabase_storage_bucket="app-media",
+        )
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {"supabase_url": "https://project-ref.supabase.co"},
+        {"supabase_secret_key": "test-server-secret"},
+        {"supabase_storage_bucket": "app-media"},
+    ],
+)
+def test_supabase_settings_must_be_configured_together(configured):
+    with pytest.raises(
+        ValidationError,
+        match="Supabase Storage configuration is incomplete",
+    ):
+        Settings(_env_file=None, app_env="test", **configured)
+
+
+@pytest.mark.parametrize(
+    "bucket",
+    [
+        "",
+        "app media",
+        "../app-media",
+        "app/media",
+        "a" * 64,
+    ],
+)
+def test_supabase_bucket_name_validation(bucket):
+    with pytest.raises(ValidationError, match="SUPABASE_STORAGE_BUCKET"):
+        Settings(
+            _env_file=None,
+            app_env="test",
+            supabase_url="https://project-ref.supabase.co",
+            supabase_secret_key="test-server-secret",
+            supabase_storage_bucket=bucket,
+        )
 
 
 def test_complaint_draft_expiry_hours_can_be_configured(monkeypatch):
@@ -13,6 +100,203 @@ def test_complaint_draft_expiry_hours_can_be_configured(monkeypatch):
     settings = Settings(_env_file=None)
 
     assert settings.complaint_draft_expiry_hours == 36
+
+
+def test_smtp_settings_load_from_environment(monkeypatch):
+    smtp_values = {
+        "SMTP_HOST": "smtp.gmail.com",
+        "SMTP_PORT": "587",
+        "SMTP_USERNAME": "sender@example.com",
+        "SMTP_PASSWORD": "smtp-test-password",
+        "SMTP_FROM_EMAIL": "sender@example.com",
+        "SMTP_USE_TLS": "true",
+    }
+    for name, value in smtp_values.items():
+        monkeypatch.setenv(name, value)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.smtp_host == "smtp.gmail.com"
+    assert settings.smtp_port == 587
+    assert settings.smtp_username == "sender@example.com"
+    assert isinstance(settings.smtp_password, SecretStr)
+    assert settings.smtp_password.get_secret_value() == "smtp-test-password"
+    assert str(settings.smtp_from_email) == "sender@example.com"
+    assert settings.smtp_use_tls is True
+
+
+def test_smtp_settings_are_optional_when_unconfigured(monkeypatch):
+    for name in (
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_USERNAME",
+        "SMTP_PASSWORD",
+        "SMTP_FROM_EMAIL",
+        "SMTP_USE_TLS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.smtp_host is None
+    assert settings.smtp_password is None
+
+
+def test_admin_portal_entry_url_is_optional(monkeypatch):
+    monkeypatch.delenv("ADMIN_PORTAL_ENTRY_URL", raising=False)
+    assert Settings(_env_file=None).admin_portal_entry_url is None
+
+    settings = Settings(
+        _env_file=None,
+        admin_portal_entry_url=" ",
+    )
+    assert settings.admin_portal_entry_url == " "
+
+
+@pytest.mark.parametrize(
+    ("app_env", "configured_value", "expected"),
+    [
+        ("development", "http://admin.example.test", "http://admin.example.test"),
+        ("development", "https://admin.example.test/", "https://admin.example.test"),
+        ("production", "https://admin.example.test", "https://admin.example.test"),
+        ("prod", "https://admin.example.test:8443/", "https://admin.example.test:8443"),
+        ("development", "http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+        ("development", "http://[::1]:8080/", "http://[::1]:8080"),
+    ],
+)
+def test_admin_complaint_url_accepts_valid_origins(
+    monkeypatch,
+    app_env,
+    configured_value,
+    expected,
+):
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "get_settings",
+        lambda: SimpleNamespace(
+            app_env=app_env,
+            admin_portal_entry_url=configured_value,
+        ),
+    )
+
+    complaint_id = uuid4()
+    result = worker_self_assignment_service.build_admin_complaint_url(
+        complaint_id
+    )
+
+    assert result == f"{expected}/complaints/{complaint_id}"
+
+
+@pytest.mark.parametrize(
+    "configured_value",
+    [
+        None,
+        "",
+        " ",
+        "production.example.test",
+        "ftp://admin.example.test",
+        "https://user:password@admin.example.test",
+        "https://admin.example.test/admin",
+        "https://admin.example.test?tenant=1",
+        "https://admin.example.test#details",
+        "https://admin.example.test?",
+        "https://admin.example.test#",
+        "https://admin.example.test:",
+        "https://[not-ipv6]",
+        "https://admin.example.test:invalid",
+        "https://admin.example.test:0",
+        "https://admin.example.test:65536",
+        "https://exa_mple.test",
+        "https://admin..example.test",
+        "http://admin.example.test",
+    ],
+)
+def test_admin_complaint_url_returns_none_for_invalid_values(
+    monkeypatch,
+    configured_value,
+):
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "get_settings",
+        lambda: SimpleNamespace(
+            app_env="production",
+            admin_portal_entry_url=configured_value,
+        ),
+    )
+
+    assert (
+        worker_self_assignment_service.build_admin_complaint_url(uuid4())
+        is None
+    )
+
+
+def test_email_outbox_settings_have_safe_defaults(monkeypatch):
+    for name in (
+        "EMAIL_OUTBOX_BATCH_SIZE",
+        "EMAIL_OUTBOX_POLL_INTERVAL_SECONDS",
+        "EMAIL_OUTBOX_MAX_ATTEMPTS",
+        "EMAIL_OUTBOX_RETRY_BASE_SECONDS",
+        "EMAIL_OUTBOX_RETRY_MAX_SECONDS",
+        "EMAIL_OUTBOX_LEASE_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.email_outbox_batch_size == 20
+    assert settings.email_outbox_poll_interval_seconds == 5
+    assert settings.email_outbox_max_attempts == 5
+    assert settings.email_outbox_retry_base_seconds == 30
+    assert settings.email_outbox_retry_max_seconds == 3600
+    assert settings.email_outbox_lease_seconds == 120
+
+
+def test_email_outbox_retry_base_must_not_exceed_maximum():
+    with pytest.raises(
+        ValidationError,
+        match="EMAIL_OUTBOX_RETRY_BASE_SECONDS must be no greater",
+    ):
+        Settings(
+            _env_file=None,
+            email_outbox_retry_base_seconds=31,
+            email_outbox_retry_max_seconds=30,
+        )
+
+
+def test_partial_smtp_configuration_is_rejected_without_leaking_password():
+    smtp_password = "smtp-secret-that-must-not-leak"
+
+    with pytest.raises(ValidationError) as error:
+        Settings(
+            _env_file=None,
+            smtp_host="smtp.gmail.com",
+            smtp_password=SecretStr(smtp_password),
+        )
+
+    error_text = str(error.value)
+    assert "SMTP configuration is incomplete" in error_text
+    assert "SMTP_PORT" in error_text
+    assert smtp_password not in error_text
+
+
+@pytest.mark.parametrize(
+    ("smtp_port", "smtp_use_tls"),
+    [
+        (465, True),
+        (587, False),
+    ],
+)
+def test_gmail_smtp_requires_starttls_on_port_587(smtp_port, smtp_use_tls):
+    with pytest.raises(ValidationError, match="SMTP_PORT=587"):
+        Settings(
+            _env_file=None,
+            smtp_host="smtp.gmail.com",
+            smtp_port=smtp_port,
+            smtp_username="sender@example.com",
+            smtp_password=SecretStr("smtp-test-password"),
+            smtp_from_email="sender@example.com",
+            smtp_use_tls=smtp_use_tls,
+        )
 
 
 _ADMIN_JWT_SECRET = "admin-jwt-production-secret-unique-32-bytes"
@@ -181,6 +465,27 @@ def test_production_database_url_must_be_persistent_postgresql_psycopg(
 def test_production_requires_absolute_media_storage_path():
     with pytest.raises(ValidationError, match="MEDIA_STORAGE_DIR"):
         _production_settings(media_storage_dir=Path("relative-media"))
+
+
+def test_production_does_not_require_supabase_before_storage_integration():
+    settings = _production_settings(
+        supabase_url=None,
+        supabase_secret_key=None,
+        supabase_storage_bucket=None,
+    )
+
+    assert settings.supabase_url is None
+    assert settings.supabase_secret_key is None
+    assert settings.supabase_storage_bucket is None
+
+
+def test_production_requires_https_for_supabase_url():
+    with pytest.raises(ValidationError, match="SUPABASE_URL"):
+        _production_settings(
+            supabase_url="http://project-ref.supabase.co",
+            supabase_secret_key="test-server-secret",
+            supabase_storage_bucket="app-media",
+        )
 
 
 def test_production_rejects_reused_authentication_secrets():

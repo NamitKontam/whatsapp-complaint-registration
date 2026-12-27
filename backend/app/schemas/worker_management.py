@@ -4,11 +4,13 @@ from datetime import datetime
 from pydantic import (
     BaseModel,
     ConfigDict,
+    EmailStr,
     Field,
     field_validator,
     model_validator,
 )
 
+from app.core.admin_validation import normalize_admin_email
 from app.services.user_service import normalize_whatsapp_number
 
 
@@ -17,6 +19,7 @@ class WorkerCreateRequest(BaseModel):
 
     name: str = Field(min_length=1, max_length=255)
     phone_number: str = Field(min_length=1, max_length=32)
+    email: EmailStr | None = Field(default=None, max_length=255)
     department_id: uuid.UUID
     whatsapp_notification_consent: bool = False
     whatsapp_notification_consent_source: str | None = Field(
@@ -34,6 +37,14 @@ class WorkerCreateRequest(BaseModel):
     @classmethod
     def normalize_phone_number(cls, value: str) -> str:
         return normalize_whatsapp_number(value)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, value: str | None) -> str | None:
+        if not isinstance(value, str):
+            return value
+        normalized = normalize_admin_email(value)
+        return normalized or None
 
     @field_validator("whatsapp_notification_consent_source", mode="before")
     @classmethod
@@ -57,6 +68,7 @@ class WorkerUpdateRequest(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
     phone_number: str | None = Field(default=None, min_length=1, max_length=32)
+    email: EmailStr | None = Field(default=None, max_length=255)
     department_id: uuid.UUID | None = None
     whatsapp_notification_consent: bool | None = None
     whatsapp_notification_consent_source: str | None = Field(
@@ -76,6 +88,14 @@ class WorkerUpdateRequest(BaseModel):
         if value is None:
             return None
         return normalize_whatsapp_number(value)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, value: str | None) -> str | None:
+        if not isinstance(value, str):
+            return value
+        normalized = normalize_admin_email(value)
+        return normalized or None
 
     @field_validator("whatsapp_notification_consent_source", mode="before")
     @classmethod
@@ -116,6 +136,7 @@ class WorkerResponse(BaseModel):
     id: uuid.UUID
     name: str
     phone_number: str
+    email: str | None
     department_id: uuid.UUID
     is_active: bool
     whatsapp_notification_consent: bool

@@ -28,6 +28,7 @@ function initialForm(dialog) {
     return {
       name: "",
       phone_number: "",
+      email: "",
       department_id: "",
       whatsapp_notification_consent: false,
       consentConfirmed: false,
@@ -37,6 +38,7 @@ function initialForm(dialog) {
     return {
       name: dialog.worker.name,
       phone_number: dialog.worker.phone_number,
+      email: dialog.worker.email || "",
       department_id: dialog.worker.department_id,
       consentConfirmed: false,
     };
@@ -217,6 +219,25 @@ export default function WorkerManagementDialog({
                     maxLength={32}
                     required
                     autoComplete="tel"
+                  />
+                </div>
+                <div>
+                  <label className={LABEL_CLASS} htmlFor="worker-email">
+                    Email <span className="font-normal text-muted">(optional)</span>
+                  </label>
+                  <input
+                    id="worker-email"
+                    className={INPUT_CLASS}
+                    type="email"
+                    value={form.email}
+                    onChange={(event) =>
+                      setForm((current) => ({
+                        ...current,
+                        email: event.target.value,
+                      }))
+                    }
+                    maxLength={255}
+                    autoComplete="email"
                   />
                 </div>
                 {(dialog.type === "create" || isSuperAdmin) && (

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Bell, Moon, Sun } from "lucide-react";
 import Sidebar, { MobileMenuButton } from "../components/Sidebar";
 import SummaryCards from "../components/SummaryCards";
@@ -18,6 +19,7 @@ import {
   getDashboardPageTitle,
   resolveDashboardView,
 } from "../utils/dashboardNavigation";
+import { getValidAdminComplaintPath } from "../utils/adminComplaintRedirect";
 
 const EMPTY_SUMMARY = {
   total_complaints: 0,
@@ -30,6 +32,8 @@ const EMPTY_SUMMARY = {
 
 export default function DashboardPage() {
   const { token, admin, logout } = useAuth();
+  const navigate = useNavigate();
+  const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [activePage, setActivePage] = useState("dashboard");
   const [selectedComplaintId, setSelectedComplaintId] = useState(null);
@@ -79,6 +83,54 @@ export default function DashboardPage() {
   const currentView = resolveDashboardView(activePage, selectedComplaintId);
   const pageTitle = getDashboardPageTitle(currentView);
 
+  useEffect(() => {
+    const complaintPath = getValidAdminComplaintPath(location.pathname);
+    if (complaintPath) {
+      setSelectedComplaintId(complaintPath.split("/").pop());
+      setActivePage("complaints");
+    } else if (location.pathname === "/complaints") {
+      setSelectedComplaintId(null);
+      setActivePage("complaints");
+    } else if (location.pathname === "/") {
+      setSelectedComplaintId(null);
+      setActivePage("dashboard");
+    } else {
+      setSelectedComplaintId(null);
+      const section = location.pathname.slice(1);
+      if (
+        [
+          "my-account",
+          "worker-management",
+          "admin-management",
+          "admin-activity",
+          "department-management",
+        ].includes(section)
+      ) {
+        setActivePage(section);
+      } else {
+        setActivePage("dashboard");
+      }
+    }
+  }, [location.pathname]);
+
+  function navigateToAdminSection(page) {
+    setSelectedComplaintId(null);
+    setAccessDenied(false);
+    setError("");
+    setActivePage(page);
+    navigate(page === "dashboard" ? "/" : `/${page}`);
+  }
+
+  function openComplaintDetail(complaintId) {
+    setSelectedComplaintId(complaintId);
+    navigate(`/complaints/${encodeURIComponent(complaintId)}`);
+  }
+
+  function closeComplaintDetail() {
+    setSelectedComplaintId(null);
+    navigate("/complaints");
+  }
+
   const initials = admin?.name
     ? admin.name
         .split(/\s+/)
@@ -95,10 +147,7 @@ export default function DashboardPage() {
         onClose={() => setSidebarOpen(false)}
         activePage={activePage}
         onNavigate={(page) => {
-          setActivePage(page);
-          setSelectedComplaintId(null);
-          setAccessDenied(false);
-          setError("");
+          navigateToAdminSection(page);
         }}
         admin={admin}
         onLogout={logout}
@@ -149,11 +198,11 @@ export default function DashboardPage() {
           ) : currentView === "complaint-detail" ? (
             <ComplaintDetailPage
               complaintId={selectedComplaintId}
-              onBack={() => setSelectedComplaintId(null)}
+              onBack={closeComplaintDetail}
             />
           ) : currentView === "complaints" ? (
             <ComplaintsPage
-              onSelectComplaint={(id) => setSelectedComplaintId(id)}
+              onSelectComplaint={openComplaintDetail}
             />
           ) : currentView === "admin-management" ? (
             <AdminManagementPage />
@@ -190,8 +239,10 @@ export default function DashboardPage() {
                   <StatusChart summary={summary} />
                   <RecentComplaints
                     complaints={summary.recent_complaints}
-                    onSelectComplaint={(id) => setSelectedComplaintId(id)}
-                    onViewAll={() => setActivePage("complaints")}
+                    onSelectComplaint={openComplaintDetail}
+                    onViewAll={() =>
+                      navigateToAdminSection("complaints")
+                    }
                   />
                 </>
               )}

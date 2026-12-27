@@ -620,6 +620,11 @@ async def test_lifespan_starts_cleanup_only_when_retention_is_configured(
     )
     monkeypatch.setattr(
         main,
+        "run_email_outbox_worker",
+        lambda: fake_worker("email"),
+    )
+    monkeypatch.setattr(
+        main,
         "run_inbound_inbox_payload_cleanup_worker",
         lambda: fake_worker("inbox-payload-cleanup"),
     )

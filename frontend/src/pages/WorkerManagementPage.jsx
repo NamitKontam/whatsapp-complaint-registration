@@ -404,6 +404,11 @@ export default function WorkerManagementPage() {
                       <p className="mt-1 break-all text-sm text-muted">
                         {worker.phone_number}
                       </p>
+                      {worker.email && (
+                        <p className="mt-1 break-all text-sm text-muted">
+                          {worker.email}
+                        </p>
+                      )}
                     </div>
                     <ActiveStatus isActive={worker.is_active} />
                   </div>
@@ -452,6 +457,9 @@ export default function WorkerManagementPage() {
                       <td className="px-4 py-4">
                         <p className="font-medium text-ink">{worker.name}</p>
                         <p className="mt-1 text-muted">{worker.phone_number}</p>
+                        {worker.email && (
+                          <p className="mt-1 break-all text-muted">{worker.email}</p>
+                        )}
                       </td>
                       <td className="px-4 py-4 text-body">
                         {departmentNames.get(worker.department_id) ||

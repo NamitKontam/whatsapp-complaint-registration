@@ -705,6 +705,48 @@ export function fetchComplaintWorkerAssignments(token, complaintId) {
   );
 }
 
+export function fetchComplaintWorkerAssignmentAttachments(
+  token,
+  complaintId,
+  assignmentId,
+  { signal } = {}
+) {
+  return apiRequest(
+    buildAdminResourceUrl([
+      "complaints",
+      complaintId,
+      "worker-assignments",
+      assignmentId,
+      "attachments",
+    ]),
+    token,
+    { signal }
+  );
+}
+
+export async function downloadComplaintWorkerAssignmentAttachment(
+  token,
+  complaintId,
+  assignmentId,
+  attachmentId,
+  { signal } = {}
+) {
+  const response = await fetchAdminApiResponse(
+    buildAdminResourceUrl([
+      "complaints",
+      complaintId,
+      "worker-assignments",
+      assignmentId,
+      "attachments",
+      attachmentId,
+      "download",
+    ]),
+    token,
+    { signal }
+  );
+  return response.blob();
+}
+
 export function assignWorkerToComplaint(token, complaintId, workerId) {
   return apiRequest(
     buildAdminResourceUrl([

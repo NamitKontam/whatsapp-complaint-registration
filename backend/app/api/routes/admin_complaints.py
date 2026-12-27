@@ -1,7 +1,8 @@
 import uuid
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_admin, require_admin_role
@@ -25,7 +26,7 @@ from app.services.admin_complaints_service import (
     assign_complaint_admin,
     classify_complaint,
     get_complaint_detail,
-    get_complaint_media_path,
+    get_complaint_media_data,
     get_complaint_status_history,
     list_complaints,
     update_complaint_status,
@@ -163,16 +164,93 @@ def read_complaint_status_history(
     )
 
 
-@router.get("/media/{message_id}")
-def read_complaint_media(
+@router.get("/media/{message_id}", response_model=None)
+async def read_complaint_media(
     message_id: uuid.UUID,
+    request: Request,
     current_admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> FileResponse | Response:
     """Securely stream a complaint attachment."""
-    file_path, mime_type = get_complaint_media_path(
+    media, mime_type = await get_complaint_media_data(
         db,
         message_id=message_id,
         access_scope=get_complaint_access_scope(db, current_admin),
     )
-    return FileResponse(path=file_path, media_type=mime_type)
+    if isinstance(media, Path):
+        return FileResponse(path=media, media_type=mime_type)
+
+    extension_by_mime_type = {
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+        "audio/aac": ".aac",
+        "audio/amr": ".amr",
+        "audio/mp4": ".m4a",
+        "audio/mpeg": ".mp3",
+        "audio/ogg": ".ogg",
+    }
+    extension = extension_by_mime_type.get(mime_type or "", "")
+    filename = f"complaint-{message_id}{extension}"
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'inline; filename="{filename}"',
+    }
+
+    range_header = request.headers.get("range")
+    if range_header:
+        range_value = range_header.strip()
+        if not range_value.startswith("bytes="):
+            raise HTTPException(
+                status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                headers={"Content-Range": f"bytes */{len(media)}"},
+            )
+        requested_range = range_value[6:]
+        if "," in requested_range:
+            raise HTTPException(
+                status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                headers={"Content-Range": f"bytes */{len(media)}"},
+            )
+
+        total = len(media)
+        try:
+            start_text, end_text = requested_range.split("-", 1)
+            if start_text:
+                start = int(start_text)
+                end = int(end_text) if end_text else total - 1
+            else:
+                if not end_text:
+                    raise ValueError
+                suffix_length = int(end_text)
+                if suffix_length <= 0:
+                    raise ValueError
+                start = max(total - suffix_length, 0)
+                end = total - 1
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                headers={"Content-Range": f"bytes */{len(media)}"},
+            ) from None
+
+        if start < 0 or end < start or start >= total:
+            raise HTTPException(
+                status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                headers={"Content-Range": f"bytes */{total}"},
+            )
+        end = min(end, total - 1)
+        range_headers = {
+            **headers,
+            "Content-Range": f"bytes {start}-{end}/{total}",
+        }
+        return Response(
+            content=media[start:end + 1],
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type=mime_type,
+            headers=range_headers,
+        )
+
+    return Response(
+        content=media,
+        media_type=mime_type,
+        headers=headers,
+    )

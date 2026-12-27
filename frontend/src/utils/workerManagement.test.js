@@ -19,6 +19,7 @@ test("Worker creation keeps consent opt-in unless explicitly checked", () => {
   assert.deepEqual(payload, {
     name: "Alex Worker",
     phone_number: "+12025550123",
+    email: null,
     department_id: "department-1",
     whatsapp_notification_consent: false,
   });
@@ -31,32 +32,60 @@ test("Worker creation keeps consent opt-in unless explicitly checked", () => {
     }).whatsapp_notification_consent,
     true
   );
+  assert.equal(
+    buildWorkerCreatePayload({
+      name: "Alex",
+      phone_number: "+12025550123",
+      email: "  Alex@Example.COM ",
+      department_id: "department-1",
+    }).email,
+    "alex@example.com"
+  );
 });
 
 test("Worker edits send only supported changed fields", () => {
   const worker = {
     name: "Alex",
     phone_number: "+12025550123",
+    email: "alex@example.com",
     department_id: "department-1",
     whatsapp_notification_consent: true,
   };
   const values = {
     name: "Alex",
     phone_number: "+12025550124",
+    email: "  New.Address@Example.COM ",
     department_id: "department-2",
     whatsapp_notification_consent: false,
   };
 
   assert.deepEqual(
     buildWorkerUpdatePayload(values, worker, false),
-    { phone_number: "+12025550124" }
+    {
+      phone_number: "+12025550124",
+      email: "new.address@example.com",
+    }
   );
   assert.deepEqual(
     buildWorkerUpdatePayload(values, worker, true),
     {
       phone_number: "+12025550124",
+      email: "new.address@example.com",
       department_id: "department-2",
     }
+  );
+  assert.deepEqual(
+    buildWorkerUpdatePayload(
+      {
+        name: "Alex",
+        phone_number: "+12025550123",
+        email: "   ",
+        department_id: "department-1",
+      },
+      worker,
+      false
+    ),
+    { email: null }
   );
 });
 

@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -312,6 +312,111 @@ def test_department_admin_worker_lifecycle(worker_management_client, db_session)
     )
     assert activated.status_code == 200
     assert activated.json()["is_active"] is True
+
+
+def test_worker_email_create_update_clear_and_response(
+    worker_management_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
+    department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
+    headers = _auth_headers(admin)
+
+    created = worker_management_client.post(
+        "/api/admin/workers",
+        json={
+            **_worker_payload(department),
+            "email": "  Alex.Worker@Example.COM  ",
+        },
+        headers=headers,
+    )
+
+    assert created.status_code == 201
+    assert created.json()["email"] == "alex.worker@example.com"
+    worker_id = created.json()["id"]
+
+    listed = worker_management_client.get(
+        "/api/admin/workers",
+        headers=headers,
+    )
+    detail = worker_management_client.get(
+        f"/api/admin/workers/{worker_id}",
+        headers=headers,
+    )
+    assert listed.status_code == detail.status_code == 200
+    assert listed.json()["items"][0]["email"] == "alex.worker@example.com"
+    assert detail.json()["email"] == "alex.worker@example.com"
+
+    updated = worker_management_client.patch(
+        f"/api/admin/workers/{worker_id}",
+        json={"email": "  NEW.Address@Example.COM "},
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["email"] == "new.address@example.com"
+
+    cleared_null = worker_management_client.patch(
+        f"/api/admin/workers/{worker_id}",
+        json={"email": None},
+        headers=headers,
+    )
+    assert cleared_null.status_code == 200
+    assert cleared_null.json()["email"] is None
+
+    restored = worker_management_client.patch(
+        f"/api/admin/workers/{worker_id}",
+        json={"email": "restore@example.com"},
+        headers=headers,
+    )
+    assert restored.status_code == 200
+    assert restored.json()["email"] == "restore@example.com"
+
+    cleared_empty = worker_management_client.patch(
+        f"/api/admin/workers/{worker_id}",
+        json={"email": "   "},
+        headers=headers,
+    )
+    assert cleared_empty.status_code == 200
+    assert cleared_empty.json()["email"] is None
+
+    worker = db_session.get(Worker, UUID(worker_id))
+    assert worker.email is None
+
+    invalid_update = worker_management_client.patch(
+        f"/api/admin/workers/{worker_id}",
+        json={"email": "invalid-update-email"},
+        headers=headers,
+    )
+    assert invalid_update.status_code == 422
+
+
+def test_worker_create_without_email_and_reject_invalid_email(
+    worker_management_client,
+    db_session,
+):
+    admin = _create_admin(db_session, role=AdminRole.ADMIN)
+    department = _create_department(db_session)
+    _add_membership(db_session, admin, department)
+    headers = _auth_headers(admin)
+
+    created = worker_management_client.post(
+        "/api/admin/workers",
+        json=_worker_payload(department),
+        headers=headers,
+    )
+    assert created.status_code == 201
+    assert created.json()["email"] is None
+
+    invalid = worker_management_client.post(
+        "/api/admin/workers",
+        json={
+            **_worker_payload(department),
+            "email": "not-an-email",
+        },
+        headers=headers,
+    )
+    assert invalid.status_code == 422
 
 
 def test_worker_creation_without_consent_does_not_enqueue_invitation(
@@ -1043,6 +1148,12 @@ def test_worker_list_pagination_filters_and_search(
             "name": "W" * 256,
             "phone_number": "+12025550100",
             "department_id": str(uuid4()),
+        },
+        {
+            "name": "Worker",
+            "phone_number": "+12025550100",
+            "department_id": str(uuid4()),
+            "email": "not-an-email",
         },
     ],
 )

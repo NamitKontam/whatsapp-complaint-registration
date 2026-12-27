@@ -46,6 +46,7 @@ from app.services.admin_complaints_service import (
 from app.services.complaint_access_service import (
     get_complaint_access_scope,
 )
+from app.services.supabase_storage_service import SupabaseDownloadResult
 
 
 @pytest.fixture
@@ -620,6 +621,43 @@ def test_complaint_detail_api_serializes_existing_and_interactive_message_fields
     assert unsupported_message["text_content"] is None
 
 
+def test_complaint_media_endpoint_retrieves_supabase_media(
+    admin_media_client,
+    db_session,
+    monkeypatch,
+):
+    client, _ = admin_media_client
+    admin = _create_media_admin(db_session)
+    message = _create_media_message(
+        db_session,
+        storage_key="whatsapp/complaint-id/generated.jpg",
+        mime_type="image/jpeg",
+    )
+
+    class MockStorage:
+        async def download(self, storage_key):
+            assert storage_key == "whatsapp/complaint-id/generated.jpg"
+            return SupabaseDownloadResult(
+                content=b"supabase-image",
+                size_bytes=15,
+            )
+
+    monkeypatch.setattr(
+        admin_complaints_service,
+        "get_supabase_storage_service",
+        lambda: MockStorage(),
+    )
+
+    response = client.get(
+        f"/api/admin/complaints/media/{message.id}",
+        headers=_media_auth_headers(admin),
+    )
+
+    assert response.status_code == 200
+    assert response.content == b"supabase-image"
+    assert response.headers["content-type"] == "image/jpeg"
+
+
 def test_complaint_media_endpoint_requires_admin_authentication(
     admin_media_client,
     db_session,
@@ -1113,6 +1151,51 @@ def test_authenticated_admin_can_retrieve_media_bytes_with_stored_mime_type(
     assert response.status_code == 200
     assert response.content == content
     assert response.headers["content-type"] == mime_type
+
+
+def test_supabase_complaint_media_endpoint_supports_byte_range_requests(
+    admin_media_client,
+    db_session,
+    monkeypatch,
+):
+    client, _ = admin_media_client
+    admin = _create_media_admin(db_session)
+    content = b"0123456789"
+    message = _create_media_message(
+        db_session,
+        storage_key="whatsapp/complaint-id/range.ogg",
+        mime_type="audio/ogg",
+    )
+
+    class MockStorage:
+        async def download(self, storage_key):
+            assert storage_key == "whatsapp/complaint-id/range.ogg"
+            return SupabaseDownloadResult(
+                content=content,
+                size_bytes=len(content),
+            )
+
+    monkeypatch.setattr(
+        admin_complaints_service,
+        "get_supabase_storage_service",
+        lambda: MockStorage(),
+    )
+
+    response = client.get(
+        f"/api/admin/complaints/media/{message.id}",
+        headers={
+            **_media_auth_headers(admin),
+            "Range": "bytes=2-5",
+        },
+    )
+
+    assert response.status_code == 206
+    assert response.content == content[2:6]
+    assert response.headers["content-type"] == "audio/ogg"
+    assert response.headers["content-range"] == "bytes 2-5/10"
+    assert response.headers["accept-ranges"] == "bytes"
+    assert "range.ogg" not in response.headers["content-disposition"]
+    assert f"complaint-{message.id}.ogg" in response.headers["content-disposition"]
 
 
 def test_complaint_media_endpoint_supports_byte_range_requests(

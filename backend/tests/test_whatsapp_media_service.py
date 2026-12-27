@@ -1,15 +1,32 @@
 import asyncio
 import hashlib
-from pathlib import Path
+import uuid
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from app.services import whatsapp_media_service as media_service
+from app.services.supabase_storage_service import (
+    SupabaseStorageHTTPError,
+)
 
 RealAsyncClient = httpx.AsyncClient
 MEDIA_URL = "https://lookaside.fbsbx.com/whatsapp_business/attachments/media123"
+
+
+class MockSupabaseStorage:
+    def __init__(self):
+        self.uploads = []
+        self.upload_error = None
+
+    async def upload(self, storage_key, content, *, content_type):
+        self.uploads.append((storage_key, content, content_type))
+        if self.upload_error is not None:
+            raise self.upload_error
+
+    async def delete(self, storage_key):
+        return None
 
 
 def make_settings(tmp_path, **overrides):
@@ -37,7 +54,13 @@ def install_transport(monkeypatch, handler):
         "AsyncClient",
         MockAsyncClient,
     )
-    return timeout_values
+    storage = MockSupabaseStorage()
+    monkeypatch.setattr(
+        media_service,
+        "get_supabase_storage_service",
+        lambda: storage,
+    )
+    return timeout_values, storage
 
 
 def metadata(
@@ -79,27 +102,70 @@ def test_downloads_media_with_auth_and_stores_atomically(
             request=request,
         )
 
-    timeout_values = install_transport(monkeypatch, handler)
+    _, storage = install_transport(monkeypatch, handler)
     settings = make_settings(tmp_path)
 
     result = asyncio.run(media_service.download_whatsapp_media("media123", settings))
 
-    stored_path = tmp_path / result.storage_key
     assert result.media_id == "media123"
     assert result.mime_type == "image/jpeg"
     assert result.size_bytes == len(content)
     assert result.sha256 == hashlib.sha256(content).hexdigest()
-    assert stored_path.is_file()
-    assert stored_path.read_bytes() == content
-    assert Path(result.storage_key).name == result.storage_key
-    assert not Path(result.storage_key).is_absolute()
-    assert list(tmp_path.iterdir()) == [stored_path]
+    assert result.content == content
+    assert result.storage_key.startswith("whatsapp/unassigned/")
+    assert len(storage.uploads) == 1
+    assert storage.uploads[0][0] == result.storage_key
+    assert storage.uploads[0][1] == content
+    assert storage.uploads[0][2] == "image/jpeg"
     assert len(calls) == 2
     assert calls[0].url == ("https://graph.facebook.com/v23.0/media123")
     assert all(
         call.headers["Authorization"] == "Bearer test-access-token" for call in calls
     )
-    assert timeout_values == [media_service.HTTP_TIMEOUT_SECONDS]
+
+
+def test_upload_uses_complaint_scoped_generated_object_key(
+    monkeypatch,
+    tmp_path,
+):
+    content = b"real complaint image"
+    complaint_id = uuid.uuid4()
+
+    async def handler(request):
+        if request.url.host == "graph.facebook.com":
+            lookup_data = metadata(content)
+            lookup_data["file_size"] = str(len(content))
+            return httpx.Response(200, json=lookup_data, request=request)
+        return httpx.Response(
+            200,
+            content=content,
+            headers={"content-type": "image/jpeg"},
+            request=request,
+        )
+
+    install_transport(monkeypatch, handler)
+    storage = MockSupabaseStorage()
+    monkeypatch.setattr(
+        media_service,
+        "get_supabase_storage_service",
+        lambda: storage,
+    )
+
+    result = asyncio.run(
+        media_service.download_whatsapp_media(
+            "media123",
+            make_settings(tmp_path),
+            complaint_id=complaint_id,
+        )
+    )
+
+    assert len(storage.uploads) == 1
+    uploaded_key, uploaded_bytes, uploaded_content_type = storage.uploads[0]
+    assert uploaded_key == result.storage_key
+    assert uploaded_key.startswith(f"whatsapp/{complaint_id}/")
+    assert uploaded_key.endswith(".jpg")
+    assert uploaded_bytes == content
+    assert uploaded_content_type == "image/jpeg"
 
 
 def test_media_lookup_http_failure_leaves_no_files(monkeypatch, tmp_path):
@@ -174,31 +240,34 @@ def test_media_download_http_failure_leaves_no_files(monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_storage_directory_error_is_reported(monkeypatch, tmp_path):
-    storage_path = tmp_path / "not-a-directory"
-    storage_path.write_text("occupied")
-
+def test_supabase_upload_error_is_reported(monkeypatch, tmp_path):
     async def handler(request):
+        if request.url.host == "graph.facebook.com":
+            return httpx.Response(
+                200,
+                json=metadata(b"image"),
+                request=request,
+            )
         return httpx.Response(
             200,
-            json=metadata(b"image"),
+            content=b"image",
+            headers={"content-type": "image/jpeg"},
             request=request,
         )
 
-    install_transport(monkeypatch, handler)
+    _, storage = install_transport(monkeypatch, handler)
+    storage.upload_error = SupabaseStorageHTTPError(503)
 
     with pytest.raises(
         media_service.WhatsAppMediaDownloadError,
-        match="Could not store WhatsApp media locally",
+        match="Could not persist WhatsApp media",
     ):
         asyncio.run(
             media_service.download_whatsapp_media(
                 "media123",
-                make_settings(storage_path),
+                make_settings(tmp_path),
             )
         )
-
-    assert storage_path.read_text() == "occupied"
 
 
 @pytest.mark.parametrize(
@@ -390,7 +459,7 @@ def test_downloads_supported_ogg_opus_audio(monkeypatch, tmp_path):
             request=request,
         )
 
-    install_transport(monkeypatch, handler)
+    _, storage = install_transport(monkeypatch, handler)
     result = asyncio.run(
         media_service.download_whatsapp_media(
             "media123",
@@ -399,8 +468,9 @@ def test_downloads_supported_ogg_opus_audio(monkeypatch, tmp_path):
     )
 
     assert result.mime_type == "audio/ogg"
-    assert (tmp_path / result.storage_key).suffix == ".ogg"
-    assert (tmp_path / result.storage_key).read_bytes() == content
+    assert result.storage_key.endswith(".ogg")
+    assert result.content == content
+    assert storage.uploads[0][2] == "audio/ogg"
 
 
 def test_upload_guidance_uses_configured_settings(tmp_path):

@@ -7,7 +7,14 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    AnyHttpUrl,
+    EmailStr,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -112,6 +119,7 @@ class Settings(BaseSettings):
         pattern=r"^[a-z]{2,3}(_[A-Z0-9]{2,4})?$",
     )
     worker_portal_entry_url: AnyHttpUrl | None = None
+    admin_portal_entry_url: str | None = None
     worker_otp_rate_limit_window_seconds: int = Field(
         default=900,
         gt=0,
@@ -145,6 +153,46 @@ class Settings(BaseSettings):
     test_database_url: str | None = None
     test_migration_database_url: str | None = None
 
+    # SMTP email configuration
+    smtp_host: str | None = None
+    smtp_port: int | None = Field(default=None, gt=0, le=65535)
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_from_email: EmailStr | None = None
+    smtp_use_tls: bool | None = None
+
+    # Email outbox configuration
+    email_outbox_batch_size: int = Field(
+        default=20,
+        gt=0,
+        le=500,
+    )
+    email_outbox_poll_interval_seconds: int = Field(
+        default=5,
+        gt=0,
+        le=3600,
+    )
+    email_outbox_max_attempts: int = Field(
+        default=5,
+        gt=0,
+        le=100,
+    )
+    email_outbox_retry_base_seconds: int = Field(
+        default=30,
+        gt=0,
+        le=86400,
+    )
+    email_outbox_retry_max_seconds: int = Field(
+        default=3600,
+        gt=0,
+        le=86400,
+    )
+    email_outbox_lease_seconds: int = Field(
+        default=120,
+        gt=0,
+        le=86400,
+    )
+
     # WhatsApp Cloud API configuration
     whatsapp_access_token: str | None = None
     whatsapp_phone_number_id: str | None = None
@@ -162,6 +210,9 @@ class Settings(BaseSettings):
         default=5_000_000,
         gt=0,
     )
+    supabase_url: AnyHttpUrl | None = None
+    supabase_secret_key: SecretStr | None = None
+    supabase_storage_bucket: str | None = None
 
     complaint_draft_expiry_hours: int = Field(
         default=24,
@@ -400,8 +451,124 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("supabase_url")
+    @classmethod
+    def validate_supabase_url(cls, value: AnyHttpUrl | None):
+        if value is None:
+            return None
+        if value.username is not None or value.password is not None:
+            raise ValueError(
+                "SUPABASE_URL cannot contain credentials"
+            )
+        if value.path not in ("", "/"):
+            raise ValueError(
+                "SUPABASE_URL cannot contain a path"
+            )
+        if value.query or value.fragment:
+            raise ValueError(
+                "SUPABASE_URL cannot contain a query or fragment"
+            )
+        return value
+
+    @field_validator("supabase_storage_bucket")
+    @classmethod
+    def validate_supabase_storage_bucket(cls, value: str | None):
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("SUPABASE_STORAGE_BUCKET must not be empty")
+        if (
+            re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}",
+                normalized,
+            )
+            is None
+        ):
+            raise ValueError("SUPABASE_STORAGE_BUCKET has an invalid name")
+        return normalized
+
     @model_validator(mode="after")
     def validate_worker_otp_settings(self):
+        supabase_values = (
+            ("SUPABASE_URL", self.supabase_url),
+            ("SUPABASE_SECRET_KEY", self.supabase_secret_key),
+            ("SUPABASE_STORAGE_BUCKET", self.supabase_storage_bucket),
+        )
+        configured_supabase_values = [
+            name
+            for name, value in supabase_values
+            if value is not None
+            and (
+                not isinstance(value, SecretStr)
+                or bool(value.get_secret_value().strip())
+            )
+        ]
+        if configured_supabase_values:
+            missing_supabase_values = [
+                name
+                for name, value in supabase_values
+                if value is None
+                or (
+                    isinstance(value, SecretStr)
+                    and not value.get_secret_value().strip()
+                )
+            ]
+            if missing_supabase_values:
+                raise ValueError(
+                    "Supabase Storage configuration is incomplete; configure: "
+                    + ", ".join(missing_supabase_values)
+                )
+
+        if self.email_outbox_retry_base_seconds > self.email_outbox_retry_max_seconds:
+            raise ValueError(
+                "EMAIL_OUTBOX_RETRY_BASE_SECONDS must be no greater than "
+                "EMAIL_OUTBOX_RETRY_MAX_SECONDS"
+            )
+
+        smtp_password = self.smtp_password
+        smtp_values = (
+            self.smtp_host,
+            self.smtp_port,
+            self.smtp_username,
+            smtp_password,
+            self.smtp_from_email,
+            self.smtp_use_tls,
+        )
+        if any(value is not None for value in smtp_values):
+            missing_smtp_settings = [
+                name
+                for name, value in (
+                    ("SMTP_HOST", self.smtp_host),
+                    ("SMTP_PORT", self.smtp_port),
+                    ("SMTP_USERNAME", self.smtp_username),
+                    ("SMTP_PASSWORD", smtp_password),
+                    ("SMTP_FROM_EMAIL", self.smtp_from_email),
+                    ("SMTP_USE_TLS", self.smtp_use_tls),
+                )
+                if value is None
+                or (
+                    isinstance(value, str)
+                    and not value.strip()
+                )
+                or (
+                    isinstance(value, SecretStr)
+                    and not value.get_secret_value().strip()
+                )
+            ]
+            if missing_smtp_settings:
+                raise ValueError(
+                    "SMTP configuration is incomplete; configure: "
+                    + ", ".join(missing_smtp_settings)
+                )
+            if (
+                self.smtp_host.casefold() == "smtp.gmail.com"
+                and (self.smtp_port != 587 or self.smtp_use_tls is not True)
+            ):
+                raise ValueError(
+                    "Gmail SMTP requires SMTP_PORT=587 and SMTP_USE_TLS=true"
+                )
+
         admin_rate_limit_secret = self.admin_login_rate_limit_secret.get_secret_value()
         if len(admin_rate_limit_secret.encode("utf-8")) < 32:
             raise ValueError(
@@ -602,6 +769,9 @@ class Settings(BaseSettings):
                 "Production configuration is missing required settings: "
                 + ", ".join(missing)
             )
+
+        if self.supabase_url is not None and self.supabase_url.scheme != "https":
+            raise ValueError("SUPABASE_URL must use HTTPS in production")
 
         if self.worker_otp_delivery_mode != "whatsapp_text":
             raise ValueError(

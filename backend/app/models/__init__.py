@@ -16,6 +16,7 @@ from app.models.complaint_status_history import ComplaintStatusHistory
 from app.models.department import Department
 from app.models.department_category import DepartmentCategory
 from app.models.department_membership import DepartmentMembership
+from app.models.email_outbox_message import EmailOutboxMessage, EmailOutboxStatus
 from app.models.inbound_whatsapp_event import InboundWhatsAppEvent
 from app.models.outbound_whatsapp_message import OutboundWhatsAppMessage
 from app.models.pending_whatsapp_status import PendingWhatsAppStatus
@@ -26,6 +27,9 @@ from app.models.worker import Worker
 from app.models.worker_assignment import (
     WorkerAssignment,
     WorkerAssignmentStatus,
+)
+from app.models.worker_assignment_attachment import (
+    WorkerAssignmentAttachment,
 )
 from app.models.worker_invitation import WorkerInvitation
 from app.models.worker_login_request import (
@@ -55,6 +59,8 @@ __all__ = [
     "Department",
     "DepartmentCategory",
     "DepartmentMembership",
+    "EmailOutboxMessage",
+    "EmailOutboxStatus",
     "InboundWhatsAppEvent",
     "OutboundWhatsAppMessage",
     "PendingWhatsAppStatus",
@@ -63,6 +69,7 @@ __all__ = [
     "User",
     "Worker",
     "WorkerAssignment",
+    "WorkerAssignmentAttachment",
     "WorkerAssignmentStatus",
     "WorkerInvitation",
     "WorkerLoginRequest",

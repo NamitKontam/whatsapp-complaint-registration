@@ -19,6 +19,7 @@ let dom;
 let container;
 let root;
 let originalFetch;
+let originalFormData;
 let originalNavigator;
 let originalActEnvironment;
 let workerAuth;
@@ -129,6 +130,17 @@ async function setInputValue(element, value) {
   });
 }
 
+async function setFileInputFiles(element, files) {
+  Object.defineProperty(element, "files", {
+    configurable: true,
+    value: files,
+  });
+  await act(async () => {
+    element.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    await Promise.resolve();
+  });
+}
+
 function createRoutedHarness(initialPath, routes) {
   return createElement(
     MemoryRouter,
@@ -194,6 +206,7 @@ function createDetailHarness() {
 
 before(async () => {
   originalFetch = globalThis.fetch;
+  originalFormData = globalThis.FormData;
   originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   originalActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
   dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -203,6 +216,7 @@ before(async () => {
   globalThis.document = dom.window.document;
   globalThis.HTMLElement = dom.window.HTMLElement;
   globalThis.Event = dom.window.Event;
+  globalThis.FormData = dom.window.FormData;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   Object.defineProperty(globalThis, "navigator", {
     configurable: true,
@@ -237,6 +251,8 @@ after(async () => {
   if (server) await server.close();
   dom?.window.close();
   globalThis.fetch = originalFetch;
+  if (originalFormData === undefined) delete globalThis.FormData;
+  else globalThis.FormData = originalFormData;
   delete globalThis.window;
   delete globalThis.document;
   delete globalThis.HTMLElement;
@@ -1597,6 +1613,221 @@ test("issue reporting trims a valid reason and rejects whitespace-only input", a
   assert.equal(calls[0].path, "/api/worker/assignments/assignment-1/report-issue");
   assert.equal(calls[0].body.description, "Access is blocked.");
   assert.match(container.textContent, /Issue Reported/);
+  await unmount();
+});
+
+test("Worker uploads one attachment through the authenticated multipart API", async () => {
+  dom.window.sessionStorage.clear();
+  dom.window.sessionStorage.setItem(
+    "worker_access_token",
+    "worker-session-token"
+  );
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    const method = options.method || "GET";
+    calls.push({ path: url.pathname, method, options });
+    if (url.pathname === "/api/worker/me") return jsonResponse(profile);
+    if (method === "GET") {
+      return jsonResponse(assignment({ status: "ACCEPTED" }));
+    }
+    return jsonResponse({
+      id: "attachment-1",
+      assignment_id: "assignment-1",
+      original_filename: "site-photo.png",
+      mime_type: "image/png",
+      file_size_bytes: 4096,
+      uploader_worker_id: profile.id,
+      created_at: "2026-01-05T03:04:05Z",
+    });
+  };
+
+  await render(createDetailHarness());
+  await flushReact();
+  const fileInput = container.querySelector('input[type="file"]');
+  const file = new dom.window.File(
+    [new Uint8Array(4096)],
+    "site-photo.png",
+    { type: "image/png" }
+  );
+  await setFileInputFiles(fileInput, [file]);
+
+  assert.match(container.textContent, /site-photo\.png/);
+  assert.match(container.textContent, /4\.0 KB/);
+
+  const uploadButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Upload attachment")
+  );
+  await act(async () => uploadButton.click());
+  await flushReact();
+
+  const uploadCall = calls.find(
+    (call) =>
+      call.path === "/api/worker/assignments/assignment-1/attachments"
+  );
+  assert.ok(uploadCall);
+  assert.equal(uploadCall.method, "POST");
+  assert.equal(uploadCall.options.credentials, "include");
+  assert.equal(
+    uploadCall.options.headers.Authorization,
+    "Bearer worker-session-token"
+  );
+  assert.equal(uploadCall.options.headers["Content-Type"], undefined);
+  assert.ok(uploadCall.options.body instanceof dom.window.FormData);
+  assert.equal(uploadCall.options.body.get("file").name, "site-photo.png");
+  assert.match(container.textContent, /site-photo\.png uploaded successfully/);
+  assert.doesNotMatch(container.textContent, /storage_key|bucket|supabase/i);
+  assert.equal(fileInput.value, "");
+  assert.doesNotMatch(container.textContent, /4\.0 KB/);
+  await unmount();
+});
+
+test("attachment picker validates type and size and supports removing a file", async () => {
+  dom.window.sessionStorage.clear();
+  globalThis.fetch = async () =>
+    jsonResponse(assignment({ status: "IN_PROGRESS" }));
+
+  await render(createDetailHarness());
+  await flushReact();
+  const fileInput = container.querySelector('input[type="file"]');
+
+  await setFileInputFiles(fileInput, [
+    new dom.window.File(["plain text"], "notes.txt", {
+      type: "text/plain",
+    }),
+  ]);
+  assert.match(container.textContent, /Choose a PDF, JPEG, PNG, or WebP file/);
+
+  await setFileInputFiles(fileInput, [
+    new dom.window.File(
+      [new Uint8Array(10 * 1024 * 1024 + 1)],
+      "too-large.pdf",
+      { type: "application/pdf" }
+    ),
+  ]);
+  assert.match(container.textContent, /Files must be 10 MB or smaller/);
+
+  await setFileInputFiles(fileInput, [
+    new dom.window.File(["document"], "document.pdf", {
+      type: "application/pdf",
+    }),
+  ]);
+  assert.match(container.textContent, /document\.pdf/);
+  const removeButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.trim() === "Remove"
+  );
+  await act(async () => removeButton.click());
+  assert.doesNotMatch(container.textContent, /document\.pdf/);
+  assert.equal(
+    Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent.includes("Upload attachment")
+    ).disabled,
+    true
+  );
+  await unmount();
+});
+
+test("attachment picker matches supported file extensions with MIME types", async () => {
+  dom.window.sessionStorage.clear();
+  globalThis.fetch = async () =>
+    jsonResponse(assignment({ status: "ACCEPTED" }));
+
+  await render(createDetailHarness());
+  await flushReact();
+  const fileInput = container.querySelector('input[type="file"]');
+  const cases = [
+    { name: "payload.exe", type: "image/png", accepted: false },
+    { name: "photo.png", type: "application/pdf", accepted: false },
+    { name: "photo.png", type: "", accepted: true },
+    { name: "report.pdf", type: "application/pdf", accepted: true },
+    { name: "photo.jpg", type: "image/jpeg", accepted: true },
+    { name: "diagram.webp", type: "image/webp", accepted: true },
+  ];
+
+  for (const { name, type, accepted } of cases) {
+    await setFileInputFiles(fileInput, [
+      new dom.window.File(["file contents"], name, { type }),
+    ]);
+    if (accepted) {
+      assert.match(container.textContent, new RegExp(name.replace(".", "\\.")));
+      assert.doesNotMatch(
+        container.textContent,
+        /Choose a PDF, JPEG, PNG, or WebP file/
+      );
+    } else {
+      assert.match(
+        container.textContent,
+        /Choose a PDF, JPEG, PNG, or WebP file/
+      );
+      assert.doesNotMatch(container.textContent, new RegExp(name));
+    }
+  }
+
+  await unmount();
+});
+
+test("attachment upload is available only in accepted and in-progress states", async () => {
+  for (const status of [
+    "ASSIGNED",
+    "ACCEPTED",
+    "IN_PROGRESS",
+    "WORK_COMPLETED",
+  ]) {
+    dom.window.sessionStorage.clear();
+    globalThis.fetch = async () => jsonResponse(assignment({ status }));
+
+    await render(createDetailHarness());
+    await flushReact();
+    assert.match(container.textContent, /Attachments/);
+    assert.equal(
+      Boolean(container.querySelector('input[type="file"]')),
+      ["ACCEPTED", "IN_PROGRESS"].includes(status)
+    );
+    await unmount();
+  }
+});
+
+test("attachment upload shows loading, prevents duplicate submissions, and reports failure", async () => {
+  dom.window.sessionStorage.clear();
+  const uploadResponse = createDeferred();
+  let uploadCount = 0;
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    if ((options.method || "GET") === "GET") {
+      return jsonResponse(assignment({ status: "ACCEPTED" }));
+    }
+    uploadCount += 1;
+    return uploadResponse.promise;
+  };
+
+  await render(createDetailHarness());
+  await flushReact();
+  const fileInput = container.querySelector('input[type="file"]');
+  await setFileInputFiles(fileInput, [
+    new dom.window.File(["proof"], "proof.pdf", {
+      type: "application/pdf",
+    }),
+  ]);
+  const uploadButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Upload attachment")
+  );
+
+  await act(async () => {
+    uploadButton.click();
+    uploadButton.click();
+    await Promise.resolve();
+  });
+  assert.equal(uploadCount, 1);
+  assert.match(container.textContent, /Uploading\.\.\./);
+  assert.equal(uploadButton.disabled, true);
+
+  await act(async () => {
+    uploadResponse.resolve(jsonResponse({ detail: "Server error" }, 500));
+    await uploadResponse.promise;
+    await Promise.resolve();
+  });
+  await flushReact();
+  assert.match(container.textContent, /Unable to upload this attachment/);
   await unmount();
 });
 

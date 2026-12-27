@@ -217,6 +217,7 @@ def create_worker(
     worker = Worker(
         name=payload.name,
         phone_number=payload.phone_number,
+        email=payload.email,
         department_id=department.id,
         whatsapp_notification_consent=payload.whatsapp_notification_consent,
         whatsapp_notification_consent_at=consent_at,
@@ -413,7 +414,7 @@ def update_worker(
 
     if target_department is not None:
         worker.department_id = target_department.id
-    for field in ("name", "phone_number"):
+    for field in ("name", "phone_number", "email"):
         if field in values:
             setattr(worker, field, values[field])
     consent_time = datetime.now(UTC)

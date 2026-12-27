@@ -34,6 +34,8 @@ function routeFetch({
   detailStatus = 200,
   role = "ADMIN",
   classificationStatus = 200,
+  assignmentItems = [],
+  attachmentStatus = 200,
 } = {}) {
   return async (input, options = {}) => {
     const path = new URL(input, "http://localhost").pathname;
@@ -101,7 +103,16 @@ function routeFetch({
       path ===
       "/api/admin/complaints/complaint-1/worker-assignments"
     ) {
-      return jsonResponse({ items: [], total: 0 });
+      return jsonResponse({
+        items: assignmentItems,
+        total: assignmentItems.length,
+      });
+    }
+    if (/\/worker-assignments\/[^/]+\/attachments$/.test(path)) {
+      return jsonResponse(
+        attachmentStatus === 200 ? [] : { detail: "Storage unavailable" },
+        attachmentStatus
+      );
     }
     return jsonResponse({});
   };
@@ -396,5 +407,51 @@ test("classification validation errors stay on the details page", async () => {
   assert.match(container.textContent, /Classification is invalid/);
   assert.match(container.textContent, /CMP-1/);
   assert.doesNotMatch(container.textContent, /Complaint classification saved/);
+  await unmount();
+});
+
+test("Super Admins can view assignment attachments without management actions", async () => {
+  const assignment = {
+    id: "assignment-1",
+    complaint_id: "complaint-1",
+    worker_id: "worker-1",
+    worker_name: "Field Worker",
+    worker_phone_number: "+12025550123",
+    department_id: "department-1",
+    department_name: "Public Works",
+    assigned_by_admin_id: "admin-1",
+    assigned_by_admin_name: "Test Admin",
+    status: "ISSUE_REPORTED",
+    is_current: true,
+    assigned_at: "2026-12-20T10:00:00Z",
+    accepted_at: null,
+    started_at: null,
+    completed_at: null,
+    issue_reported_at: "2026-12-21T10:00:00Z",
+    issue_description: "A replacement part is needed.",
+    created_at: "2026-12-20T10:00:00Z",
+    updated_at: "2026-12-21T10:00:00Z",
+  };
+  await renderComplaintPage(
+    routeFetch({
+      role: "SUPER_ADMIN",
+      assignmentItems: [assignment],
+      attachmentStatus: 503,
+    })
+  );
+
+  assert.match(container.textContent, /Worker assignment/);
+  assert.match(container.textContent, /Assignment history/);
+  assert.match(container.textContent, /Field Worker/);
+  assert.match(container.textContent, /Attachments/);
+  assert.match(container.textContent, /temporarily unavailable/);
+  assert.doesNotMatch(container.textContent, /Active Worker in/);
+  assert.doesNotMatch(container.textContent, /Request rework/);
+  assert.equal(
+    Array.from(container.querySelectorAll("button")).some((button) =>
+      button.textContent.includes("Assign Worker")
+    ),
+    false
+  );
   await unmount();
 });

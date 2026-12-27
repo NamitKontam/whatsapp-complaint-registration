@@ -5,6 +5,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import text
 
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
 from app.models.complaint_message import ComplaintMessage, MessageType
@@ -59,6 +60,41 @@ from app.services.whatsapp_reply_service import (
     InteractiveWhatsAppReply,
     get_whatsapp_reply,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolate_complaint_processing_database(request):
+    if "db_session" in request.fixturenames:
+        db_session = request.getfixturevalue("db_session")
+        temporary_tables = (
+            "inbound_whatsapp_events",
+            "users",
+            "complaints",
+            "complaint_messages",
+            "outbound_whatsapp_messages",
+            "unsupported_whatsapp_messages",
+        )
+        try:
+            for table_name in temporary_tables:
+                db_session.execute(
+                    text(
+                        f'CREATE TEMPORARY TABLE "{table_name}" '
+                        f'(LIKE public."{table_name}" INCLUDING ALL) '
+                        "ON COMMIT PRESERVE ROWS"
+                    )
+                )
+            db_session.commit()
+            yield
+        finally:
+            db_session.rollback()
+            for table_name in reversed(temporary_tables):
+                db_session.execute(
+                    text(f'DROP TABLE IF EXISTS pg_temp."{table_name}"')
+                )
+            db_session.commit()
+        return
+
+    yield
 
 
 def process_incoming_message(**kwargs):
@@ -322,14 +358,23 @@ def test_unsupported_message_preserves_active_draft_state(
 
 
 def test_unsupported_message_without_draft_uses_unlinked_outbox(db_session):
+    message_id = "wamid.unsupported-no-draft"
     result = process_incoming_message(
         db=db_session,
-        message=create_unsupported_message("wamid.unsupported-no-draft"),
+        message=create_unsupported_message(message_id),
         now=datetime(2026, 1, 1, tzinfo=UTC),
     )
 
-    unsupported_message = db_session.query(UnsupportedWhatsAppMessage).one()
-    outbound_message = db_session.query(OutboundWhatsAppMessage).one()
+    unsupported_message = (
+        db_session.query(UnsupportedWhatsAppMessage)
+        .filter_by(whatsapp_message_id=message_id)
+        .one()
+    )
+    outbound_message = (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(unsupported_inbound_message_id=unsupported_message.id)
+        .one()
+    )
 
     assert result.complaint is None
     assert result.message is None
@@ -339,20 +384,40 @@ def test_unsupported_message_without_draft_uses_unlinked_outbox(db_session):
     assert outbound_message.inbound_message_id is None
     assert outbound_message.complaint_id is None
     assert outbound_message.unsupported_inbound_message_id == unsupported_message.id
-    assert db_session.query(Complaint).count() == 0
+    assert (
+        db_session.query(Complaint)
+        .filter(Complaint.user_id == result.user.id)
+        .count()
+        == 0
+    )
 
     duplicate_result = process_incoming_message(
         db=db_session,
-        message=create_unsupported_message("wamid.unsupported-no-draft"),
+        message=create_unsupported_message(message_id),
         now=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=1),
     )
 
     assert duplicate_result.is_duplicate is True
     assert duplicate_result.unsupported_inbound_message_id == unsupported_message.id
     assert get_whatsapp_reply(duplicate_result) is None
-    assert db_session.query(UnsupportedWhatsAppMessage).count() == 1
-    assert db_session.query(OutboundWhatsAppMessage).count() == 1
-    assert db_session.query(Complaint).count() == 0
+    assert (
+        db_session.query(UnsupportedWhatsAppMessage)
+        .filter(UnsupportedWhatsAppMessage.user_id == result.user.id)
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(OutboundWhatsAppMessage)
+        .filter_by(unsupported_inbound_message_id=unsupported_message.id)
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(Complaint)
+        .filter(Complaint.user_id == result.user.id)
+        .count()
+        == 0
+    )
 
 
 def test_new_user_receives_whatsapp_profile_name(db_session):
@@ -476,23 +541,35 @@ def test_unsupported_message_does_not_create_replacement_for_expired_draft(
     first_result.complaint.last_activity_at = base_time
     db_session.flush()
 
+    unsupported_message_id = "wamid.unsupported-expiry"
     result = process_incoming_message(
         db=db_session,
-        message=create_unsupported_message("wamid.unsupported-expiry"),
+        message=create_unsupported_message(unsupported_message_id),
         now=base_time + timedelta(hours=24),
     )
 
     assert result.complaint is None
     assert first_result.complaint.status == ComplaintStatus.ABANDONED
-    assert db_session.query(Complaint).count() == 1
-    assert db_session.query(UnsupportedWhatsAppMessage).count() == 1
+    assert (
+        db_session.query(Complaint)
+        .filter(Complaint.user_id == first_result.user.id)
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(UnsupportedWhatsAppMessage)
+        .filter_by(whatsapp_message_id=unsupported_message_id)
+        .count()
+        == 1
+    )
 
 
 def test_unsupported_duplicate_id_cannot_cross_users(db_session):
-    process_incoming_message(
+    message_id = "wamid.unsupported-cross-user"
+    first_result = process_incoming_message(
         db=db_session,
         message=create_unsupported_message(
-            "wamid.unsupported-cross-user",
+            message_id,
             "919876543210",
         ),
     )
@@ -501,13 +578,23 @@ def test_unsupported_duplicate_id_cannot_cross_users(db_session):
         process_incoming_message(
             db=db_session,
             message=create_unsupported_message(
-                "wamid.unsupported-cross-user",
+                message_id,
                 "919876543211",
             ),
         )
 
-    assert db_session.query(UnsupportedWhatsAppMessage).count() == 1
-    assert db_session.query(Complaint).count() == 0
+    assert (
+        db_session.query(UnsupportedWhatsAppMessage)
+        .filter_by(whatsapp_message_id=message_id)
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(Complaint)
+        .filter(Complaint.user_id == first_result.user.id)
+        .count()
+        == 0
+    )
 
 
 def test_image_caption_no_is_not_a_submission_command():
@@ -573,11 +660,11 @@ def test_process_media_message_persists_storage_key_and_metadata(
 ):
     downloads = []
 
-    async def download_media(media_id, *, expected_mime_type):
+    async def download_media(media_id, *, complaint_id=None, expected_mime_type):
         downloads.append((media_id, expected_mime_type))
         extension = ".jpg" if message_type == MessageKind.IMAGE else ".ogg"
         return WhatsAppMediaDownload(
-            storage_key=f"{'a' * 32}{extension}",
+            storage_key=f"whatsapp/{complaint_id}/{'a' * 32}{extension}",
             media_id=media_id,
             mime_type=media_mime_type.split(";")[0],
             size_bytes=128,
@@ -610,7 +697,8 @@ def test_process_media_message_persists_storage_key_and_metadata(
     assert result.message.whatsapp_message_id == message.whatsapp_message_id
     assert stored_message is not None
     expected_extension = ".jpg" if message_type == MessageKind.IMAGE else ".ogg"
-    assert stored_message.media_storage_key == f"{'a' * 32}{expected_extension}"
+    assert stored_message.media_storage_key.startswith("whatsapp/")
+    assert stored_message.media_storage_key.endswith(expected_extension)
     assert stored_message.media_id == message.media_id
     assert stored_message.media_mime_type == media_mime_type
     assert stored_message.caption == caption
@@ -646,7 +734,7 @@ def test_duplicate_media_webhook_does_not_download_twice(
 ):
     downloads = []
 
-    async def download_media(media_id, *, expected_mime_type):
+    async def download_media(media_id, *, complaint_id=None, expected_mime_type):
         downloads.append(media_id)
         return WhatsAppMediaDownload(
             storage_key=f"{'b' * 32}.png",
@@ -683,6 +771,113 @@ def test_duplicate_media_webhook_does_not_download_twice(
     )
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_database_failure_after_supabase_upload_cleans_up(
+    db_session,
+    monkeypatch,
+    cleanup_fails,
+):
+    cleanup_calls = []
+
+    async def download_media(media_id, *, complaint_id=None, expected_mime_type):
+        return WhatsAppMediaDownload(
+            storage_key=f"whatsapp/{complaint_id}/cleanup.jpg",
+            media_id=media_id,
+            mime_type="image/jpeg",
+            size_bytes=12,
+            sha256="b" * 64,
+        )
+
+    async def remove_media(storage_key):
+        cleanup_calls.append(storage_key)
+        if cleanup_fails:
+            raise WhatsAppMediaDownloadError("simulated cleanup failure")
+
+    monkeypatch.setattr(
+        processing_service,
+        "download_whatsapp_media",
+        download_media,
+    )
+    monkeypatch.setattr(
+        processing_service,
+        "remove_stored_whatsapp_media",
+        remove_media,
+    )
+
+    def fail_database_save(*args, **kwargs):
+        raise RuntimeError("simulated database save failure")
+
+    monkeypatch.setattr(
+        processing_service,
+        "_save_incoming_message",
+        fail_database_save,
+    )
+
+    message = create_incoming_message(
+        MessageKind.IMAGE,
+        whatsapp_message_id=f"wamid.cleanup-failure-{uuid.uuid4()}",
+        media_id="cleanup-media",
+        media_mime_type="image/jpeg",
+    )
+
+    with pytest.raises(RuntimeError, match="simulated database save failure"):
+        process_incoming_message(db=db_session, message=message)
+
+    assert len(cleanup_calls) == 1
+    assert cleanup_calls[0].startswith("whatsapp/")
+
+
+def test_successful_commit_persists_media_and_does_not_cleanup_object(
+    db_session,
+    monkeypatch,
+):
+    cleanup_calls = []
+
+    async def download_media(media_id, *, complaint_id=None, expected_mime_type):
+        return WhatsAppMediaDownload(
+            storage_key=f"whatsapp/{complaint_id}/committed.jpg",
+            media_id=media_id,
+            mime_type="image/jpeg",
+            size_bytes=12,
+            sha256="c" * 64,
+        )
+
+    async def remove_media(storage_key):
+        cleanup_calls.append(storage_key)
+
+    monkeypatch.setattr(
+        processing_service,
+        "download_whatsapp_media",
+        download_media,
+    )
+    monkeypatch.setattr(
+        processing_service,
+        "remove_stored_whatsapp_media",
+        remove_media,
+    )
+
+    message = create_incoming_message(
+        MessageKind.IMAGE,
+        whatsapp_message_id=f"wamid.committed-media-{uuid.uuid4()}",
+        media_id="committed-media",
+        media_mime_type="image/jpeg",
+    )
+
+    result = process_incoming_message(db=db_session, message=message)
+
+    assert cleanup_calls == []
+    db_session.expire_all()
+    stored_message = (
+        db_session.query(ComplaintMessage)
+        .filter_by(whatsapp_message_id=message.whatsapp_message_id)
+        .first()
+    )
+    assert stored_message is not None
+    assert stored_message.id == result.message.id
+    assert stored_message.media_storage_key.startswith("whatsapp/")
+    assert stored_message.media_storage_key.endswith("/committed.jpg")
+
+
 def test_media_download_failure_preserves_existing_draft(
     db_session,
     monkeypatch,
@@ -696,7 +891,7 @@ def test_media_download_failure_preserves_existing_draft(
         ),
     )
 
-    async def fail_download(media_id, *, expected_mime_type):
+    async def fail_download(media_id, *, complaint_id=None, expected_mime_type):
         raise WhatsAppMediaDownloadError("Mock media download failure")
 
     monkeypatch.setattr(
@@ -970,13 +1165,14 @@ def test_process_incoming_message_creates_user_and_draft(
 def test_greeting_starts_new_conversation_without_complaint_details(
     db_session,
 ):
+    message = create_incoming_message(
+        message_type=MessageKind.TEXT,
+        text_content="Hi",
+        whatsapp_message_id="wamid.greeting-new",
+    )
     result, event = process_incoming_message_with_inbox_event(
         db=db_session,
-        message=create_incoming_message(
-            message_type=MessageKind.TEXT,
-            text_content="Hi",
-            whatsapp_message_id="wamid.greeting-new",
-        ),
+        message=message,
     )
 
     assert result.event == ConversationEvent.MESSAGE_RECEIVED
@@ -985,7 +1181,12 @@ def test_greeting_starts_new_conversation_without_complaint_details(
     # A greeting must not create a complaint draft.
     assert result.complaint is None
     assert result.message is None
-    assert db_session.query(ComplaintMessage).count() == 0
+    assert (
+        db_session.query(ComplaintMessage)
+        .filter_by(whatsapp_message_id=message.whatsapp_message_id)
+        .count()
+        == 0
+    )
 
     # The user should still be created or retrieved.
     user = (
@@ -1276,7 +1477,12 @@ def test_list_selection_is_scoped_to_sender_and_preserves_unrelated_draft(
         )
         assert outbound.complaint_id is None
 
-    assert db_session.query(ComplaintMessage).count() == 1
+    assert (
+        db_session.query(ComplaintMessage)
+        .filter_by(complaint_id=selected.id)
+        .count()
+        == 1
+    )
 
 
 def test_greeting_preserves_active_draft_and_conversation_state(
@@ -1919,7 +2125,7 @@ def test_add_more_flow_still_accepts_supported_detail_types(
 
     if message_type in {MessageKind.IMAGE, MessageKind.AUDIO}:
 
-        async def download_media(media_id, *, expected_mime_type):
+        async def download_media(media_id, *, complaint_id=None, expected_mime_type):
             return WhatsAppMediaDownload(
                 storage_key=f"{'c' * 32}.media",
                 media_id=media_id,
@@ -2091,7 +2297,7 @@ def test_add_more_button_accepts_followup_details(
     message_fields,
     expected_message_type,
 ):
-    async def download_media(media_id, *, expected_mime_type):
+    async def download_media(media_id, *, complaint_id=None, expected_mime_type):
         extension = ".jpg" if expected_mime_type == "image/jpeg" else ".ogg"
         return WhatsAppMediaDownload(
             storage_key=f"{'c' * 32}{extension}",
@@ -2745,10 +2951,12 @@ def test_duplicate_greeting_webhook_delivery_sends_one_greeting(db_session):
 
 
 def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
+    import re
     from concurrent.futures import ThreadPoolExecutor
     from threading import Lock
 
-    from sqlalchemy.orm import Session
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session, with_loader_criteria
 
     phone = f"91{uuid.uuid4().int % 10_000_000_000:010d}"
     messages = [
@@ -2760,32 +2968,190 @@ def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
         )
         for idx in range(5)
     ]
+    queued_statuses = (
+        InboundEventStatus.PENDING,
+        InboundEventStatus.PROCESSING,
+        InboundEventStatus.RETRY_SCHEDULED,
+    )
+    queue_state_columns = (
+        InboundWhatsAppEvent.id,
+        InboundWhatsAppEvent.status,
+        InboundWhatsAppEvent.attempt_count,
+        InboundWhatsAppEvent.claimed_by,
+        InboundWhatsAppEvent.lease_expires_at,
+        InboundWhatsAppEvent.available_at,
+        InboundWhatsAppEvent.last_error,
+        InboundWhatsAppEvent.updated_at,
+        InboundWhatsAppEvent.processed_at,
+        InboundWhatsAppEvent.event_payload,
+    )
+
+    def queue_state(session, event_ids=None):
+        query = session.query(*queue_state_columns)
+        if event_ids is None:
+            query = query.filter(InboundWhatsAppEvent.status.in_(queued_statuses))
+        else:
+            query = query.filter(InboundWhatsAppEvent.id.in_(event_ids))
+        return {row[0]: tuple(row[1:]) for row in query.all()}
 
     with Session(test_engine) as session:
-        outstanding_event = (
-            session.query(InboundWhatsAppEvent.id)
-            .filter(
-                InboundWhatsAppEvent.status.in_(
-                    (
-                        InboundEventStatus.PENDING,
-                        InboundEventStatus.PROCESSING,
-                        InboundEventStatus.RETRY_SCHEDULED,
-                    )
-                )
-            )
-            .first()
+        assert (
+            session.query(User.id)
+            .filter_by(whatsapp_number=f"+{phone}")
+            .one_or_none()
+            is None
         )
-        assert outstanding_event is None, (
-            "The parallel greeting test requires an empty pending inbox"
-        )
+        unrelated_queue_state = queue_state(session)
 
         events = [_create_inbound_event(session, message) for message in messages]
         event_ids = [event.id for event in events]
+        assert len(event_ids) == 5
+        assert set(event_ids).isdisjoint(unrelated_queue_state)
         session.commit()
 
+    event_scope = tuple(sorted(event_ids, key=str))
+    scope_key = "complaint_processing_test_inbound_event_ids"
     results = []
     results_lock = Lock()
+    scoped_sessions = []
+    scoped_sessions_lock = Lock()
+    inbound_sql = []
+    inbound_sql_lock = Lock()
+    created_user_id = None
     original_process = whatsapp_inbox_worker.process_incoming_message
+    scoped_event_id_predicate = re.compile(
+        r'(?P<alias>"?inbound_whatsapp_events(?:_\d+)?"?)\s*\.\s*'
+        r'"?id"?\s+IN\s*\((?P<bindings>[^()]*)\)',
+        re.IGNORECASE,
+    )
+    pyformat_bind = re.compile(r"%\((?P<name>[^)]+)\)s")
+    single_event_id_predicate = re.compile(
+        r'\bWHERE\b[\s\S]*?\b(?:inbound_whatsapp_events(?:_\d+)?)\s*\.\s*'
+        r'"?id"?\s*=\s*%\((?P<name>[^)]+)\)s',
+        re.IGNORECASE,
+    )
+
+    def scope_inbound_event_statements(execute_state):
+        scoped_ids = execute_state.session.info.get(scope_key)
+        if scoped_ids is None:
+            return
+
+        statement = execute_state.statement
+        target_table = getattr(statement, "table", None)
+        if (
+            execute_state.is_update
+            and getattr(target_table, "name", None)
+            == InboundWhatsAppEvent.__tablename__
+        ):
+            execute_state.statement = statement.where(
+                InboundWhatsAppEvent.id.in_(scoped_ids)
+            )
+            return
+
+        if execute_state.is_select and any(
+            mapper.class_ is InboundWhatsAppEvent
+            for mapper in execute_state.all_mappers
+        ):
+            original_froms = tuple(
+                str(from_clause)
+                for from_clause in statement.get_final_froms()
+            )
+            scoped_statement = (
+                statement.options(
+                    with_loader_criteria(
+                        InboundWhatsAppEvent,
+                        InboundWhatsAppEvent.id.in_(scoped_ids),
+                        include_aliases=True,
+                    )
+                )
+                .where(InboundWhatsAppEvent.id.in_(scoped_ids))
+            )
+            scoped_froms = tuple(
+                str(from_clause)
+                for from_clause in scoped_statement.get_final_froms()
+            )
+            assert scoped_froms == original_froms
+            execute_state.statement = scoped_statement
+
+    def scoped_session():
+        session = Session(test_engine, info={scope_key: event_scope})
+        with scoped_sessions_lock:
+            scoped_sessions.append(session)
+        return session
+
+    def capture_inbound_sql(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        if "inbound_whatsapp_events" in statement.casefold():
+            compiled = context.compiled
+            with inbound_sql_lock:
+                inbound_sql.append(
+                    {
+                        "statement": statement,
+                        "parameters": parameters,
+                        "compiled_parameters": context.compiled_parameters,
+                        "positiontup": (
+                            None
+                            if compiled is None
+                            else compiled.positiontup
+                        ),
+                        "paramstyle": context.dialect.paramstyle,
+                    }
+                )
+
+    def predicate_event_ids(statement_record, predicate):
+        assert statement_record["paramstyle"] == "pyformat"
+        assert statement_record["positiontup"] is None
+        compiled_parameters = statement_record["compiled_parameters"]
+        assert len(compiled_parameters) == 1
+        compiled_values = compiled_parameters[0]
+        driver_parameters = statement_record["parameters"]
+        assert isinstance(driver_parameters, dict)
+
+        predicate_bindings = predicate.groupdict()
+        if "bindings" in predicate_bindings:
+            binding_names = pyformat_bind.findall(
+                predicate_bindings["bindings"]
+            )
+        else:
+            binding_names = [predicate_bindings["name"]]
+        assert binding_names
+        assert all(name in compiled_values for name in binding_names)
+        assert all(name in driver_parameters for name in binding_names)
+        assert all(
+            compiled_values[name] == driver_parameters[name]
+            for name in binding_names
+        )
+        return [
+            uuid.UUID(str(compiled_values[name]))
+            for name in binding_names
+        ]
+
+    def assert_exact_event_scope(statement_record, predicates):
+        assert predicates
+        for predicate in predicates:
+            scoped_values = predicate_event_ids(
+                statement_record,
+                predicate,
+            )
+            assert len(scoped_values) == len(event_scope)
+            assert set(scoped_values) == set(event_scope)
+
+    def single_event_id(statement_record):
+        statement = statement_record["statement"]
+        matches = list(single_event_id_predicate.finditer(statement))
+        assert len(matches) == 1, statement
+        bound_ids = predicate_event_ids(
+            statement_record,
+            matches[0],
+        )
+        assert len(bound_ids) == 1, statement
+        return bound_ids[0]
 
     async def capture_result(**kwargs):
         result = await original_process(**kwargs)
@@ -2797,24 +3163,18 @@ def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
         async def drain():
             deadline = asyncio.get_running_loop().time() + 10
             while True:
-                with Session(test_engine) as session:
+                with scoped_session() as session:
                     await process_one_inbound_event(
                         session,
                         worker_id=f"parallel-greeting-worker-{worker_index}",
                     )
 
-                with Session(test_engine) as session:
+                with scoped_session() as session:
                     pending_event = (
                         session.query(InboundWhatsAppEvent.id)
                         .filter(
                             InboundWhatsAppEvent.id.in_(event_ids),
-                            InboundWhatsAppEvent.status.in_(
-                                (
-                                    InboundEventStatus.PENDING,
-                                    InboundEventStatus.PROCESSING,
-                                    InboundEventStatus.RETRY_SCHEDULED,
-                                )
-                            ),
+                            InboundWhatsAppEvent.status.in_(queued_statuses),
                         )
                         .first()
                     )
@@ -2829,15 +3189,131 @@ def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
         asyncio.run(drain())
 
     try:
-        with (
-            patch.object(
-                whatsapp_inbox_worker,
-                "process_incoming_message",
-                capture_result,
-            ),
-            ThreadPoolExecutor(max_workers=5) as executor,
-        ):
-            list(executor.map(_drain_inbox, range(5)))
+        event.listen(Session, "do_orm_execute", scope_inbound_event_statements)
+        event.listen(test_engine, "before_cursor_execute", capture_inbound_sql)
+        try:
+            with (
+                patch.object(
+                    whatsapp_inbox_worker,
+                    "process_incoming_message",
+                    capture_result,
+                ),
+                patch.object(
+                    whatsapp_inbox_worker,
+                    "SessionLocal",
+                    scoped_session,
+                ),
+                ThreadPoolExecutor(max_workers=5) as executor,
+            ):
+                list(executor.map(_drain_inbox, range(5)))
+                result_user_ids = {result.user.id for result in results}
+                if len(result_user_ids) == 1:
+                    created_user_id = next(iter(result_user_ids))
+        finally:
+            event.remove(test_engine, "before_cursor_execute", capture_inbound_sql)
+            event.remove(Session, "do_orm_execute", scope_inbound_event_statements)
+
+        assert created_user_id is not None
+        assert scoped_sessions
+        assert all(
+            session.info.get(scope_key) == event_scope
+            for session in scoped_sessions
+        )
+
+        event_statements = [
+            statement_record
+            for statement_record in inbound_sql
+            if "inbound_whatsapp_events"
+            in statement_record["statement"].casefold()
+        ]
+        assert event_statements
+        for statement_record in event_statements:
+            statement = statement_record["statement"]
+            lowered_statement = statement.casefold()
+            if lowered_statement.lstrip().startswith("update"):
+                predicates = list(
+                    scoped_event_id_predicate.finditer(statement)
+                )
+                if predicates:
+                    assert_exact_event_scope(statement_record, predicates)
+                else:
+                    assert single_event_id(statement_record) in event_scope
+            else:
+                predicates = list(
+                    scoped_event_id_predicate.finditer(statement)
+                )
+                assert predicates, statement
+                assert_exact_event_scope(statement_record, predicates)
+
+        recovery_updates = [
+            statement_record
+            for statement_record in event_statements
+            if statement_record["statement"].casefold().lstrip().startswith(
+                "update"
+            )
+            and "attempt_count >="
+            in statement_record["statement"].casefold()
+            and "lease_expires_at <="
+            in statement_record["statement"].casefold()
+        ]
+        assert recovery_updates
+        for statement_record in recovery_updates:
+            statement = statement_record["statement"]
+            predicates = list(
+                scoped_event_id_predicate.finditer(statement)
+            )
+            assert [predicate.group("alias").strip('"') for predicate in predicates] == [
+                "inbound_whatsapp_events"
+            ], statement
+            assert_exact_event_scope(statement_record, predicates)
+
+        candidate_selects = [
+            statement_record
+            for statement_record in event_statements
+            if "for update"
+            in statement_record["statement"].casefold()
+            and "skip locked"
+            in statement_record["statement"].casefold()
+        ]
+        assert candidate_selects
+        for statement_record in candidate_selects:
+            statement = statement_record["statement"]
+            predicates = list(
+                scoped_event_id_predicate.finditer(statement)
+            )
+            aliases = [
+                predicate.group("alias").strip('"')
+                for predicate in predicates
+            ]
+            assert aliases.count("inbound_whatsapp_events") >= 1, statement
+            assert len(predicates) >= 3, statement
+            assert any(
+                table_alias != "inbound_whatsapp_events"
+                for table_alias in aliases
+            ), statement
+            assert_exact_event_scope(statement_record, predicates)
+
+        heartbeat_updates = [
+            statement_record
+            for statement_record in event_statements
+            if statement_record["statement"].casefold().lstrip().startswith(
+                "update"
+            )
+            and re.search(
+                r"\bSET\s+lease_expires_at\s*=",
+                statement_record["statement"],
+                re.IGNORECASE,
+            )
+            and "claimed_by" in statement_record["statement"].casefold()
+        ]
+        for statement_record in heartbeat_updates:
+            assert single_event_id(statement_record) in event_scope
+            predicates = list(
+                scoped_event_id_predicate.finditer(
+                    statement_record["statement"]
+                )
+            )
+            assert_exact_event_scope(statement_record, predicates)
 
         with Session(test_engine) as session:
             completed_count = (
@@ -2855,7 +3331,12 @@ def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
                 )
                 .count()
             )
+            unchanged_unrelated_queue_state = queue_state(
+                session,
+                unrelated_queue_state,
+            )
 
+        assert unchanged_unrelated_queue_state == unrelated_queue_state
         assert completed_count == len(messages)
         assert len(results) == len(messages)
         assert all(result.is_greeting for result in results)
@@ -2863,6 +3344,10 @@ def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
         assert sum(not result.greeting_suppressed for result in results) == 1
         assert outbox_count == 1
     finally:
+        if created_user_id is None:
+            result_user_ids = {result.user.id for result in results}
+            if len(result_user_ids) == 1:
+                created_user_id = next(iter(result_user_ids))
         with Session(test_engine) as cleanup_session:
             cleanup_session.query(OutboundWhatsAppMessage).filter(
                 OutboundWhatsAppMessage.inbound_event_id.in_(event_ids)
@@ -2870,11 +3355,10 @@ def test_five_parallel_greetings_send_exactly_one_greeting(test_engine):
             cleanup_session.query(InboundWhatsAppEvent).filter(
                 InboundWhatsAppEvent.id.in_(event_ids)
             ).delete(synchronize_session=False)
-            cleanup_session.query(User).filter_by(
-                whatsapp_number=phone
-            ).delete(
-                synchronize_session=False
-            )
+            if created_user_id is not None:
+                cleanup_session.query(User).filter(
+                    User.id == created_user_id
+                ).delete(synchronize_session=False)
             cleanup_session.commit()
 
 

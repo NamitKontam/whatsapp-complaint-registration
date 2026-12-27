@@ -2,12 +2,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core import jwt as admin_jwt
@@ -27,11 +27,24 @@ from app.models.complaint_category import ComplaintCategory
 from app.models.complaint_message import ComplaintMessage, MessageType
 from app.models.department import Department
 from app.models.department_category import DepartmentCategory
+from app.models.department_membership import DepartmentMembership
+from app.models.email_outbox_message import EmailOutboxMessage
 from app.models.user import User
 from app.models.worker import Worker
 from app.models.worker_assignment import (
     WorkerAssignment,
     WorkerAssignmentStatus,
+)
+from app.models.worker_assignment_attachment import (
+    WorkerAssignmentAttachment,
+)
+from app.services import (
+    worker_assignment_attachment_service,
+    worker_self_assignment_service,
+)
+from app.services.supabase_storage_service import (
+    SupabaseStorageHTTPError,
+    SupabaseUploadResult,
 )
 from app.services.worker_self_assignment_service import (
     accept_worker_assignment,
@@ -65,12 +78,19 @@ def worker_self_assignment_context(db_session, monkeypatch):
         app.dependency_overrides.update(original_overrides)
 
 
-def _create_admin(db_session):
+def _create_admin(
+    db_session,
+    *,
+    role=AdminRole.ADMIN,
+    email=None,
+    is_active=True,
+):
     admin = Admin(
         name=f"Assignment Admin {uuid4()}",
-        email=f"{uuid4()}@example.com",
+        email=email if email is not None else f"{uuid4()}@example.com",
         password_hash="worker-assignment-test-hash",
-        role=AdminRole.SUPER_ADMIN,
+        role=role,
+        is_active=is_active,
     )
     db_session.add(admin)
     db_session.flush()
@@ -85,6 +105,13 @@ def _create_case(
     is_current=True,
     worker_active=True,
     assigned_at=None,
+    assigned_admin_id=False,
+    responsible_admin=None,
+    assigned_by_admin=None,
+    responsible_admin_role=AdminRole.ADMIN,
+    responsible_admin_active=True,
+    membership_active=True,
+    responsible_admin_email=None,
 ):
     department = (
         db_session.get(Department, worker.department_id)
@@ -96,9 +123,22 @@ def _create_case(
         slug=f"worker-assignment-{uuid4()}",
     )
     user = User(whatsapp_number=f"91{uuid4().int % 10**12:012d}")
-    admin = _create_admin(db_session)
+    assigned_by_admin = assigned_by_admin or _create_admin(
+        db_session,
+        role=responsible_admin_role,
+        email=responsible_admin_email,
+        is_active=responsible_admin_active,
+    )
+    responsible_admin = responsible_admin or assigned_by_admin
     db_session.add_all([department, category, user])
     db_session.flush()
+    if assigned_admin_id:
+        db_membership = DepartmentMembership(
+            department_id=department.id,
+            admin_id=responsible_admin.id,
+            is_active=membership_active,
+        )
+        db_session.add(db_membership)
 
     mapping = DepartmentCategory(
         department_id=department.id,
@@ -120,6 +160,9 @@ def _create_case(
         complaint_number=f"CMP-WORKER-{uuid4().hex[:12]}",
         department_id=department.id,
         category_id=category.id,
+        assigned_admin_id=(
+            responsible_admin.id if assigned_admin_id else None
+        ),
         status=ComplaintStatus.SUBMITTED,
         conversation_state=ConversationState.COMPLETED,
     )
@@ -137,7 +180,7 @@ def _create_case(
         complaint_id=complaint.id,
         worker_id=worker.id,
         department_id=department.id,
-        assigned_by_admin_id=admin.id,
+        assigned_by_admin_id=assigned_by_admin.id,
         status=status,
         is_current=is_current,
         assigned_at=assigned_at,
@@ -145,7 +188,10 @@ def _create_case(
     db_session.add_all([message, assignment])
     db_session.flush()
     return SimpleNamespace(
-        admin=admin,
+        admin=responsible_admin,
+        assigned_by_admin=assigned_by_admin,
+        admin_id=responsible_admin.id,
+        assigned_by_admin_id=assigned_by_admin.id,
         assignment=assignment,
         category=category,
         department=department,
@@ -191,6 +237,20 @@ def _cleanup_case(engine, case):
         )
         db.execute(
             delete(Complaint).where(Complaint.id == case.complaint_id)
+        )
+        db.execute(
+            delete(DepartmentMembership).where(
+                DepartmentMembership.admin_id.in_(
+                    [
+                        case.admin_id,
+                        getattr(
+                            case,
+                            "assigned_by_admin_id",
+                            case.admin_id,
+                        ),
+                    ]
+                )
+            )
         )
         db.execute(delete(User).where(User.id == case.user_id))
         db.execute(
@@ -434,6 +494,733 @@ def test_worker_can_report_issue_from_allowed_states_without_changing_complaint(
     assert case.complaint.category_id == case.category.id
 
 
+def test_issue_report_enqueues_one_email_to_responsible_admin(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    context.settings.admin_portal_entry_url = "https://admin.example.test/"
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "get_settings",
+        lambda: context.settings,
+    )
+    case = _create_case(context.db, assigned_admin_id=True)
+    calls = []
+    real_enqueue = worker_self_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+
+    response = context.client.patch(
+        f"{_assignment_url(case.assignment.id)}/report-issue",
+        json={"description": "  Replacement cable required.  "},
+        headers=_worker_headers(case.worker),
+    )
+
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["recipient"] == case.admin.email
+    assert calls[0]["subject"] == (
+        f"Worker reported an issue: {case.complaint.complaint_number}"
+    )
+    assert case.complaint.complaint_number in calls[0]["body"]
+    assert "Replacement cable required." in calls[0]["body"]
+    assert "requires Admin attention" in calls[0]["body"]
+    assert (
+        f"View complaint: https://admin.example.test"
+        f"/complaints/{case.complaint.id}"
+    ) in calls[0]["body"]
+    assert case.user.whatsapp_number not in calls[0]["body"]
+    assert "North Park" not in calls[0]["body"]
+    assert "1 Example Street" not in calls[0]["body"]
+    assert calls[0]["idempotency_key"].startswith(
+        f"worker_issue_reported:{case.assignment.id}:"
+    )
+
+    rows = context.db.scalars(
+        select(EmailOutboxMessage).where(
+            EmailOutboxMessage.idempotency_key == calls[0]["idempotency_key"]
+        )
+    ).all()
+    assert len(rows) == 1
+
+
+def test_issue_report_uses_responsible_admin_not_assignment_creator(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    assigned_by_admin = _create_admin(
+        context.db,
+        email="creator@example.com",
+    )
+    responsible_admin = _create_admin(
+        context.db,
+        email="responsible@example.com",
+    )
+    case = _create_case(
+        context.db,
+        responsible_admin=responsible_admin,
+        assigned_by_admin=assigned_by_admin,
+        assigned_admin_id=True,
+    )
+    calls = []
+    real_enqueue = worker_self_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+
+    response = context.client.patch(
+        f"{_assignment_url(case.assignment.id)}/report-issue",
+        json={"description": "Equipment is blocked"},
+        headers=_worker_headers(case.worker),
+    )
+
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["recipient"] == "responsible@example.com"
+    assert calls[0]["recipient"] != "creator@example.com"
+
+
+def test_issue_report_without_responsible_admin_skips_email(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, assigned_admin_id=False)
+
+    def unexpected_enqueue(*args, **kwargs):
+        raise AssertionError("Notification must be skipped")
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        unexpected_enqueue,
+    )
+
+    response = context.client.patch(
+        f"{_assignment_url(case.assignment.id)}/report-issue",
+        json={"description": "Blocked"},
+        headers=_worker_headers(case.worker),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == WorkerAssignmentStatus.ISSUE_REPORTED.value
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_skips"),
+    [
+        ("inactive_admin", True),
+        ("super_admin", True),
+        ("inactive_membership", True),
+        ("invalid_email", True),
+        ("missing_email", True),
+        ("missing_assigned_admin", True),
+        ("inactive_department", True),
+    ],
+)
+def test_issue_report_invalid_recipient_skips_email(
+    worker_self_assignment_context,
+    monkeypatch,
+    scenario,
+    expected_skips,
+):
+    context = worker_self_assignment_context
+    kwargs = {}
+    if scenario == "inactive_admin":
+        kwargs.update(responsible_admin_active=False)
+    elif scenario == "super_admin":
+        kwargs.update(responsible_admin_role=AdminRole.SUPER_ADMIN)
+    elif scenario == "inactive_membership":
+        kwargs.update(membership_active=False)
+    elif scenario == "invalid_email":
+        kwargs.update(responsible_admin_email="not-an-email")
+    elif scenario == "missing_email":
+        kwargs.update(responsible_admin_email="")
+    elif scenario in (
+        "missing_assigned_admin",
+        "inactive_department",
+    ):
+        kwargs.update(responsible_admin_email="responsible@example.com")
+
+    case = _create_case(context.db, assigned_admin_id=True, **kwargs)
+
+    if scenario == "missing_assigned_admin":
+        original_scalar = context.db.scalar
+
+        def scalar_resolving_no_assigned_admin(statement, *args, **kwargs):
+            entity = next(
+                (
+                    description.get("entity")
+                    for description in getattr(
+                        statement,
+                        "column_descriptions",
+                        (),
+                    )
+                ),
+                None,
+            )
+            if entity is Admin:
+                return None
+            return original_scalar(statement, *args, **kwargs)
+
+        monkeypatch.setattr(
+            context.db,
+            "scalar",
+            scalar_resolving_no_assigned_admin,
+        )
+    elif scenario == "inactive_department":
+        case.department.is_active = False
+        context.db.flush()
+
+    def unexpected_enqueue(*args, **kwargs):
+        raise AssertionError("Notification must be skipped")
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        unexpected_enqueue,
+    )
+
+    response = context.client.patch(
+        f"{_assignment_url(case.assignment.id)}/report-issue",
+        json={"description": "Blocked"},
+        headers=_worker_headers(case.worker),
+    )
+
+    assert response.status_code == 200
+    assert expected_skips is True
+
+
+def test_issue_report_enqueue_failure_rolls_back_transition(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, assigned_admin_id=True)
+    context.db.commit()
+
+    def failing_enqueue(*args, **kwargs):
+        raise RuntimeError("Email outbox unavailable")
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        failing_enqueue,
+    )
+
+    with pytest.raises(RuntimeError, match="Email outbox unavailable"):
+        worker_self_assignment_service.report_worker_assignment_issue(
+            context.db,
+            worker_id=case.worker.id,
+            expected_token_version=case.worker.token_version,
+            assignment_id=case.assignment.id,
+            description="Cable is damaged",
+        )
+
+    restored = context.db.get(
+        WorkerAssignment,
+        case.assignment.id,
+    )
+    assert restored.status is WorkerAssignmentStatus.ASSIGNED
+    assert restored.issue_description is None
+    assert restored.issue_reported_at is None
+    assert context.db.scalar(
+        select(func.count(EmailOutboxMessage.id))
+    ) == 0
+
+
+def test_repeated_issue_report_returns_conflict_without_second_email(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, assigned_admin_id=True)
+    calls = []
+    real_enqueue = worker_self_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+    url = _assignment_url(case.assignment.id)
+
+    first = context.client.patch(
+        f"{url}/report-issue",
+        json={"description": "First issue"},
+        headers=_worker_headers(case.worker),
+    )
+    repeated = context.client.patch(
+        f"{url}/report-issue",
+        json={"description": "Repeated issue"},
+        headers=_worker_headers(case.worker),
+    )
+
+    assert first.status_code == 200
+    assert repeated.status_code == 409
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("event", "configured_value", "app_env"),
+    [
+        ("issue", None, "test"),
+        ("issue", " ", "test"),
+        ("issue", "http://admin.example.test", "production"),
+        ("completion", None, "test"),
+        ("completion", " ", "test"),
+        ("completion", "http://admin.example.test", "production"),
+    ],
+)
+def test_notification_without_valid_admin_url_omits_link(
+    worker_self_assignment_context,
+    monkeypatch,
+    event,
+    configured_value,
+    app_env,
+):
+    context = worker_self_assignment_context
+    context.settings.app_env = app_env
+    context.settings.admin_portal_entry_url = configured_value
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "get_settings",
+        lambda: context.settings,
+    )
+    case = _create_case(context.db, assigned_admin_id=True)
+    calls = []
+    real_enqueue = worker_self_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+    url = _assignment_url(case.assignment.id)
+    headers = _worker_headers(case.worker)
+
+    if event == "issue":
+        response = context.client.patch(
+            f"{url}/report-issue",
+            json={"description": "Blocked"},
+            headers=headers,
+        )
+    else:
+        assert context.client.patch(
+            f"{url}/accept",
+            headers=headers,
+        ).status_code == 200
+        assert context.client.patch(
+            f"{url}/start",
+            headers=headers,
+        ).status_code == 200
+        response = context.client.patch(
+            f"{url}/complete",
+            headers=headers,
+        )
+
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert "View complaint:" not in calls[0]["body"]
+
+
+def test_completion_enqueues_one_email_to_responsible_admin(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    context.settings.admin_portal_entry_url = "https://admin.example.test/"
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "get_settings",
+        lambda: context.settings,
+    )
+    case = _create_case(context.db, assigned_admin_id=True)
+    calls = []
+    real_enqueue = worker_self_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+    headers = _worker_headers(case.worker)
+    url = _assignment_url(case.assignment.id)
+
+    accepted = context.client.patch(f"{url}/accept", headers=headers)
+    started = context.client.patch(f"{url}/start", headers=headers)
+    completed = context.client.patch(f"{url}/complete", headers=headers)
+
+    assert accepted.status_code == 200
+    assert started.status_code == 200
+    assert completed.status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["recipient"] == case.admin.email
+    assert calls[0]["subject"] == (
+        f"Worker submission awaiting review: "
+        f"{case.complaint.complaint_number}"
+    )
+    assert case.complaint.complaint_number in calls[0]["body"]
+    assert "awaiting Admin review" in calls[0]["body"]
+    assert (
+        f"View complaint: https://admin.example.test"
+        f"/complaints/{case.complaint.id}"
+    ) in calls[0]["body"]
+    assert case.user.whatsapp_number not in calls[0]["body"]
+    assert "North Park" not in calls[0]["body"]
+    assert "1 Example Street" not in calls[0]["body"]
+
+    completed_at = datetime.fromisoformat(completed.json()["completed_at"])
+    assert calls[0]["idempotency_key"] == (
+        f"worker_completion:{case.assignment.id}:"
+        f"{completed_at.isoformat(timespec='microseconds')}"
+    )
+
+
+def test_completion_uses_responsible_admin_not_assignment_creator(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    assigned_by_admin = _create_admin(
+        context.db,
+        email="creator@example.com",
+    )
+    responsible_admin = _create_admin(
+        context.db,
+        email="responsible@example.com",
+    )
+    case = _create_case(
+        context.db,
+        responsible_admin=responsible_admin,
+        assigned_by_admin=assigned_by_admin,
+        assigned_admin_id=True,
+    )
+    calls = []
+    real_enqueue = worker_self_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+    headers = _worker_headers(case.worker)
+    url = _assignment_url(case.assignment.id)
+
+    assert context.client.patch(f"{url}/accept", headers=headers).status_code == 200
+    assert context.client.patch(f"{url}/start", headers=headers).status_code == 200
+    completed = context.client.patch(f"{url}/complete", headers=headers)
+
+    assert completed.status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["recipient"] == "responsible@example.com"
+    assert calls[0]["recipient"] != "creator@example.com"
+
+
+@pytest.mark.parametrize(
+    ("scenario",),
+    [
+        ("missing_assigned_admin",),
+        ("missing_department",),
+        ("inactive_department",),
+        ("missing_admin",),
+        ("inactive_admin",),
+        ("super_admin",),
+        ("missing_email",),
+        ("invalid_email",),
+        ("inactive_membership",),
+    ],
+)
+def test_completion_invalid_recipient_skips_email(
+    worker_self_assignment_context,
+    monkeypatch,
+    scenario,
+):
+    context = worker_self_assignment_context
+    kwargs = {}
+    if scenario in (
+        "inactive_department",
+        "missing_department",
+        "missing_assigned_admin",
+        "missing_admin",
+    ):
+        kwargs["responsible_admin_email"] = "responsible@example.com"
+    elif scenario == "inactive_admin":
+        kwargs["responsible_admin_active"] = False
+    elif scenario == "super_admin":
+        kwargs["responsible_admin_role"] = AdminRole.SUPER_ADMIN
+    elif scenario == "missing_email":
+        kwargs["responsible_admin_email"] = ""
+    elif scenario == "invalid_email":
+        kwargs["responsible_admin_email"] = "not-an-email"
+    elif scenario == "inactive_membership":
+        kwargs["membership_active"] = False
+
+    case = _create_case(context.db, assigned_admin_id=True, **kwargs)
+
+    if scenario == "inactive_department":
+        case.department.is_active = False
+        context.db.flush()
+    elif scenario == "missing_assigned_admin":
+        case.complaint.assigned_admin_id = None
+        context.db.flush()
+    elif scenario in ("missing_department", "missing_admin"):
+        original_scalar = context.db.scalar
+
+        def scalar_missing_resolver(statement, *args, **kwargs):
+            entity = next(
+                (
+                    description.get("entity")
+                    for description in getattr(
+                        statement,
+                        "column_descriptions",
+                        (),
+                    )
+                ),
+                None,
+            )
+            if (
+                scenario in ("missing_assigned_admin", "missing_admin")
+                and entity is Admin
+            ):
+                return None
+            if scenario == "missing_department" and entity is Department:
+                return None
+            return original_scalar(statement, *args, **kwargs)
+
+        monkeypatch.setattr(
+            context.db,
+            "scalar",
+            scalar_missing_resolver,
+        )
+
+    def unexpected_enqueue(*args, **kwargs):
+        raise AssertionError("Notification must be skipped")
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        unexpected_enqueue,
+    )
+    headers = _worker_headers(case.worker)
+    url = _assignment_url(case.assignment.id)
+
+    assert context.client.patch(f"{url}/accept", headers=headers).status_code == 200
+    assert context.client.patch(f"{url}/start", headers=headers).status_code == 200
+    completed = context.client.patch(f"{url}/complete", headers=headers)
+
+    assert completed.status_code == 200
+    assert completed.json()["status"] == (
+        WorkerAssignmentStatus.WORK_COMPLETED.value
+    )
+
+
+def test_completion_enqueue_failure_rolls_back_transition(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(
+        context.db,
+        status=WorkerAssignmentStatus.IN_PROGRESS,
+        assigned_admin_id=True,
+    )
+    context.db.commit()
+
+    def failing_enqueue(*args, **kwargs):
+        raise RuntimeError("Email outbox unavailable")
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        failing_enqueue,
+    )
+
+    with pytest.raises(RuntimeError, match="Email outbox unavailable"):
+        worker_self_assignment_service.complete_worker_assignment(
+            context.db,
+            worker_id=case.worker.id,
+            expected_token_version=case.worker.token_version,
+            assignment_id=case.assignment.id,
+        )
+
+    restored = context.db.get(
+        WorkerAssignment,
+        case.assignment.id,
+    )
+    assert restored.status is WorkerAssignmentStatus.IN_PROGRESS
+    assert restored.completed_at is None
+    assert context.db.scalar(
+        select(func.count(EmailOutboxMessage.id))
+    ) == 0
+
+
+def test_repeated_completion_returns_conflict_without_second_email(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, assigned_admin_id=True)
+    calls = []
+    real_enqueue = worker_self_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+    headers = _worker_headers(case.worker)
+    url = _assignment_url(case.assignment.id)
+
+    assert context.client.patch(f"{url}/accept", headers=headers).status_code == 200
+    assert context.client.patch(f"{url}/start", headers=headers).status_code == 200
+    completed = context.client.patch(f"{url}/complete", headers=headers)
+    repeated = context.client.patch(f"{url}/complete", headers=headers)
+
+    assert completed.status_code == 200
+    assert repeated.status_code == 409
+    assert len(calls) == 1
+
+
+def test_completion_after_rework_has_new_idempotency_key(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, assigned_admin_id=True)
+    calls = []
+    real_enqueue = worker_self_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+    headers = _worker_headers(case.worker)
+    url = _assignment_url(case.assignment.id)
+
+    assert context.client.patch(f"{url}/accept", headers=headers).status_code == 200
+    assert context.client.patch(f"{url}/start", headers=headers).status_code == 200
+    first = context.client.patch(f"{url}/complete", headers=headers)
+    assert first.status_code == 200
+
+    context.db.refresh(case.assignment)
+    case.assignment.status = WorkerAssignmentStatus.NEEDS_REWORK
+    context.db.commit()
+
+    assert context.client.patch(f"{url}/start", headers=headers).status_code == 200
+    original_scalar = context.db.scalar
+    first_completed_at = datetime.fromisoformat(
+        first.json()["completed_at"]
+    )
+    later_completed_at = first_completed_at + timedelta(seconds=1)
+
+    def scalar_with_later_completion(statement, *args, **kwargs):
+        if "now()" in str(statement).lower():
+            return later_completed_at
+        return original_scalar(statement, *args, **kwargs)
+
+    monkeypatch.setattr(
+        context.db,
+        "scalar",
+        scalar_with_later_completion,
+    )
+    later = context.client.patch(f"{url}/complete", headers=headers)
+
+    assert later.status_code == 200
+    assert len(calls) == 2
+    assert calls[0]["idempotency_key"] != calls[1]["idempotency_key"]
+
+
+def test_later_issue_report_after_rework_has_new_idempotency_key(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, assigned_admin_id=True)
+    calls = []
+    real_enqueue = worker_self_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+    url = _assignment_url(case.assignment.id)
+
+    first = context.client.patch(
+        f"{url}/report-issue",
+        json={"description": "Initial issue"},
+        headers=_worker_headers(case.worker),
+    )
+    assert first.status_code == 200
+
+    context.db.refresh(case.assignment)
+    case.assignment.status = WorkerAssignmentStatus.NEEDS_REWORK
+    context.db.commit()
+
+    started = context.client.patch(
+        f"{url}/start",
+        headers=_worker_headers(case.worker),
+    )
+    assert started.status_code == 200
+
+    later = context.client.patch(
+        f"{url}/report-issue",
+        json={"description": "Later issue"},
+        headers=_worker_headers(case.worker),
+    )
+
+    assert later.status_code == 200
+    assert len(calls) == 2
+    assert calls[0]["idempotency_key"] != calls[1]["idempotency_key"]
+
+
 def test_worker_can_resume_after_admin_requests_rework(
     worker_self_assignment_context,
 ):
@@ -546,3 +1333,295 @@ def test_concurrent_accept_attempts_only_transition_once(test_engine):
             assert assignment.accepted_at is not None
     finally:
         _cleanup_case(test_engine, case_data)
+
+
+def _attachment_upload_content(mime_type):
+    if mime_type == "application/pdf":
+        return b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+    if mime_type == "image/jpeg":
+        return b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    if mime_type == "image/png":
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + b"\x00\x00\x00\rIHDR"
+            + b"\x00" * 13
+            + b"\x00" * 4
+            + b"\x00\x00\x00\x04IDATdata"
+            + b"\x00" * 4
+            + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+    webp_chunk = b"VP8 " + (4).to_bytes(4, "little") + b"DATA"
+    return (
+        b"RIFF"
+        + (4 + len(webp_chunk)).to_bytes(4, "little")
+        + b"WEBP"
+        + webp_chunk
+    )
+
+
+class MockWorkerAttachmentStorage:
+    def __init__(self, *, upload_error=None, delete_error=None):
+        self.upload_error = upload_error
+        self.delete_error = delete_error
+        self.uploads = []
+        self.deletions = []
+
+    async def upload(self, storage_key, content, *, content_type):
+        if self.upload_error is not None:
+            raise self.upload_error
+        self.uploads.append((storage_key, content, content_type))
+        return SupabaseUploadResult(
+            storage_key=storage_key,
+            bucket="private-worker-files",
+        )
+
+    async def delete(self, storage_key):
+        self.deletions.append(storage_key)
+        if self.delete_error is not None:
+            raise self.delete_error
+
+
+def _mock_worker_attachment_storage(
+    monkeypatch,
+    *,
+    upload_error=None,
+    delete_error=None,
+):
+    storage = MockWorkerAttachmentStorage(
+        upload_error=upload_error,
+        delete_error=delete_error,
+    )
+    monkeypatch.setattr(
+        worker_assignment_attachment_service,
+        "get_supabase_storage_service",
+        lambda: storage,
+    )
+    return storage
+
+
+@pytest.mark.parametrize(
+    ("filename", "claimed_mime_type", "actual_mime_type"),
+    [
+        ("report.pdf", "text/plain", "application/pdf"),
+        ("photo.jpg", "application/pdf", "image/jpeg"),
+        ("image.png", "text/plain", "image/png"),
+        ("photo.webp", "image/png", "image/webp"),
+    ],
+)
+def test_worker_can_upload_supported_assignment_attachments(
+    worker_self_assignment_context,
+    monkeypatch,
+    filename,
+    claimed_mime_type,
+    actual_mime_type,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, status=WorkerAssignmentStatus.ACCEPTED)
+    content = _attachment_upload_content(actual_mime_type)
+    storage = _mock_worker_attachment_storage(monkeypatch)
+
+    response = context.client.post(
+        f"{_assignment_url(case.assignment.id)}/attachments",
+        headers=_worker_headers(case.worker),
+        files={"file": (filename, content, claimed_mime_type)},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["assignment_id"] == str(case.assignment.id)
+    assert body["uploader_worker_id"] == str(case.worker.id)
+    assert body["original_filename"] == filename
+    assert body["mime_type"] == actual_mime_type
+    assert body["file_size_bytes"] == len(content)
+    assert "storage_key" not in body
+    assert "bucket" not in body
+    assert len(storage.uploads) == 1
+    storage_key, uploaded_content, uploaded_mime_type = storage.uploads[0]
+    assert storage_key.startswith(f"worker/{case.assignment.id}/")
+    assert uploaded_content == content
+    assert uploaded_mime_type == actual_mime_type
+
+    attachment = context.db.get(
+        WorkerAssignmentAttachment,
+        UUID(body["id"]),
+    )
+    assert attachment is not None
+    assert attachment.assignment_id == case.assignment.id
+    assert attachment.uploader_worker_id == case.worker.id
+    assert attachment.storage_key == storage_key
+
+
+def test_worker_attachment_upload_is_assignment_scoped_and_authenticated(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, status=WorkerAssignmentStatus.ACCEPTED)
+    other_case = _create_case(context.db, status=WorkerAssignmentStatus.ACCEPTED)
+    storage = _mock_worker_attachment_storage(monkeypatch)
+    upload = {
+        "file": (
+            "report.pdf",
+            _attachment_upload_content("application/pdf"),
+            "application/pdf",
+        )
+    }
+
+    wrong_worker = context.client.post(
+        f"{_assignment_url(case.assignment.id)}/attachments",
+        headers=_worker_headers(other_case.worker),
+        files=upload,
+    )
+    anonymous = context.client.post(
+        f"{_assignment_url(case.assignment.id)}/attachments",
+        files=upload,
+    )
+
+    assert wrong_worker.status_code == 404
+    assert anonymous.status_code == 401
+    assert storage.uploads == []
+
+
+def test_worker_attachment_upload_rejects_invalid_assignment_state(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, status=WorkerAssignmentStatus.ASSIGNED)
+    storage = _mock_worker_attachment_storage(monkeypatch)
+
+    response = context.client.post(
+        f"{_assignment_url(case.assignment.id)}/attachments",
+        headers=_worker_headers(case.worker),
+        files={
+            "file": (
+                "report.pdf",
+                _attachment_upload_content("application/pdf"),
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 409
+    assert storage.uploads == []
+
+
+def test_worker_attachment_upload_rejects_unsupported_content(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, status=WorkerAssignmentStatus.ACCEPTED)
+    storage = _mock_worker_attachment_storage(monkeypatch)
+
+    response = context.client.post(
+        f"{_assignment_url(case.assignment.id)}/attachments",
+        headers=_worker_headers(case.worker),
+        files={
+            "file": (
+                "document.pdf",
+                b"not actually a PDF",
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 415
+    assert storage.uploads == []
+
+
+def test_worker_attachment_upload_rejects_files_over_10_mib(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, status=WorkerAssignmentStatus.ACCEPTED)
+    storage = _mock_worker_attachment_storage(monkeypatch)
+    oversized_content = (
+        b"%PDF-1.7"
+        + b"x"
+        * (worker_assignment_attachment_service.MAX_WORKER_ATTACHMENT_SIZE_BYTES + 1 - 8)
+    )
+
+    response = context.client.post(
+        f"{_assignment_url(case.assignment.id)}/attachments",
+        headers=_worker_headers(case.worker),
+        files={
+            "file": (
+                "large.pdf",
+                oversized_content,
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 413
+    assert storage.uploads == []
+
+
+def test_worker_attachment_upload_reports_storage_failure(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, status=WorkerAssignmentStatus.IN_PROGRESS)
+    storage = _mock_worker_attachment_storage(
+        monkeypatch,
+        upload_error=SupabaseStorageHTTPError(503),
+    )
+
+    response = context.client.post(
+        f"{_assignment_url(case.assignment.id)}/attachments",
+        headers=_worker_headers(case.worker),
+        files={
+            "file": (
+                "report.pdf",
+                _attachment_upload_content("application/pdf"),
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 502
+    assert storage.uploads == []
+    assert (
+        context.db.query(WorkerAssignmentAttachment)
+        .filter_by(assignment_id=case.assignment.id)
+        .count()
+        == 0
+    )
+
+
+def test_worker_attachment_persistence_failure_deletes_uploaded_object(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, status=WorkerAssignmentStatus.IN_PROGRESS)
+    storage = _mock_worker_attachment_storage(monkeypatch)
+
+    def fail_commit():
+        raise RuntimeError("simulated metadata persistence failure")
+
+    monkeypatch.setattr(context.db, "commit", fail_commit)
+    response = context.client.post(
+        f"{_assignment_url(case.assignment.id)}/attachments",
+        headers=_worker_headers(case.worker),
+        files={
+            "file": (
+                "report.pdf",
+                _attachment_upload_content("application/pdf"),
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 500
+    assert len(storage.uploads) == 1
+    assert storage.deletions == [storage.uploads[0][0]]
+    assert (
+        context.db.query(WorkerAssignmentAttachment)
+        .filter_by(assignment_id=case.assignment.id)
+        .count()
+        == 0
+    )

@@ -1,16 +1,22 @@
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.worker_dependencies import get_current_worker
 from app.db.session import get_db
 from app.models.worker import Worker
 from app.models.worker_assignment import WorkerAssignmentStatus
+from app.schemas.worker_assignment_attachments import (
+    WorkerAssignmentAttachmentResponse,
+)
 from app.schemas.worker_self_assignments import (
     WorkerAssignmentIssueReportRequest,
     WorkerSelfAssignmentListResponse,
     WorkerSelfAssignmentResponse,
+)
+from app.services.worker_assignment_attachment_service import (
+    upload_worker_assignment_attachment,
 )
 from app.services.worker_self_assignment_service import (
     accept_worker_assignment,
@@ -63,6 +69,28 @@ def read_worker_assignment(
         worker_id=current_worker.id,
         assignment_id=assignment_id,
     )
+
+
+@router.post(
+    "/{assignment_id}/attachments",
+    response_model=WorkerAssignmentAttachmentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_worker_assignment_attachment(
+    assignment_id: uuid.UUID,
+    file: UploadFile = File(...),
+    current_worker: Worker = Depends(get_current_worker),
+    db: Session = Depends(get_db),
+) -> WorkerAssignmentAttachmentResponse:
+    try:
+        return await upload_worker_assignment_attachment(
+            db,
+            assignment_id=assignment_id,
+            worker_id=current_worker.id,
+            file=file,
+        )
+    finally:
+        await file.close()
 
 
 @router.patch(

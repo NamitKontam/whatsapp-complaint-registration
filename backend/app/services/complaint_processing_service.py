@@ -1,3 +1,4 @@
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -43,6 +44,8 @@ from app.services.whatsapp_media_service import (
     download_whatsapp_media,
     remove_stored_whatsapp_media,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -611,6 +614,8 @@ async def process_incoming_message(
     worker_id: str | None = None,
 ) -> ComplaintProcessingResult:
     downloaded_media: WhatsAppMediaDownload | None = None
+    committed = False
+    media_already_processed = False
     processing_time = now or datetime.now(UTC)
     if processing_time.tzinfo is None or processing_time.utcoffset() is None:
         raise ValueError("now must be a timezone-aware datetime")
@@ -627,24 +632,19 @@ async def process_incoming_message(
                     worker_id=worker_id,
                 )
 
-            existing_message = _get_existing_message(
+            existing_media_message = _get_existing_message(
                 db=db,
                 whatsapp_message_id=message.whatsapp_message_id,
             )
-            existing_unsupported_message = _get_existing_unsupported_message(
+            existing_media_unsupported = _get_existing_unsupported_message(
                 db=db,
                 whatsapp_message_id=message.whatsapp_message_id,
+            )
+            media_already_processed = (
+                existing_media_message is not None
+                or existing_media_unsupported is not None
             )
             db.commit()
-
-            if existing_message is None and existing_unsupported_message is None:
-                if message.media_id is None:
-                    raise ValueError("Media messages require a WhatsApp media ID")
-
-                downloaded_media = await download_whatsapp_media(
-                    message.media_id,
-                    expected_mime_type=message.media_mime_type,
-                )
 
         # 1. Get or create the user and lock their row.
         if inbox_event_id is not None and worker_id is not None:
@@ -689,6 +689,7 @@ async def process_incoming_message(
                 user=user,
             )
             db.commit()
+            committed = True
             return result
 
         is_unsupported = message.message_type == MessageKind.UNSUPPORTED
@@ -894,6 +895,19 @@ async def process_incoming_message(
             if complaint is None:
                 raise RuntimeError("Complaint is required to save this message")
 
+            if (
+                message.message_type in {MessageKind.IMAGE, MessageKind.AUDIO}
+                and downloaded_media is None
+                and not media_already_processed
+            ):
+                if message.media_id is None:
+                    raise ValueError("Media messages require a WhatsApp media ID")
+                downloaded_media = await download_whatsapp_media(
+                    message.media_id,
+                    complaint_id=complaint.id,
+                    expected_mime_type=message.media_mime_type,
+                )
+
             saved_message, is_new = _save_incoming_message(
                 db=db,
                 complaint=complaint,
@@ -911,7 +925,7 @@ async def process_incoming_message(
         # 8. Handle a duplicate detected during message insertion.
         if not is_new:
             if downloaded_media is not None:
-                remove_stored_whatsapp_media(downloaded_media.storage_key)
+                await remove_stored_whatsapp_media(downloaded_media.storage_key)
                 downloaded_media = None
 
             if is_unsupported and complaint is None:
@@ -1016,19 +1030,20 @@ async def process_incoming_message(
 
         # 12. Commit the complaint, inbound message, and outbox together.
         db.commit()
+        committed = True
         downloaded_media = None
 
         return result
 
-    except Exception as processing_error:
+    except Exception:
         db.rollback()
-        if downloaded_media is not None:
+        if downloaded_media is not None and not committed:
             try:
-                remove_stored_whatsapp_media(downloaded_media.storage_key)
-            except WhatsAppMediaDownloadError as cleanup_error:
-                raise ExceptionGroup(
-                    "Complaint processing and downloaded media cleanup failed",
-                    [processing_error, cleanup_error],
-                ) from None
+                await remove_stored_whatsapp_media(downloaded_media.storage_key)
+            except WhatsAppMediaDownloadError:
+                logger.warning(
+                    "Could not clean up uploaded WhatsApp media object %s",
+                    downloaded_media.storage_key,
+                )
         raise
     

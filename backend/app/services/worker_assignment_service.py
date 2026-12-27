@@ -1,10 +1,13 @@
+import logging
 import uuid
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.models.admin import Admin, AdminRole
 from app.models.complaint import Complaint, ComplaintStatus
 from app.models.department import Department
@@ -12,6 +15,10 @@ from app.models.worker import Worker
 from app.models.worker_assignment import (
     WorkerAssignment,
     WorkerAssignmentStatus,
+)
+from app.models.worker_assignment_attachment import WorkerAssignmentAttachment
+from app.schemas.worker_assignment_attachments import (
+    WorkerAssignmentAttachmentResponse,
 )
 from app.schemas.worker_assignments import (
     WorkerAssignmentHistoryResponse,
@@ -22,8 +29,72 @@ from app.services.complaint_access_service import (
     ComplaintAccessScope,
     get_complaint_access_scope,
 )
+from app.services.email_outbox_service import enqueue_email
+from app.services.supabase_storage_service import (
+    SupabaseStorageError,
+    SupabaseStorageHTTPError,
+    get_supabase_storage_service,
+)
 
 _CURRENT_ASSIGNMENT_INDEX = "uq_worker_assignments_current_complaint"
+_ASSIGNMENT_NOTIFICATION_EVENT = "worker_assignment_created"
+
+logger = logging.getLogger(__name__)
+
+
+def _worker_assignment_detail_url(assignment_id: uuid.UUID) -> str:
+    settings = get_settings()
+    portal_url = settings.worker_portal_entry_url
+    if portal_url is None:
+        return ""
+
+    parsed = urlsplit(str(portal_url))
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}/worker/assignments/{assignment_id}"
+
+
+def _enqueue_assignment_notification(
+    db: Session,
+    *,
+    assignment: WorkerAssignment,
+    complaint: Complaint,
+    worker: Worker,
+) -> None:
+    if not worker.email:
+        logger.info(
+            "Skipped Worker assignment email notification: Worker has no email "
+            "address: worker_id=%s assignment_id=%s",
+            worker.id,
+            assignment.id,
+        )
+        return
+
+    detail_url = _worker_assignment_detail_url(assignment.id)
+    if not detail_url:
+        logger.info(
+            "Skipped Worker assignment email notification: Worker Portal "
+            "entry URL is not configured: worker_id=%s assignment_id=%s",
+            worker.id,
+            assignment.id,
+        )
+        return
+
+    complaint_reference = complaint.complaint_number or str(complaint.id)
+    subject = f"Complaint assigned: {complaint_reference}"
+    body = (
+        f"Complaint {complaint_reference} has been assigned to you.\n\n"
+        f"View the assignment: {detail_url}"
+    )
+    enqueue_email(
+        db,
+        idempotency_key=(
+            f"{_ASSIGNMENT_NOTIFICATION_EVENT}:{assignment.id}"
+        ),
+        recipient=worker.email,
+        subject=subject,
+        body=body,
+    )
 
 
 def _assignment_response_query():
@@ -201,6 +272,13 @@ def assign_worker_to_complaint(
     )
     try:
         db.add(assignment)
+        db.flush()
+        _enqueue_assignment_notification(
+            db,
+            assignment=assignment,
+            complaint=complaint,
+            worker=worker,
+        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -223,11 +301,6 @@ def list_complaint_worker_assignments(
     complaint_id: uuid.UUID,
     admin: Admin,
 ) -> WorkerAssignmentHistoryResponse:
-    if admin.role is not AdminRole.ADMIN:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only Department Admins can review Worker assignments",
-        )
     access_scope = get_complaint_access_scope(db, admin)
     _load_authorized_complaint(
         db,
@@ -363,4 +436,132 @@ def list_worker_assignments(
         total=int(total),
         page=page,
         page_size=page_size,
+    )
+
+
+def _worker_assignment_attachment_response(
+    attachment: WorkerAssignmentAttachment,
+) -> WorkerAssignmentAttachmentResponse:
+    return WorkerAssignmentAttachmentResponse(
+        id=attachment.id,
+        assignment_id=attachment.assignment_id,
+        original_filename=attachment.original_filename,
+        mime_type=attachment.mime_type,
+        file_size_bytes=attachment.file_size_bytes,
+        uploader_worker_id=attachment.uploader_worker_id,
+        created_at=attachment.created_at,
+    )
+
+
+def _authorized_worker_assignment_attachment_query(
+    *,
+    complaint_id: uuid.UUID,
+    assignment_id: uuid.UUID,
+    access_scope: ComplaintAccessScope,
+):
+    return access_scope.apply(
+        select(WorkerAssignmentAttachment)
+        .join(
+            WorkerAssignment,
+            WorkerAssignment.id == WorkerAssignmentAttachment.assignment_id,
+        )
+        .join(Complaint, Complaint.id == WorkerAssignment.complaint_id)
+        .where(
+            Complaint.id == complaint_id,
+            WorkerAssignment.id == assignment_id,
+        )
+    )
+
+
+def list_worker_assignment_attachments(
+    db: Session,
+    *,
+    complaint_id: uuid.UUID,
+    assignment_id: uuid.UUID,
+    admin: Admin,
+) -> list[WorkerAssignmentAttachmentResponse]:
+    access_scope = get_complaint_access_scope(db, admin)
+    assignment_exists = db.scalar(
+        access_scope.apply(
+            select(WorkerAssignment.id)
+            .join(Complaint, Complaint.id == WorkerAssignment.complaint_id)
+            .where(
+                Complaint.id == complaint_id,
+                WorkerAssignment.id == assignment_id,
+            )
+        )
+    )
+    if assignment_exists is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Worker assignment not found",
+        )
+
+    attachments = db.scalars(
+        _authorized_worker_assignment_attachment_query(
+            complaint_id=complaint_id,
+            assignment_id=assignment_id,
+            access_scope=access_scope,
+        ).order_by(
+            WorkerAssignmentAttachment.created_at,
+            WorkerAssignmentAttachment.id,
+        )
+    ).all()
+    return [
+        _worker_assignment_attachment_response(attachment)
+        for attachment in attachments
+    ]
+
+
+async def get_worker_assignment_attachment_data(
+    db: Session,
+    *,
+    complaint_id: uuid.UUID,
+    assignment_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    admin: Admin,
+) -> tuple[bytes, str, str]:
+    access_scope = get_complaint_access_scope(db, admin)
+    attachment = db.scalar(
+        _authorized_worker_assignment_attachment_query(
+            complaint_id=complaint_id,
+            assignment_id=assignment_id,
+            access_scope=access_scope,
+        ).where(WorkerAssignmentAttachment.id == attachment_id)
+    )
+    if attachment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attachment not found",
+        )
+
+    try:
+        downloaded = await get_supabase_storage_service().download(
+            attachment.storage_key
+        )
+    except SupabaseStorageHTTPError as error:
+        if error.status_code == status.HTTP_404_NOT_FOUND:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Attachment not found",
+            ) from None
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Attachment storage is unavailable",
+        ) from None
+    except SupabaseStorageError:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Attachment storage is unavailable",
+        ) from None
+
+    if downloaded.content is None:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Attachment storage is unavailable",
+        )
+    return (
+        downloaded.content,
+        attachment.mime_type,
+        attachment.original_filename,
     )

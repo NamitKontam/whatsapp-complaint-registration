@@ -47,6 +47,11 @@ from app.services.complaint_routing_lock_service import (
 from app.services.complaint_status_notification_service import (
     enqueue_complaint_status_notification,
 )
+from app.services.supabase_storage_service import (
+    SupabaseStorageError,
+    SupabaseStorageHTTPError,
+    get_supabase_storage_service,
+)
 
 _VISIBLE_STATUSES = (
     ComplaintStatus.SUBMITTED,
@@ -817,4 +822,62 @@ def get_complaint_media_path(
             detail="Attachment file not found",
         )
 
+    return target_path, msg.media_mime_type
+
+
+async def get_complaint_media_data(
+    db: Session,
+    *,
+    message_id: uuid.UUID,
+    access_scope: ComplaintAccessScope,
+) -> tuple[bytes | Path, str | None]:
+    """Resolve authorized complaint media from Supabase or legacy local storage."""
+    msg = db.scalar(
+        access_scope.apply(
+            select(ComplaintMessage)
+            .join(Complaint, Complaint.id == ComplaintMessage.complaint_id)
+            .where(ComplaintMessage.id == message_id)
+        )
+    )
+    if msg is None or not msg.media_storage_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attachment not found",
+        )
+
+    if msg.media_storage_key.startswith("whatsapp/"):
+        try:
+            downloaded = await get_supabase_storage_service().download(
+                msg.media_storage_key
+            )
+        except SupabaseStorageHTTPError as err:
+            if err.status_code == 404:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Attachment file not found",
+                ) from None
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Attachment storage is unavailable",
+            ) from None
+        except SupabaseStorageError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Attachment storage is unavailable",
+            ) from None
+
+        if downloaded.content is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Attachment storage is unavailable",
+            )
+        return downloaded.content, msg.media_mime_type
+
+    base_dir = get_settings().media_storage_dir.resolve()
+    target_path = (base_dir / msg.media_storage_key).resolve()
+    if not target_path.is_relative_to(base_dir) or not target_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attachment file not found",
+        )
     return target_path, msg.media_mime_type

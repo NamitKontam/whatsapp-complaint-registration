@@ -138,7 +138,13 @@ function getWorkerRequestHeaders(options, token) {
     Accept: "application/json",
     ...(options.headers || {}),
   };
-  if (options.body !== undefined && !headers["Content-Type"]) {
+  const isFormData =
+    typeof FormData !== "undefined" && options.body instanceof FormData;
+  if (
+    options.body !== undefined &&
+    !isFormData &&
+    !headers["Content-Type"]
+  ) {
     headers["Content-Type"] = "application/json";
   }
   if (token) {
@@ -254,6 +260,15 @@ export function fetchWorkerAssignments({
 
 export function fetchWorkerAssignment(assignmentId) {
   return workerRequest(assignmentPath(assignmentId));
+}
+
+export function uploadWorkerAssignmentAttachment(assignmentId, file) {
+  const body = new FormData();
+  body.append("file", file);
+  return workerRequest(assignmentPath(assignmentId, "attachments"), {
+    method: "POST",
+    body,
+  });
 }
 
 export function acceptWorkerAssignment(assignmentId) {

@@ -33,6 +33,7 @@ from app.api.routes.worker_assignments import (
 )
 from app.api.routes.worker_auth import router as worker_auth_router
 from app.core.config import get_settings
+from app.services.email_outbox_worker import run_email_outbox_worker
 from app.services.pending_whatsapp_status_cleanup_worker import (
     run_pending_whatsapp_status_cleanup_worker,
 )
@@ -52,6 +53,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     workers = [
         asyncio.create_task(run_outbox_retry_worker()),
         asyncio.create_task(run_inbound_inbox_worker()),
+        asyncio.create_task(run_email_outbox_worker()),
         asyncio.create_task(run_pending_whatsapp_status_cleanup_worker()),
     ]
     if settings.whatsapp_inbox_completed_payload_retention_days is not None:

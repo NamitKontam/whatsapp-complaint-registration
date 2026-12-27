@@ -26,7 +26,9 @@ import {
   fetchComplaints,
   fetchComplaintMedia,
   fetchComplaintStatusHistory,
+  fetchComplaintWorkerAssignmentAttachments,
   fetchComplaintWorkerAssignments,
+  downloadComplaintWorkerAssignmentAttachment,
   requestWorkerAssignmentRework,
   fetchDepartmentCategories,
   fetchDepartmentMembers,
@@ -291,6 +293,67 @@ test(
         assert.deepEqual(JSON.parse(requestOptions.body), call.body);
       }
     }
+  }
+);
+
+test(
+  "Worker assignment attachment helpers use authenticated list and Blob download endpoints",
+  async () => {
+    const calls = [];
+    const expectedBytes = new Uint8Array([37, 80, 68, 70]);
+    const result = await withMockedFetch(
+      async (input, options = {}) => {
+        const path = new URL(input, "http://localhost").pathname;
+        calls.push({ path, options });
+        if (path.endsWith("/attachments")) {
+          return new Response(
+            JSON.stringify([{ id: "attachment-1" }]),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }
+          );
+        }
+        return new Response(new Blob([expectedBytes]), {
+          status: 200,
+          headers: { "Content-Type": "application/pdf" },
+        });
+      },
+      async () => {
+        const attachments = await fetchComplaintWorkerAssignmentAttachments(
+          "admin-token",
+          "complaint-1",
+          "assignment-1"
+        );
+        const blob = await downloadComplaintWorkerAssignmentAttachment(
+          "admin-token",
+          "complaint-1",
+          "assignment-1",
+          "attachment-1"
+        );
+        return { attachments, blob };
+      }
+    );
+
+    assert.deepEqual(result.attachments, [{ id: "attachment-1" }]);
+    assert.equal(result.blob.type, "application/pdf");
+    assert.deepEqual(
+      [...new Uint8Array(await result.blob.arrayBuffer())],
+      [...expectedBytes]
+    );
+    assert.deepEqual(
+      calls.map(({ path }) => path),
+      [
+        "/api/admin/complaints/complaint-1/worker-assignments/assignment-1/attachments",
+        "/api/admin/complaints/complaint-1/worker-assignments/assignment-1/attachments/attachment-1/download",
+      ]
+    );
+    assert.ok(
+      calls.every(
+        ({ options }) =>
+          options.headers.Authorization === "Bearer admin-token"
+      )
+    );
   }
 );
 

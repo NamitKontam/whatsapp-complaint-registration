@@ -47,6 +47,8 @@ test("Worker creation dialog leaves consent unchecked and requires a department"
   const markup = renderDialog({ type: "create" });
 
   assert.match(markup, /Create Worker/);
+  assert.match(markup, /worker-email/);
+  assert.match(markup, /\(optional\)/);
   assert.match(markup, /explicitly consented to WhatsApp notifications/);
   assert.match(markup, /<option value="department-1">Public Works<\/option>/);
   assert.doesNotMatch(markup, /type="checkbox" checked/);
@@ -61,6 +63,7 @@ test("Department Admin edit form does not expose Worker department changes", () 
         id: "worker-1",
         name: "Alex",
         phone_number: "+12025550123",
+        email: "alex@example.com",
         department_id: "department-1",
       },
     },
@@ -68,6 +71,8 @@ test("Department Admin edit form does not expose Worker department changes", () 
   );
 
   assert.match(markup, /Edit Worker/);
+  assert.match(markup, /value="alex@example\.com"/);
+  assert.match(markup, /Email/);
   assert.doesNotMatch(markup, /id="worker-department"/);
   assert.doesNotMatch(markup, /Changing the phone number/);
 });

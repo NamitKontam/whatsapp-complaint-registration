@@ -1,7 +1,5 @@
 import hashlib
-import os
 import re
-import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +8,12 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from app.core.config import Settings, get_settings
+from app.services.supabase_storage_service import (
+    SupabaseStorageError,
+    SupabaseStorageHTTPError,
+    SupabaseStorageService,
+    get_supabase_storage_service,
+)
 
 HTTP_TIMEOUT_SECONDS = 15.0
 MEDIA_LOOKUP_HOST = "graph.facebook.com"
@@ -61,6 +65,7 @@ class WhatsAppMediaDownload:
     mime_type: str
     size_bytes: int
     sha256: str
+    content: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -236,9 +241,11 @@ async def download_whatsapp_media(
     media_id: str,
     settings: Settings | None = None,
     *,
+    complaint_id: uuid.UUID | None = None,
     expected_mime_type: str | None = None,
+    storage_service: SupabaseStorageService | None = None,
 ) -> WhatsAppMediaDownload:
-    """Download a supported WhatsApp image/audio file to local storage."""
+    """Download and persist a supported WhatsApp image/audio object."""
     settings = settings or get_settings()
     if not settings.whatsapp_access_token:
         raise WhatsAppMediaDownloadError("WhatsApp access token is not configured")
@@ -259,9 +266,6 @@ async def download_whatsapp_media(
         raise WhatsAppMediaDownloadError("WhatsApp media maximum file size is invalid")
 
     headers = {"Authorization": f"Bearer {settings.whatsapp_access_token}"}
-    storage_dir = Path(settings.media_storage_dir)
-    temporary_path: Path | None = None
-
     try:
         async with httpx.AsyncClient(
             timeout=HTTP_TIMEOUT_SECONDS,
@@ -281,12 +285,13 @@ async def download_whatsapp_media(
                         "incoming message metadata"
                     )
 
-            storage_dir.mkdir(parents=True, exist_ok=True)
             media_type = _SUPPORTED_TYPES[mime_type]
-            storage_key = f"{uuid.uuid4().hex}{media_type.extension}"
-            final_path = storage_dir / storage_key
+            generated_filename = f"{uuid.uuid4().hex}{media_type.extension}"
+            complaint_scope = str(complaint_id) if complaint_id is not None else "unassigned"
+            storage_key = f"whatsapp/{complaint_scope}/{generated_filename}"
             digest = hashlib.sha256()
             downloaded_size = 0
+            content = bytearray()
 
             async with client.stream(
                 "GET",
@@ -325,27 +330,19 @@ async def download_whatsapp_media(
                                 "WhatsApp media metadata"
                             )
 
-                with tempfile.NamedTemporaryFile(
-                    mode="wb",
-                    prefix=".whatsapp-",
-                    suffix=".part",
-                    dir=storage_dir,
-                    delete=False,
-                ) as temporary_file:
-                    temporary_path = Path(temporary_file.name)
-                    async for chunk in response.aiter_bytes():
-                        downloaded_size += len(chunk)
-                        if downloaded_size > max_size_bytes:
-                            raise WhatsAppMediaDownloadError(
-                                "Downloaded media exceeds the configured "
-                                "maximum file size"
-                            )
-                        if downloaded_size > expected_size:
-                            raise WhatsAppMediaDownloadError(
-                                "Downloaded media is larger than its declared file size"
-                            )
-                        digest.update(chunk)
-                        temporary_file.write(chunk)
+                async for chunk in response.aiter_bytes():
+                    downloaded_size += len(chunk)
+                    if downloaded_size > max_size_bytes:
+                        raise WhatsAppMediaDownloadError(
+                            "Downloaded media exceeds the configured "
+                            "maximum file size"
+                        )
+                    if downloaded_size > expected_size:
+                        raise WhatsAppMediaDownloadError(
+                            "Downloaded media is larger than its declared file size"
+                        )
+                    digest.update(chunk)
+                    content.extend(chunk)
 
             if downloaded_size != expected_size:
                 raise WhatsAppMediaDownloadError(
@@ -361,8 +358,26 @@ async def download_whatsapp_media(
                     "Downloaded media failed SHA-256 validation"
                 )
 
-            os.replace(temporary_path, final_path)
-            temporary_path = None
+            try:
+                storage = storage_service or get_supabase_storage_service()
+                await storage.upload(
+                    storage_key,
+                    bytes(content),
+                    content_type=mime_type,
+                )
+            except SupabaseStorageHTTPError as err:
+                error_type = (
+                    WhatsAppMediaTransientError
+                    if err.status_code in {408, 429} or err.status_code >= 500
+                    else WhatsAppMediaDownloadError
+                )
+                raise error_type(
+                    "Could not persist WhatsApp media"
+                ) from None
+            except (SupabaseStorageError, httpx.HTTPError):
+                raise WhatsAppMediaTransientError(
+                    "Could not persist WhatsApp media"
+                ) from None
 
             return WhatsAppMediaDownload(
                 storage_key=storage_key,
@@ -370,6 +385,7 @@ async def download_whatsapp_media(
                 mime_type=mime_type,
                 size_bytes=downloaded_size,
                 sha256=sha256,
+                content=bytes(content),
             )
     except WhatsAppMediaDownloadError:
         raise
@@ -379,26 +395,26 @@ async def download_whatsapp_media(
         raise WhatsAppMediaTransientError(
             "Could not connect to WhatsApp media download"
         ) from err
-    except OSError as err:
-        raise WhatsAppMediaTransientError(
-            "Could not store WhatsApp media locally"
-        ) from err
-    finally:
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError as err:
-                raise WhatsAppMediaTransientError(
-                    "Could not remove temporary WhatsApp media file"
-                ) from err
 
 
-def remove_stored_whatsapp_media(
+async def remove_stored_whatsapp_media(
     storage_key: str,
     settings: Settings | None = None,
+    *,
+    storage_service: SupabaseStorageService | None = None,
 ) -> None:
     """Remove a previously downloaded file using its generated storage key."""
     settings = settings or get_settings()
+    if storage_key.startswith("whatsapp/"):
+        try:
+            storage = storage_service or get_supabase_storage_service()
+            await storage.delete(storage_key)
+        except SupabaseStorageError as err:
+            raise WhatsAppMediaDownloadError(
+                "Could not remove stored WhatsApp media"
+            ) from err
+        return
+
     if (
         re.fullmatch(
             r"[0-9a-f]{32}\.(?:jpg|png|webp|aac|amr|m4a|mp3|ogg)",

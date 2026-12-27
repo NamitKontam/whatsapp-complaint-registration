@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
 from app.models.complaint import Complaint, ComplaintStatus, ConversationState
@@ -38,6 +38,74 @@ from app.services.whatsapp_payload_service import (
     NormalizedStatus,
     ParsedWebhookPayload,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolate_inbound_event_queue(request):
+    if "db_session" in request.fixturenames:
+        db_session = request.getfixturevalue("db_session")
+        temporary_tables = (
+            "inbound_whatsapp_events",
+            "users",
+            "complaints",
+            "complaint_messages",
+            "outbound_whatsapp_messages",
+        )
+        try:
+            for table_name in temporary_tables:
+                db_session.execute(
+                    text(
+                        f'CREATE TEMPORARY TABLE "{table_name}" '
+                        f'(LIKE public."{table_name}" INCLUDING ALL) '
+                        "ON COMMIT PRESERVE ROWS"
+                    )
+                )
+            db_session.commit()
+            yield
+        finally:
+            db_session.rollback()
+            for table_name in reversed(temporary_tables):
+                db_session.execute(
+                    text(f'DROP TABLE IF EXISTS pg_temp."{table_name}"')
+                )
+            db_session.commit()
+        return
+
+    if "test_engine" not in request.fixturenames:
+        yield
+        return
+
+    engine = request.getfixturevalue("test_engine")
+    connection = engine.connect()
+    transaction = connection.begin()
+    try:
+        processing_count = connection.scalar(
+            select(func.count())
+            .select_from(InboundWhatsAppEvent)
+            .where(InboundWhatsAppEvent.status == InboundEventStatus.PROCESSING)
+        )
+        if processing_count:
+            pytest.fail(
+                "The shared test database contains PROCESSING inbox events; "
+                "use an empty isolated test database for multi-connection worker tests.",
+                pytrace=False,
+            )
+        connection.execute(
+            select(InboundWhatsAppEvent.id)
+            .where(
+                InboundWhatsAppEvent.status.in_(
+                    (
+                        InboundEventStatus.PENDING,
+                        InboundEventStatus.RETRY_SCHEDULED,
+                    )
+                )
+            )
+            .with_for_update()
+        ).all()
+        yield
+    finally:
+        transaction.rollback()
+        connection.close()
 
 
 def _settings(
@@ -382,7 +450,11 @@ async def test_reprocessing_after_business_commit_does_not_duplicate_complaint_o
     monkeypatch,
 ):
     monkeypatch.setattr(whatsapp_inbox_worker, "get_settings", lambda: _settings())
-    event = _enqueue_message(db_session, _message("wamid.crash-recovery"))
+    sender = _new_whatsapp_number()
+    event = _enqueue_message(
+        db_session,
+        _message(_new_message_id("crash-recovery"), whatsapp_number=sender),
+    )
     now = event.available_at + timedelta(seconds=1)
     original_process = whatsapp_inbox_worker.process_incoming_message
     calls = 0
@@ -427,7 +499,25 @@ async def test_reprocessing_after_business_commit_does_not_duplicate_complaint_o
         )
         is not None
     )
-    assert len(list(db_session.scalars(select(OutboundWhatsAppMessage)))) == 1
+    stored_message = db_session.scalar(
+        select(ComplaintMessage).where(
+            ComplaintMessage.whatsapp_message_id == event.whatsapp_message_id
+        )
+    )
+    assert stored_message is not None
+    assert (
+        len(
+            list(
+                db_session.scalars(
+                    select(OutboundWhatsAppMessage).where(
+                        OutboundWhatsAppMessage.complaint_id
+                        == stored_message.complaint_id
+                    )
+                )
+            )
+        )
+        == 1
+    )
 
     assert await process_one_inbound_event(
         db_session,
@@ -436,8 +526,33 @@ async def test_reprocessing_after_business_commit_does_not_duplicate_complaint_o
     )
     db_session.refresh(event)
     assert event.status == InboundEventStatus.COMPLETED
-    assert len(list(db_session.scalars(select(ComplaintMessage)))) == 1
-    assert len(list(db_session.scalars(select(OutboundWhatsAppMessage)))) == 1
+    assert (
+        db_session.scalar(
+            select(ComplaintMessage).where(
+                ComplaintMessage.whatsapp_message_id == event.whatsapp_message_id
+            )
+        )
+        is not None
+    )
+    stored_message = db_session.scalar(
+        select(ComplaintMessage).where(
+            ComplaintMessage.whatsapp_message_id == event.whatsapp_message_id
+        )
+    )
+    assert stored_message is not None
+    assert (
+        len(
+            list(
+                db_session.scalars(
+                    select(OutboundWhatsAppMessage).where(
+                        OutboundWhatsAppMessage.complaint_id
+                        == stored_message.complaint_id
+                    )
+                )
+            )
+        )
+        == 1
+    )
 
 
 def test_parallel_workers_claim_a_single_event_once(test_engine):
@@ -667,7 +782,7 @@ async def test_different_senders_process_concurrently(test_engine, monkeypatch):
 
 @pytest.mark.anyio
 async def test_late_older_event_does_not_replay_completed_events(
-    test_engine,
+    db_session,
     monkeypatch,
 ):
     sender = _new_whatsapp_number()
@@ -681,33 +796,32 @@ async def test_late_older_event_does_not_replay_completed_events(
         whatsapp_number=sender,
         timestamp=datetime(2026, 11, 26, 7, 4, tzinfo=UTC),
     )
-    _enqueue_committed_messages(test_engine, [completed_message])
+    _enqueue_message(db_session, completed_message)
     monkeypatch.setattr(whatsapp_inbox_worker, "get_settings", lambda: _settings())
-    monkeypatch.setattr(
-        whatsapp_inbox_worker,
-        "SessionLocal",
-        lambda: Session(test_engine),
-    )
 
     try:
-        assert await _run_one_event(test_engine, "late-event-worker")
-        _enqueue_committed_messages(test_engine, [late_message])
-        with Session(test_engine) as session:
-            completed = session.scalar(
-                select(InboundWhatsAppEvent).where(
-                    InboundWhatsAppEvent.whatsapp_message_id
-                    == completed_message.whatsapp_message_id
-                )
+        assert await process_one_inbound_event(
+            db_session,
+            worker_id="late-event-worker",
+        )
+        _enqueue_message(db_session, late_message)
+        completed = db_session.scalar(
+            select(InboundWhatsAppEvent).where(
+                InboundWhatsAppEvent.whatsapp_message_id
+                == completed_message.whatsapp_message_id
             )
-            assert completed.status == InboundEventStatus.COMPLETED
-            assert len(list(session.scalars(select(OutboundWhatsAppMessage)))) == 1
+        )
+        assert completed.status == InboundEventStatus.COMPLETED
+        assert len(list(db_session.scalars(select(OutboundWhatsAppMessage)))) == 1
 
-        assert await _run_one_event(test_engine, "late-event-worker")
-        with Session(test_engine) as session:
-            assert len(list(session.scalars(select(ComplaintMessage)))) == 2
-            assert len(list(session.scalars(select(OutboundWhatsAppMessage)))) == 2
+        assert await process_one_inbound_event(
+            db_session,
+            worker_id="late-event-worker",
+        )
+        assert len(list(db_session.scalars(select(ComplaintMessage)))) == 2
+        assert len(list(db_session.scalars(select(OutboundWhatsAppMessage)))) == 2
     finally:
-        _cleanup_committed_messages(test_engine, [completed_message, late_message])
+        db_session.rollback()
 
 
 @pytest.mark.anyio
@@ -717,12 +831,16 @@ async def test_transient_media_failure_retries_without_mutating_complaint_state(
 ):
     settings = _settings(max_attempts=3, retry_base_seconds=10)
     monkeypatch.setattr(whatsapp_inbox_worker, "get_settings", lambda: settings)
-    message = _media_message(_new_message_id("media-transient-retry"))
+    sender = _new_whatsapp_number()
+    message = _media_message(
+        _new_message_id("media-transient-retry"),
+        sender,
+    )
     event = _enqueue_message(db_session, message)
     now = event.available_at + timedelta(seconds=1)
     downloads = 0
 
-    async def fail_once_then_download(media_id, *, expected_mime_type):
+    async def fail_once_then_download(media_id, *, complaint_id=None, expected_mime_type):
         nonlocal downloads
         downloads += 1
         if downloads == 1:
@@ -749,10 +867,17 @@ async def test_transient_media_failure_retries_without_mutating_complaint_state(
     db_session.refresh(event)
     assert event.status == InboundEventStatus.RETRY_SCHEDULED
     assert (
-        db_session.scalar(select(User).where(User.whatsapp_number == "+919876543210"))
+        db_session.scalar(select(User).where(User.whatsapp_number == f"+{sender}"))
         is None
     )
-    assert list(db_session.scalars(select(Complaint))) == []
+    assert (
+        db_session.scalar(
+            select(Complaint)
+            .join(User, Complaint.user_id == User.id)
+            .where(User.whatsapp_number == f"+{sender}")
+        )
+        is None
+    )
 
     assert await process_one_inbound_event(
         db_session,
@@ -770,7 +895,25 @@ async def test_transient_media_failure_retries_without_mutating_complaint_state(
         )
         is not None
     )
-    assert len(list(db_session.scalars(select(OutboundWhatsAppMessage)))) == 1
+    stored_message = db_session.scalar(
+        select(ComplaintMessage).where(
+            ComplaintMessage.whatsapp_message_id == message.whatsapp_message_id
+        )
+    )
+    assert stored_message is not None
+    assert (
+        len(
+            list(
+                db_session.scalars(
+                    select(OutboundWhatsAppMessage).where(
+                        OutboundWhatsAppMessage.complaint_id
+                        == stored_message.complaint_id
+                    )
+                )
+            )
+        )
+        == 1
+    )
 
 
 @pytest.mark.anyio
@@ -779,10 +922,14 @@ async def test_permanent_media_validation_failure_is_terminal(
     monkeypatch,
 ):
     monkeypatch.setattr(whatsapp_inbox_worker, "get_settings", lambda: _settings())
-    message = _media_message(_new_message_id("media-permanent-failure"))
+    sender = _new_whatsapp_number()
+    message = _media_message(
+        _new_message_id("media-permanent-failure"),
+        sender,
+    )
     event = _enqueue_message(db_session, message)
 
-    async def reject_media(media_id, *, expected_mime_type):
+    async def reject_media(media_id, *, complaint_id=None, expected_mime_type):
         raise WhatsAppMediaDownloadError("permanent validation failure")
 
     monkeypatch.setattr(
@@ -801,11 +948,25 @@ async def test_permanent_media_validation_failure_is_terminal(
     assert event.attempt_count == 1
     assert event.last_error == "WhatsAppMediaDownloadError"
     assert (
-        db_session.scalar(select(User).where(User.whatsapp_number == "+919876543210"))
+        db_session.scalar(select(User).where(User.whatsapp_number == f"+{sender}"))
         is None
     )
-    assert list(db_session.scalars(select(Complaint))) == []
-    assert list(db_session.scalars(select(ComplaintMessage))) == []
+    assert (
+        db_session.scalar(
+            select(Complaint)
+            .join(User, Complaint.user_id == User.id)
+            .where(User.whatsapp_number == f"+{sender}")
+        )
+        is None
+    )
+    assert (
+        db_session.scalar(
+            select(ComplaintMessage).where(
+                ComplaintMessage.whatsapp_message_id == message.whatsapp_message_id
+            )
+        )
+        is None
+    )
 
 
 @pytest.mark.anyio
@@ -826,7 +987,7 @@ async def test_worker_renews_lease_without_holding_user_lock_during_media(
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def wait_for_release(media_id, *, expected_mime_type):
+    async def wait_for_release(media_id, *, complaint_id=None, expected_mime_type):
         started.set()
         await release.wait()
         return WhatsAppMediaDownload(
@@ -934,7 +1095,7 @@ async def test_worker_losing_lease_cannot_mutate_complaint_or_complete_event(
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def wait_for_replacement(media_id, *, expected_mime_type):
+    async def wait_for_replacement(media_id, *, complaint_id=None, expected_mime_type):
         started.set()
         await release.wait()
         return WhatsAppMediaDownload(
@@ -1018,7 +1179,7 @@ async def test_cancelled_worker_releases_resources_and_event_is_recoverable(
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def pause_download(media_id, *, expected_mime_type):
+    async def pause_download(media_id, *, complaint_id=None, expected_mime_type):
         started.set()
         await release.wait()
         return WhatsAppMediaDownload(

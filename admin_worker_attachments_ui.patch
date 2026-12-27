@@ -1,0 +1,978 @@
+# Admin Worker Assignment attachment UI and Super Admin read-only support
+diff --git a/frontend/src/components/ComplaintWorkerAssignmentPanel.jsx b/frontend/src/components/ComplaintWorkerAssignmentPanel.jsx
+--- a/frontend/src/components/ComplaintWorkerAssignmentPanel.jsx
++++ b/frontend/src/components/ComplaintWorkerAssignmentPanel.jsx
+@@ -2,12 +2,15 @@
+ import {
+   ChevronLeft,
+   ChevronRight,
++  Download,
+   LoaderCircle,
+   UserRoundPlus,
+ } from "lucide-react";
+ import { useAuth } from "../context/AuthContext";
+ import {
+   assignWorkerToComplaint,
++  downloadComplaintWorkerAssignmentAttachment,
++  fetchComplaintWorkerAssignmentAttachments,
+   fetchComplaintWorkerAssignments,
+   fetchWorkers,
+   requestWorkerAssignmentRework,
+@@ -24,7 +27,22 @@
+   return value ? new Date(value).toLocaleString() : "—";
+ }
+ 
+-export function DepartmentAdminWorkerAssignmentPanel({ complaint }) {
++function formatFileSize(fileSizeBytes) {
++  if (fileSizeBytes < 1024) return `${fileSizeBytes} B`;
++  const units = ["KB", "MB", "GB"];
++  let size = fileSizeBytes;
++  let unitIndex = -1;
++  do {
++    size /= 1024;
++    unitIndex += 1;
++  } while (size >= 1024 && unitIndex < units.length - 1);
++  return `${size.toFixed(size < 10 ? 1 : 0)} ${units[unitIndex]}`;
++}
++
++export function DepartmentAdminWorkerAssignmentPanel({
++  complaint,
++  readOnly = false,
++}) {
+   const { token, logout } = useAuth();
+   const availability = getWorkerAssignmentAvailability(complaint);
+   const assignmentLock = useRef(false);
+@@ -101,7 +119,7 @@
+     setPendingReassignment(null);
+     setWorkers([]);
+     setWorkerTotal(0);
+-    if (!availability.canAssign) {
++    if (readOnly || !availability.canAssign) {
+       setWorkersLoading(false);
+       setWorkersError("");
+       return undefined;
+@@ -147,6 +165,7 @@
+     complaint.department_id,
+     complaint.id,
+     logout,
++    readOnly,
+     token,
+     workerPage,
+     workerVersion,
+@@ -278,11 +297,7 @@
+         )}
+       </div>
+ 
+-      {!availability.canAssign ? (
+-        <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
+-          {availability.message}
+-        </p>
+-      ) : (
++      {!readOnly && availability.canAssign && (
+         <form
+           className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end"
+           onSubmit={requestAssignment}
+@@ -352,6 +367,11 @@
+           </button>
+         </form>
+       )}
++      {!readOnly && !availability.canAssign && (
++        <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
++          {availability.message}
++        </p>
++      )}
+ 
+       {availability.canAssign && workerTotal > WORKER_PAGE_SIZE && (
+         <div className="mt-3 flex items-center justify-between gap-3 text-xs text-muted">
+@@ -496,7 +516,14 @@
+                 <WorkerIssueReport
+                   assignment={assignment}
+                   saving={saving}
++                  readOnly={readOnly}
+                   onRequestRework={() => requestRework(assignment.id)}
++                />
++                <WorkerAssignmentAttachments
++                  complaintId={complaint.id}
++                  assignment={assignment}
++                  token={token}
++                  logout={logout}
+                 />
+               </li>
+             ))}
+@@ -510,6 +537,7 @@
+ export function WorkerIssueReport({
+   assignment,
+   saving,
++  readOnly = false,
+   onRequestRework,
+ }) {
+   if (!assignment.issue_description) return null;
+@@ -523,7 +551,8 @@
+         </p>
+       )}
+       <p className="mt-2 whitespace-pre-wrap">{assignment.issue_description}</p>
+-      {assignment.is_current &&
++      {!readOnly &&
++        assignment.is_current &&
+         assignment.status === "ISSUE_REPORTED" && (
+           <button
+             type="button"
+@@ -547,8 +576,189 @@
+   );
+ }
+ 
++export function WorkerAssignmentAttachments({
++  complaintId,
++  assignment,
++  token,
++  logout,
++}) {
++  const [requestVersion, setRequestVersion] = useState(0);
++  const [attachmentState, setAttachmentState] = useState({
++    status: "loading",
++    items: [],
++    error: "",
++  });
++  const [downloadingId, setDownloadingId] = useState("");
++  const [downloadError, setDownloadError] = useState("");
++
++  useEffect(() => {
++    const controller = new AbortController();
++    let active = true;
++    setAttachmentState({ status: "loading", items: [], error: "" });
++    setDownloadError("");
++
++    fetchComplaintWorkerAssignmentAttachments(
++      token,
++      complaintId,
++      assignment.id,
++      { signal: controller.signal }
++    )
++      .then((items) => {
++        if (!Array.isArray(items)) {
++          throw new Error("Invalid Worker attachment response");
++        }
++        if (active) {
++          setAttachmentState({ status: "loaded", items, error: "" });
++        }
++      })
++      .catch((requestError) => {
++        if (!active || controller.signal.aborted) return;
++        if (
++          requestError.status === 401 ||
++          requestError.message === "UNAUTHORIZED"
++        ) {
++          logout();
++        }
++        setAttachmentState({
++          status: "error",
++          items: [],
++          error: getWorkerManagementErrorMessage(
++            requestError,
++            "Unable to load assignment attachments."
++          ),
++        });
++      });
++
++    return () => {
++      active = false;
++      controller.abort();
++    };
++  }, [assignment.id, complaintId, logout, requestVersion, token]);
++
++  async function downloadAttachment(attachment) {
++    setDownloadingId(attachment.id);
++    setDownloadError("");
++    try {
++      const blob = await downloadComplaintWorkerAssignmentAttachment(
++        token,
++        complaintId,
++        assignment.id,
++        attachment.id
++      );
++      const objectUrl = URL.createObjectURL(blob);
++      let link;
++      try {
++        link = document.createElement("a");
++        link.href = objectUrl;
++        link.download = attachment.original_filename;
++        link.style.display = "none";
++        document.body.appendChild(link);
++        link.click();
++      } finally {
++        if (link) link.remove();
++        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
++      }
++    } catch (requestError) {
++      if (
++        requestError.status === 401 ||
++        requestError.message === "UNAUTHORIZED"
++      ) {
++        logout();
++      }
++      setDownloadError(
++        getWorkerManagementErrorMessage(
++          requestError,
++          "Unable to download this attachment."
++        )
++      );
++    } finally {
++      setDownloadingId("");
++    }
++  }
++
++  return (
++    <section
++      aria-label={`Attachments for ${assignment.worker_name}`}
++      data-assignment-id={assignment.id}
++      className="mt-3 rounded-lg bg-slate-50 p-3 dark:bg-slate-900/40"
++    >
++      <h5 className="text-sm font-semibold text-ink">Attachments</h5>
++      {attachmentState.status === "loading" ? (
++        <p role="status" className="mt-2 text-sm text-muted">
++          Loading attachments...
++        </p>
++      ) : attachmentState.status === "error" ? (
++        <div className="mt-2 flex flex-wrap items-center gap-3">
++          <p role="alert" className="text-sm text-red-700 dark:text-red-300">
++            {attachmentState.error}
++          </p>
++          <button
++            type="button"
++            onClick={() => setRequestVersion((version) => version + 1)}
++            className="rounded border border-line px-2.5 py-1 text-xs font-semibold text-body"
++          >
++            Retry attachments
++          </button>
++        </div>
++      ) : attachmentState.items.length === 0 ? (
++        <p className="mt-2 text-sm text-muted">No attachments uploaded.</p>
++      ) : (
++        <ul className="mt-2 space-y-2">
++          {attachmentState.items.map((attachment) => (
++            <li
++              key={attachment.id}
++              className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
++            >
++              <div className="min-w-0">
++                <p className="break-all text-sm font-medium text-ink">
++                  {attachment.original_filename}
++                </p>
++                <p className="mt-0.5 text-xs text-muted">
++                  {formatFileSize(attachment.file_size_bytes)} · Uploaded{" "}
++                  <time dateTime={attachment.created_at}>
++                    {formatTimestamp(attachment.created_at)}
++                  </time>
++                </p>
++              </div>
++              <button
++                type="button"
++                aria-label={`Download ${attachment.original_filename}`}
++                disabled={Boolean(downloadingId)}
++                onClick={() => void downloadAttachment(attachment)}
++                className="inline-flex w-fit items-center gap-2 rounded border border-line px-3 py-1.5 text-xs font-semibold text-body disabled:cursor-not-allowed disabled:opacity-50"
++              >
++                {downloadingId === attachment.id ? (
++                  <LoaderCircle
++                    className="h-3.5 w-3.5 animate-spin"
++                    aria-hidden="true"
++                  />
++                ) : (
++                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
++                )}
++                {downloadingId === attachment.id
++                  ? "Downloading..."
++                  : "Download"}
++              </button>
++            </li>
++          ))}
++        </ul>
++      )}
++      {downloadError && (
++        <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">
++          {downloadError}
++        </p>
++      )}
++    </section>
++  );
++}
++
+ export default function ComplaintWorkerAssignmentPanel(props) {
+   const { admin } = useAuth();
+-  if (admin?.role !== "ADMIN") return null;
+-  return <DepartmentAdminWorkerAssignmentPanel {...props} />;
++  if (!["ADMIN", "SUPER_ADMIN"].includes(admin?.role)) return null;
++  return (
++    <DepartmentAdminWorkerAssignmentPanel
++      {...props}
++      readOnly={admin.role === "SUPER_ADMIN"}
++    />
++  );
+ }
+
+diff --git a/frontend/src/components/ComplaintWorkerAssignmentPanel.test.js b/frontend/src/components/ComplaintWorkerAssignmentPanel.test.js
+--- a/frontend/src/components/ComplaintWorkerAssignmentPanel.test.js
++++ b/frontend/src/components/ComplaintWorkerAssignmentPanel.test.js
+@@ -1,13 +1,47 @@
+ import assert from "node:assert/strict";
+ import { after, before, test } from "node:test";
+-import { createElement } from "react";
++import { act, createElement, Fragment } from "react";
++import { JSDOM } from "jsdom";
+ import { renderToStaticMarkup } from "react-dom/server";
+ import { createServer } from "vite";
+ 
+ let server;
++let createRoot;
+ let WorkerIssueReport;
++let WorkerAssignmentAttachments;
++let dom;
++let originalFetch;
++let originalGlobals;
++let originalCreateObjectURL;
++let originalRevokeObjectURL;
++let originalAnchorClick;
+ 
+ before(async () => {
++  originalFetch = globalThis.fetch;
++  originalGlobals = new Map(
++    ["window", "document", "navigator", "localStorage", "HTMLElement"].map(
++      (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]
++    )
++  );
++  dom = new JSDOM("<!doctype html><html><body></body></html>", {
++    url: "http://localhost",
++  });
++  globalThis.window = dom.window;
++  globalThis.document = dom.window.document;
++  globalThis.HTMLElement = dom.window.HTMLElement;
++  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
++  Object.defineProperty(globalThis, "navigator", {
++    configurable: true,
++    value: dom.window.navigator,
++  });
++  Object.defineProperty(globalThis, "localStorage", {
++    configurable: true,
++    value: dom.window.localStorage,
++  });
++  originalCreateObjectURL = URL.createObjectURL;
++  originalRevokeObjectURL = URL.revokeObjectURL;
++  originalAnchorClick = dom.window.HTMLAnchorElement.prototype.click;
++  ({ createRoot } = await import("react-dom/client"));
+   server = await createServer({
+     configFile: "vite.config.js",
+     server: { middlewareMode: true, hmr: false },
+@@ -17,10 +51,24 @@
+     "/src/components/ComplaintWorkerAssignmentPanel.jsx"
+   );
+   WorkerIssueReport = module.WorkerIssueReport;
++  WorkerAssignmentAttachments = module.WorkerAssignmentAttachments;
+ });
+ 
+ after(async () => {
+   if (server) await server.close();
++  globalThis.fetch = originalFetch;
++  URL.createObjectURL = originalCreateObjectURL;
++  URL.revokeObjectURL = originalRevokeObjectURL;
++  dom.window.HTMLAnchorElement.prototype.click = originalAnchorClick;
++  for (const [key, descriptor] of originalGlobals) {
++    if (descriptor) {
++      Object.defineProperty(globalThis, key, descriptor);
++    } else {
++      delete globalThis[key];
++    }
++  }
++  delete globalThis.IS_REACT_ACT_ENVIRONMENT;
++  dom.window.close();
+ });
+ 
+ function renderIssueReport(overrides = {}) {
+@@ -54,3 +102,304 @@
+   assert.match(markup, /A replacement part is needed\./);
+   assert.doesNotMatch(markup, /Request rework/);
+ });
++
++function attachment(id, overrides = {}) {
++  return {
++    id,
++    assignment_id: "assignment-a",
++    original_filename: "inspection report.pdf",
++    mime_type: "application/pdf",
++    file_size_bytes: 1572864,
++    uploader_worker_id: "worker-a",
++    created_at: "2026-12-20T10:30:00Z",
++    ...overrides,
++  };
++}
++
++function response(body, status = 200, contentType = "application/json") {
++  const bodyContent =
++    contentType === "application/json" ? JSON.stringify(body) : body;
++  return new Response(bodyContent, {
++    status,
++    headers: { "Content-Type": contentType },
++  });
++}
++
++async function withFetch(fetchImpl, callback) {
++  globalThis.fetch = fetchImpl;
++  dom.window.localStorage.setItem("admin_token", "admin-test-token");
++  try {
++    return await callback();
++  } finally {
++    globalThis.fetch = originalFetch;
++  }
++}
++
++async function mountAttachments(props) {
++  const container = document.createElement("div");
++  document.body.append(container);
++  const root = createRoot(container);
++  await act(async () => {
++    root.render(createElement(WorkerAssignmentAttachments, props));
++  });
++  return {
++    container,
++    async rerender(nextProps = props) {
++      await act(async () => {
++        root.render(createElement(WorkerAssignmentAttachments, nextProps));
++      });
++    },
++    async unmount() {
++      await act(async () => root.unmount());
++      container.remove();
++    },
++  };
++}
++
++async function flushReact() {
++  await act(async () => {
++    await Promise.resolve();
++    await Promise.resolve();
++  });
++}
++
++function attachmentProps(overrides = {}) {
++  return {
++    complaintId: "complaint-1",
++    assignment: {
++      id: "assignment-a",
++      worker_name: "Field Worker",
++    },
++    token: "admin-test-token",
++    logout() {},
++    ...overrides,
++  };
++}
++
++test("assignment attachments show filename, readable size, and upload date", async () => {
++  let fetchCount = 0;
++  await withFetch(async () => {
++    fetchCount += 1;
++    return response([attachment("attachment-a")]);
++  }, async () => {
++    const props = attachmentProps();
++    const mounted = await mountAttachments(props);
++    try {
++      await flushReact();
++      assert.match(mounted.container.textContent, /inspection report\.pdf/);
++      assert.match(mounted.container.textContent, /1\.5 MB/);
++      assert.match(mounted.container.textContent, /Uploaded/);
++      assert.equal(
++        mounted.container.querySelector("time").getAttribute("dateTime"),
++        "2026-12-20T10:30:00Z"
++      );
++      await mounted.rerender();
++      await flushReact();
++      assert.equal(fetchCount, 1);
++    } finally {
++      await mounted.unmount();
++    }
++  });
++});
++
++test("assignment attachments show an empty state and loading then error states", async () => {
++  await withFetch(async () => response([]), async () => {
++    const mounted = await mountAttachments(attachmentProps());
++    try {
++      await flushReact();
++      assert.match(mounted.container.textContent, /No attachments uploaded/);
++    } finally {
++      await mounted.unmount();
++    }
++  });
++
++  let rejectResponse;
++  await withFetch(
++    () =>
++      new Promise((resolve) => {
++        rejectResponse = resolve;
++      }),
++    async () => {
++      const mounted = await mountAttachments(attachmentProps());
++      try {
++        assert.match(mounted.container.textContent, /Loading attachments/);
++        await act(async () => {
++          rejectResponse(
++            response(
++              { detail: "Storage unavailable" },
++              503
++            )
++          );
++          await Promise.resolve();
++          await Promise.resolve();
++        });
++        await flushReact();
++        assert.match(
++          mounted.container.querySelector('[role="alert"]').textContent,
++          /temporarily unavailable/
++        );
++        assert.ok(
++          Array.from(mounted.container.querySelectorAll("button")).some(
++            (button) => button.textContent.includes("Retry attachments")
++          )
++        );
++      } finally {
++        await mounted.unmount();
++      }
++    }
++  );
++});
++
++test("assignment attachment download uses authenticated Blob and original filename", async () => {
++  const fetchCalls = [];
++  const createdUrls = [];
++  const revokedUrls = [];
++  const clickedLinks = [];
++  URL.createObjectURL = (blob) => {
++    assert.ok(blob instanceof Blob);
++    createdUrls.push("blob:worker-attachment");
++    return "blob:worker-attachment";
++  };
++  URL.revokeObjectURL = (objectUrl) => revokedUrls.push(objectUrl);
++  dom.window.HTMLAnchorElement.prototype.click = function click() {
++    clickedLinks.push({ href: this.href, filename: this.download });
++  };
++
++  await withFetch(async (input, options = {}) => {
++    const url = new URL(input, "http://localhost");
++    fetchCalls.push({ path: url.pathname, headers: options.headers });
++    if (url.pathname.endsWith("/attachments")) {
++      return response([attachment("attachment-a")]);
++    }
++    return response(
++      new Blob(["pdf bytes"], { type: "application/pdf" }),
++      200,
++      "application/pdf"
++    );
++  }, async () => {
++    const mounted = await mountAttachments(attachmentProps());
++    try {
++      await flushReact();
++      const button = mounted.container.querySelector(
++        'button[aria-label="Download inspection report.pdf"]'
++      );
++      assert.ok(button);
++      await act(async () => {
++        button.click();
++        await Promise.resolve();
++        await Promise.resolve();
++      });
++      await flushReact();
++      await new Promise((resolve) => dom.window.setTimeout(resolve, 5));
++
++      assert.equal(fetchCalls.length, 2);
++      assert.match(fetchCalls[1].path, /attachment-a\/download$/);
++      assert.equal(
++        fetchCalls[1].headers.Authorization,
++        "Bearer admin-test-token"
++      );
++      assert.deepEqual(createdUrls, ["blob:worker-attachment"]);
++      assert.deepEqual(revokedUrls, ["blob:worker-attachment"]);
++      assert.deepEqual(clickedLinks, [
++        {
++          href: "blob:worker-attachment",
++          filename: "inspection report.pdf",
++        },
++      ]);
++    } finally {
++      await mounted.unmount();
++    }
++  });
++});
++
++test("failed assignment attachment downloads display an error without creating a URL", async () => {
++  let createUrlCalls = 0;
++  URL.createObjectURL = () => {
++    createUrlCalls += 1;
++    return "blob:unexpected";
++  };
++
++  await withFetch(async (input) => {
++    const path = new URL(input, "http://localhost").pathname;
++    if (path.endsWith("/attachments")) {
++      return response([attachment("attachment-a")]);
++    }
++    return response({ detail: "Storage unavailable" }, 503);
++  }, async () => {
++    const mounted = await mountAttachments(attachmentProps());
++    try {
++      await flushReact();
++      await act(async () => {
++        mounted.container
++          .querySelector(
++            'button[aria-label="Download inspection report.pdf"]'
++          )
++          .click();
++        await Promise.resolve();
++        await Promise.resolve();
++      });
++      await flushReact();
++      assert.match(
++        mounted.container.querySelector('[role="alert"]').textContent,
++        /temporarily unavailable/
++      );
++      assert.equal(createUrlCalls, 0);
++    } finally {
++      await mounted.unmount();
++    }
++  });
++});
++
++test("multiple assignments load their own attachment lists independently", async () => {
++  const listRequests = [];
++  await withFetch(async (input) => {
++    const path = new URL(input, "http://localhost").pathname;
++    const assignmentId = path.includes("/assignment-a/")
++      ? "assignment-a"
++      : "assignment-b";
++    listRequests.push(assignmentId);
++    return response([
++      attachment(`attachment-${assignmentId}`, {
++        assignment_id: assignmentId,
++        original_filename: `${assignmentId}.pdf`,
++      }),
++    ]);
++  }, async () => {
++    const container = document.createElement("div");
++    document.body.append(container);
++    const root = createRoot(container);
++    await act(async () => {
++      root.render(
++        createElement(
++          Fragment,
++          null,
++          createElement(WorkerAssignmentAttachments, {
++            ...attachmentProps(),
++            assignment: { id: "assignment-a", worker_name: "Worker A" },
++          }),
++          createElement(WorkerAssignmentAttachments, {
++            ...attachmentProps(),
++            assignment: { id: "assignment-b", worker_name: "Worker B" },
++          })
++        )
++      );
++    });
++    try {
++      await flushReact();
++      const first = container.querySelector(
++        '[data-assignment-id="assignment-a"]'
++      );
++      const second = container.querySelector(
++        '[data-assignment-id="assignment-b"]'
++      );
++      assert.match(first.textContent, /assignment-a\.pdf/);
++      assert.doesNotMatch(first.textContent, /assignment-b\.pdf/);
++      assert.match(second.textContent, /assignment-b\.pdf/);
++      assert.doesNotMatch(second.textContent, /assignment-a\.pdf/);
++      assert.deepEqual(listRequests.sort(), ["assignment-a", "assignment-b"]);
++    } finally {
++      await act(async () => root.unmount());
++      container.remove();
++    }
++  });
++});
+
+diff --git a/frontend/src/pages/ComplaintDetailPage.jsx b/frontend/src/pages/ComplaintDetailPage.jsx
+--- a/frontend/src/pages/ComplaintDetailPage.jsx
++++ b/frontend/src/pages/ComplaintDetailPage.jsx
+@@ -810,7 +810,7 @@
+ 
+       <ComplaintRoutingInformation complaint={detail} />
+ 
+-      {isDepartmentAdmin && (
++      {(isDepartmentAdmin || isSuperAdmin) && (
+         <ComplaintWorkerAssignmentPanel
+           key={complaintId}
+           complaint={{ ...detail, id: complaintId }}
+
+diff --git a/frontend/src/pages/ComplaintDetailPage.integration.test.js b/frontend/src/pages/ComplaintDetailPage.integration.test.js
+--- a/frontend/src/pages/ComplaintDetailPage.integration.test.js
++++ b/frontend/src/pages/ComplaintDetailPage.integration.test.js
+@@ -34,6 +34,8 @@
+   detailStatus = 200,
+   role = "ADMIN",
+   classificationStatus = 200,
++  assignmentItems = [],
++  attachmentStatus = 200,
+ } = {}) {
+   return async (input, options = {}) => {
+     const path = new URL(input, "http://localhost").pathname;
+@@ -101,7 +103,16 @@
+       path ===
+       "/api/admin/complaints/complaint-1/worker-assignments"
+     ) {
+-      return jsonResponse({ items: [], total: 0 });
++      return jsonResponse({
++        items: assignmentItems,
++        total: assignmentItems.length,
++      });
++    }
++    if (/\/worker-assignments\/[^/]+\/attachments$/.test(path)) {
++      return jsonResponse(
++        attachmentStatus === 200 ? [] : { detail: "Storage unavailable" },
++        attachmentStatus
++      );
+     }
+     return jsonResponse({});
+   };
+@@ -398,3 +409,49 @@
+   assert.doesNotMatch(container.textContent, /Complaint classification saved/);
+   await unmount();
+ });
++
++test("Super Admins can view assignment attachments without management actions", async () => {
++  const assignment = {
++    id: "assignment-1",
++    complaint_id: "complaint-1",
++    worker_id: "worker-1",
++    worker_name: "Field Worker",
++    worker_phone_number: "+12025550123",
++    department_id: "department-1",
++    department_name: "Public Works",
++    assigned_by_admin_id: "admin-1",
++    assigned_by_admin_name: "Test Admin",
++    status: "ISSUE_REPORTED",
++    is_current: true,
++    assigned_at: "2026-12-20T10:00:00Z",
++    accepted_at: null,
++    started_at: null,
++    completed_at: null,
++    issue_reported_at: "2026-12-21T10:00:00Z",
++    issue_description: "A replacement part is needed.",
++    created_at: "2026-12-20T10:00:00Z",
++    updated_at: "2026-12-21T10:00:00Z",
++  };
++  await renderComplaintPage(
++    routeFetch({
++      role: "SUPER_ADMIN",
++      assignmentItems: [assignment],
++      attachmentStatus: 503,
++    })
++  );
++
++  assert.match(container.textContent, /Worker assignment/);
++  assert.match(container.textContent, /Assignment history/);
++  assert.match(container.textContent, /Field Worker/);
++  assert.match(container.textContent, /Attachments/);
++  assert.match(container.textContent, /temporarily unavailable/);
++  assert.doesNotMatch(container.textContent, /Active Worker in/);
++  assert.doesNotMatch(container.textContent, /Request rework/);
++  assert.equal(
++    Array.from(container.querySelectorAll("button")).some((button) =>
++      button.textContent.includes("Assign Worker")
++    ),
++    false
++  );
++  await unmount();
++});
+
+diff --git a/frontend/src/services/adminApi.js b/frontend/src/services/adminApi.js
+--- a/frontend/src/services/adminApi.js
++++ b/frontend/src/services/adminApi.js
+@@ -705,6 +705,48 @@
+   );
+ }
+ 
++export function fetchComplaintWorkerAssignmentAttachments(
++  token,
++  complaintId,
++  assignmentId,
++  { signal } = {}
++) {
++  return apiRequest(
++    buildAdminResourceUrl([
++      "complaints",
++      complaintId,
++      "worker-assignments",
++      assignmentId,
++      "attachments",
++    ]),
++    token,
++    { signal }
++  );
++}
++
++export async function downloadComplaintWorkerAssignmentAttachment(
++  token,
++  complaintId,
++  assignmentId,
++  attachmentId,
++  { signal } = {}
++) {
++  const response = await fetchAdminApiResponse(
++    buildAdminResourceUrl([
++      "complaints",
++      complaintId,
++      "worker-assignments",
++      assignmentId,
++      "attachments",
++      attachmentId,
++      "download",
++    ]),
++    token,
++    { signal }
++  );
++  return response.blob();
++}
++
+ export function assignWorkerToComplaint(token, complaintId, workerId) {
+   return apiRequest(
+     buildAdminResourceUrl([
+
+diff --git a/frontend/src/services/adminApi.test.js b/frontend/src/services/adminApi.test.js
+--- a/frontend/src/services/adminApi.test.js
++++ b/frontend/src/services/adminApi.test.js
+@@ -26,7 +26,9 @@
+   fetchComplaints,
+   fetchComplaintMedia,
+   fetchComplaintStatusHistory,
++  fetchComplaintWorkerAssignmentAttachments,
+   fetchComplaintWorkerAssignments,
++  downloadComplaintWorkerAssignmentAttachment,
+   requestWorkerAssignmentRework,
+   fetchDepartmentCategories,
+   fetchDepartmentMembers,
+@@ -291,6 +293,67 @@
+         assert.deepEqual(JSON.parse(requestOptions.body), call.body);
+       }
+     }
++  }
++);
++
++test(
++  "Worker assignment attachment helpers use authenticated list and Blob download endpoints",
++  async () => {
++    const calls = [];
++    const expectedBytes = new Uint8Array([37, 80, 68, 70]);
++    const result = await withMockedFetch(
++      async (input, options = {}) => {
++        const path = new URL(input, "http://localhost").pathname;
++        calls.push({ path, options });
++        if (path.endsWith("/attachments")) {
++          return new Response(
++            JSON.stringify([{ id: "attachment-1" }]),
++            {
++              status: 200,
++              headers: { "Content-Type": "application/json" },
++            }
++          );
++        }
++        return new Response(new Blob([expectedBytes]), {
++          status: 200,
++          headers: { "Content-Type": "application/pdf" },
++        });
++      },
++      async () => {
++        const attachments = await fetchComplaintWorkerAssignmentAttachments(
++          "admin-token",
++          "complaint-1",
++          "assignment-1"
++        );
++        const blob = await downloadComplaintWorkerAssignmentAttachment(
++          "admin-token",
++          "complaint-1",
++          "assignment-1",
++          "attachment-1"
++        );
++        return { attachments, blob };
++      }
++    );
++
++    assert.deepEqual(result.attachments, [{ id: "attachment-1" }]);
++    assert.equal(result.blob.type, "application/pdf");
++    assert.deepEqual(
++      [...new Uint8Array(await result.blob.arrayBuffer())],
++      [...expectedBytes]
++    );
++    assert.deepEqual(
++      calls.map(({ path }) => path),
++      [
++        "/api/admin/complaints/complaint-1/worker-assignments/assignment-1/attachments",
++        "/api/admin/complaints/complaint-1/worker-assignments/assignment-1/attachments/attachment-1/download",
++      ]
++    );
++    assert.ok(
++      calls.every(
++        ({ options }) =>
++          options.headers.Authorization === "Bearer admin-token"
++      )
++    );
+   }
+ );
+ 
+
+diff --git a/backend/app/api/routes/admin_worker_assignments.py b/backend/app/api/routes/admin_worker_assignments.py
+--- a/backend/app/api/routes/admin_worker_assignments.py
++++ b/backend/app/api/routes/admin_worker_assignments.py
+@@ -61,9 +61,7 @@
+ )
+ def read_complaint_worker_assignments(
+     complaint_id: uuid.UUID,
+-    current_admin: Admin = Depends(
+-        require_admin_role(AdminRole.ADMIN)
+-    ),
++    current_admin: Admin = Depends(get_current_admin),
+     db: Session = Depends(get_db),
+ ) -> WorkerAssignmentHistoryResponse:
+     return list_complaint_worker_assignments(
+
+diff --git a/backend/app/services/worker_assignment_service.py b/backend/app/services/worker_assignment_service.py
+--- a/backend/app/services/worker_assignment_service.py
++++ b/backend/app/services/worker_assignment_service.py
+@@ -301,11 +301,6 @@
+     complaint_id: uuid.UUID,
+     admin: Admin,
+ ) -> WorkerAssignmentHistoryResponse:
+-    if admin.role is not AdminRole.ADMIN:
+-        raise HTTPException(
+-            status_code=status.HTTP_403_FORBIDDEN,
+-            detail="Only Department Admins can review Worker assignments",
+-        )
+     access_scope = get_complaint_access_scope(db, admin)
+     _load_authorized_complaint(
+         db,
+
+diff --git a/backend/tests/test_worker_assignment_api.py b/backend/tests/test_worker_assignment_api.py
+--- a/backend/tests/test_worker_assignment_api.py
++++ b/backend/tests/test_worker_assignment_api.py
+@@ -468,7 +468,7 @@
+     assert response.json()["detail"] == "Attachment storage is unavailable"
+ 
+ 
+-def test_superadmin_cannot_read_worker_assignment_endpoints(
++def test_superadmin_can_read_assignment_history_but_not_assignment_list(
+     worker_assignment_client,
+     db_session,
+ ):
+@@ -486,7 +486,8 @@
+         headers=headers,
+     )
+ 
+-    assert complaint_history.status_code == 403
++    assert complaint_history.status_code == 200
++    assert complaint_history.json() == {"items": [], "total": 0}
+     assert assignment_list.status_code == 403
+ 
+ 
+

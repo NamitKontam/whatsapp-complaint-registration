@@ -2,12 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
+  Download,
   LoaderCircle,
   UserRoundPlus,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import {
   assignWorkerToComplaint,
+  downloadComplaintWorkerAssignmentAttachment,
+  fetchComplaintWorkerAssignmentAttachments,
   fetchComplaintWorkerAssignments,
   fetchWorkers,
   requestWorkerAssignmentRework,
@@ -24,7 +27,22 @@ function formatTimestamp(value) {
   return value ? new Date(value).toLocaleString() : "—";
 }
 
-export function DepartmentAdminWorkerAssignmentPanel({ complaint }) {
+function formatFileSize(fileSizeBytes) {
+  if (fileSizeBytes < 1024) return `${fileSizeBytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let size = fileSizeBytes;
+  let unitIndex = -1;
+  do {
+    size /= 1024;
+    unitIndex += 1;
+  } while (size >= 1024 && unitIndex < units.length - 1);
+  return `${size.toFixed(size < 10 ? 1 : 0)} ${units[unitIndex]}`;
+}
+
+export function DepartmentAdminWorkerAssignmentPanel({
+  complaint,
+  readOnly = false,
+}) {
   const { token, logout } = useAuth();
   const availability = getWorkerAssignmentAvailability(complaint);
   const assignmentLock = useRef(false);
@@ -101,7 +119,7 @@ export function DepartmentAdminWorkerAssignmentPanel({ complaint }) {
     setPendingReassignment(null);
     setWorkers([]);
     setWorkerTotal(0);
-    if (!availability.canAssign) {
+    if (readOnly || !availability.canAssign) {
       setWorkersLoading(false);
       setWorkersError("");
       return undefined;
@@ -147,6 +165,7 @@ export function DepartmentAdminWorkerAssignmentPanel({ complaint }) {
     complaint.department_id,
     complaint.id,
     logout,
+    readOnly,
     token,
     workerPage,
     workerVersion,
@@ -278,11 +297,7 @@ export function DepartmentAdminWorkerAssignmentPanel({ complaint }) {
         )}
       </div>
 
-      {!availability.canAssign ? (
-        <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
-          {availability.message}
-        </p>
-      ) : (
+      {!readOnly && availability.canAssign && (
         <form
           className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end"
           onSubmit={requestAssignment}
@@ -351,6 +366,11 @@ export function DepartmentAdminWorkerAssignmentPanel({ complaint }) {
             {currentAssignment ? "Reassign Worker" : "Assign Worker"}
           </button>
         </form>
+      )}
+      {!readOnly && !availability.canAssign && (
+        <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
+          {availability.message}
+        </p>
       )}
 
       {availability.canAssign && workerTotal > WORKER_PAGE_SIZE && (
@@ -496,7 +516,14 @@ export function DepartmentAdminWorkerAssignmentPanel({ complaint }) {
                 <WorkerIssueReport
                   assignment={assignment}
                   saving={saving}
+                  readOnly={readOnly}
                   onRequestRework={() => requestRework(assignment.id)}
+                />
+                <WorkerAssignmentAttachments
+                  complaintId={complaint.id}
+                  assignment={assignment}
+                  token={token}
+                  logout={logout}
                 />
               </li>
             ))}
@@ -510,6 +537,7 @@ export function DepartmentAdminWorkerAssignmentPanel({ complaint }) {
 export function WorkerIssueReport({
   assignment,
   saving,
+  readOnly = false,
   onRequestRework,
 }) {
   if (!assignment.issue_description) return null;
@@ -523,7 +551,8 @@ export function WorkerIssueReport({
         </p>
       )}
       <p className="mt-2 whitespace-pre-wrap">{assignment.issue_description}</p>
-      {assignment.is_current &&
+      {!readOnly &&
+        assignment.is_current &&
         assignment.status === "ISSUE_REPORTED" && (
           <button
             type="button"
@@ -547,8 +576,189 @@ function AssignmentTimestamp({ label, value }) {
   );
 }
 
+export function WorkerAssignmentAttachments({
+  complaintId,
+  assignment,
+  token,
+  logout,
+}) {
+  const [requestVersion, setRequestVersion] = useState(0);
+  const [attachmentState, setAttachmentState] = useState({
+    status: "loading",
+    items: [],
+    error: "",
+  });
+  const [downloadingId, setDownloadingId] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    setAttachmentState({ status: "loading", items: [], error: "" });
+    setDownloadError("");
+
+    fetchComplaintWorkerAssignmentAttachments(
+      token,
+      complaintId,
+      assignment.id,
+      { signal: controller.signal }
+    )
+      .then((items) => {
+        if (!Array.isArray(items)) {
+          throw new Error("Invalid Worker attachment response");
+        }
+        if (active) {
+          setAttachmentState({ status: "loaded", items, error: "" });
+        }
+      })
+      .catch((requestError) => {
+        if (!active || controller.signal.aborted) return;
+        if (
+          requestError.status === 401 ||
+          requestError.message === "UNAUTHORIZED"
+        ) {
+          logout();
+        }
+        setAttachmentState({
+          status: "error",
+          items: [],
+          error: getWorkerManagementErrorMessage(
+            requestError,
+            "Unable to load assignment attachments."
+          ),
+        });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [assignment.id, complaintId, logout, requestVersion, token]);
+
+  async function downloadAttachment(attachment) {
+    setDownloadingId(attachment.id);
+    setDownloadError("");
+    try {
+      const blob = await downloadComplaintWorkerAssignmentAttachment(
+        token,
+        complaintId,
+        assignment.id,
+        attachment.id
+      );
+      const objectUrl = URL.createObjectURL(blob);
+      let link;
+      try {
+        link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = attachment.original_filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        link.click();
+      } finally {
+        if (link) link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      }
+    } catch (requestError) {
+      if (
+        requestError.status === 401 ||
+        requestError.message === "UNAUTHORIZED"
+      ) {
+        logout();
+      }
+      setDownloadError(
+        getWorkerManagementErrorMessage(
+          requestError,
+          "Unable to download this attachment."
+        )
+      );
+    } finally {
+      setDownloadingId("");
+    }
+  }
+
+  return (
+    <section
+      aria-label={`Attachments for ${assignment.worker_name}`}
+      data-assignment-id={assignment.id}
+      className="mt-3 rounded-lg bg-slate-50 p-3 dark:bg-slate-900/40"
+    >
+      <h5 className="text-sm font-semibold text-ink">Attachments</h5>
+      {attachmentState.status === "loading" ? (
+        <p role="status" className="mt-2 text-sm text-muted">
+          Loading attachments...
+        </p>
+      ) : attachmentState.status === "error" ? (
+        <div className="mt-2 flex flex-wrap items-center gap-3">
+          <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+            {attachmentState.error}
+          </p>
+          <button
+            type="button"
+            onClick={() => setRequestVersion((version) => version + 1)}
+            className="rounded border border-line px-2.5 py-1 text-xs font-semibold text-body"
+          >
+            Retry attachments
+          </button>
+        </div>
+      ) : attachmentState.items.length === 0 ? (
+        <p className="mt-2 text-sm text-muted">No attachments uploaded.</p>
+      ) : (
+        <ul className="mt-2 space-y-2">
+          {attachmentState.items.map((attachment) => (
+            <li
+              key={attachment.id}
+              className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div className="min-w-0">
+                <p className="break-all text-sm font-medium text-ink">
+                  {attachment.original_filename}
+                </p>
+                <p className="mt-0.5 text-xs text-muted">
+                  {formatFileSize(attachment.file_size_bytes)} · Uploaded{" "}
+                  <time dateTime={attachment.created_at}>
+                    {formatTimestamp(attachment.created_at)}
+                  </time>
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label={`Download ${attachment.original_filename}`}
+                disabled={Boolean(downloadingId)}
+                onClick={() => void downloadAttachment(attachment)}
+                className="inline-flex w-fit items-center gap-2 rounded border border-line px-3 py-1.5 text-xs font-semibold text-body disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {downloadingId === attachment.id ? (
+                  <LoaderCircle
+                    className="h-3.5 w-3.5 animate-spin"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                {downloadingId === attachment.id
+                  ? "Downloading..."
+                  : "Download"}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {downloadError && (
+        <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">
+          {downloadError}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export default function ComplaintWorkerAssignmentPanel(props) {
   const { admin } = useAuth();
-  if (admin?.role !== "ADMIN") return null;
-  return <DepartmentAdminWorkerAssignmentPanel {...props} />;
+  if (!["ADMIN", "SUPER_ADMIN"].includes(admin?.role)) return null;
+  return (
+    <DepartmentAdminWorkerAssignmentPanel
+      {...props}
+      readOnly={admin.role === "SUPER_ADMIN"}
+    />
+  );
 }

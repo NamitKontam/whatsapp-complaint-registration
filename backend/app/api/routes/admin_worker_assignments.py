@@ -1,11 +1,16 @@
 import uuid
+from re import sub
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import require_admin_role
+from app.api.dependencies import get_current_admin, require_admin_role
 from app.db.session import get_db
 from app.models.admin import Admin, AdminRole
+from app.schemas.worker_assignment_attachments import (
+    WorkerAssignmentAttachmentResponse,
+)
 from app.schemas.worker_assignments import (
     WorkerAssignmentCreateRequest,
     WorkerAssignmentHistoryResponse,
@@ -15,7 +20,9 @@ from app.schemas.worker_assignments import (
 )
 from app.services.worker_assignment_service import (
     assign_worker_to_complaint,
+    get_worker_assignment_attachment_data,
     list_complaint_worker_assignments,
+    list_worker_assignment_attachments,
     list_worker_assignments,
     request_worker_assignment_rework,
 )
@@ -54,15 +61,64 @@ def post_complaint_worker_assignment(
 )
 def read_complaint_worker_assignments(
     complaint_id: uuid.UUID,
-    current_admin: Admin = Depends(
-        require_admin_role(AdminRole.ADMIN)
-    ),
+    current_admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> WorkerAssignmentHistoryResponse:
     return list_complaint_worker_assignments(
         db,
         complaint_id=complaint_id,
         admin=current_admin,
+    )
+
+
+@router.get(
+    "/complaints/{complaint_id}/worker-assignments/{assignment_id}/attachments",
+    response_model=list[WorkerAssignmentAttachmentResponse],
+)
+def read_worker_assignment_attachments(
+    complaint_id: uuid.UUID,
+    assignment_id: uuid.UUID,
+    current_admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> list[WorkerAssignmentAttachmentResponse]:
+    return list_worker_assignment_attachments(
+        db,
+        complaint_id=complaint_id,
+        assignment_id=assignment_id,
+        admin=current_admin,
+    )
+
+
+@router.get(
+    "/complaints/{complaint_id}/worker-assignments/{assignment_id}"
+    "/attachments/{attachment_id}/download",
+    response_model=None,
+)
+async def read_worker_assignment_attachment(
+    complaint_id: uuid.UUID,
+    assignment_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    current_admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    content, mime_type, filename = await get_worker_assignment_attachment_data(
+        db,
+        complaint_id=complaint_id,
+        assignment_id=assignment_id,
+        attachment_id=attachment_id,
+        admin=current_admin,
+    )
+    safe_filename = _safe_attachment_filename(filename)
+    return Response(
+        content=content,
+        media_type=mime_type,
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": (
+                f'attachment; filename="{safe_filename[0]}"; '
+                f"filename*=UTF-8''{safe_filename[1]}"
+            ),
+        },
     )
 
 
@@ -115,3 +171,17 @@ def read_worker_assignments(
         assignment_status=assignment_status,
         is_current=is_current,
     )
+
+
+def _safe_attachment_filename(filename: str) -> tuple[str, str]:
+    clean_filename = "".join(
+        character
+        for character in filename
+        if ord(character) >= 32 and ord(character) != 127
+    )
+    clean_filename = clean_filename.replace("\\", "/").rsplit("/", 1)[-1]
+    clean_filename = clean_filename.strip() or "attachment"
+    fallback = sub(r"[^A-Za-z0-9._-]", "_", clean_filename)
+    if not fallback.strip("._"):
+        fallback = "attachment"
+    return fallback, quote(clean_filename, safe="")

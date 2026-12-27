@@ -1,9 +1,13 @@
 import { useState } from "react";
 import { MessageSquareText, Lock, Mail } from "lucide-react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import { getAdminLoginRedirect } from "../utils/adminComplaintRedirect";
 
 export default function LoginPage() {
   const { login, loginNotice } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -15,6 +19,11 @@ export default function LoginPage() {
     setSubmitting(true);
     try {
       await login(email, password);
+      const target = getAdminLoginRedirect(
+        location.pathname,
+        location.search
+      );
+      if (target) navigate(target, { replace: true });
     } catch (err) {
       setError(err.message || "Login failed");
     } finally {

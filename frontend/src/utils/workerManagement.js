@@ -1,9 +1,13 @@
 export const WORKER_MANAGEMENT_PAGE_SIZE = 20;
 
 export function buildWorkerCreatePayload(values) {
+  const email = typeof values.email === "string"
+    ? values.email.trim().toLowerCase()
+    : "";
   return {
     name: values.name.trim(),
     phone_number: values.phone_number.trim(),
+    email: email || null,
     department_id: values.department_id,
     whatsapp_notification_consent:
       values.whatsapp_notification_consent === true,
@@ -14,6 +18,10 @@ export function buildWorkerUpdatePayload(values, worker, isSuperAdmin) {
   const updates = {};
   const name = values.name.trim();
   const phoneNumber = values.phone_number.trim();
+  const email = typeof values.email === "string"
+    ? values.email.trim().toLowerCase()
+    : "";
+  const normalizedEmail = email || null;
 
   if (name !== worker.name) updates.name = name;
   if (phoneNumber !== worker.phone_number) {
@@ -21,6 +29,9 @@ export function buildWorkerUpdatePayload(values, worker, isSuperAdmin) {
   }
   if (isSuperAdmin && values.department_id !== worker.department_id) {
     updates.department_id = values.department_id;
+  }
+  if (normalizedEmail !== (worker.email || null)) {
+    updates.email = normalizedEmail;
   }
   return updates;
 }

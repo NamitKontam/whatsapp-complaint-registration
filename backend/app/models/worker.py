@@ -51,6 +51,11 @@ class Worker(Base):
         nullable=False,
     )
 
+    email: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
     department_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey(

@@ -24,11 +24,18 @@ from app.models.complaint_category import ComplaintCategory
 from app.models.department import Department
 from app.models.department_category import DepartmentCategory
 from app.models.department_membership import DepartmentMembership
+from app.models.email_outbox_message import EmailOutboxMessage
 from app.models.user import User
 from app.models.worker import Worker
 from app.models.worker_assignment import (
     WorkerAssignment,
     WorkerAssignmentStatus,
+)
+from app.models.worker_assignment_attachment import WorkerAssignmentAttachment
+from app.services import worker_assignment_service
+from app.services.supabase_storage_service import (
+    SupabaseDownloadResult,
+    SupabaseStorageHTTPError,
 )
 from app.services.worker_assignment_service import assign_worker_to_complaint
 
@@ -135,10 +142,11 @@ def _create_unclassified_complaint(db_session):
     return complaint
 
 
-def _create_worker(db_session, department, *, is_active=True):
+def _create_worker(db_session, department, *, is_active=True, email=None):
     worker = Worker(
         name=f"Assignment Worker {uuid4()}",
         phone_number=f"+1{uuid4().int % 10**14:014d}",
+        email=email,
         department_id=department.id,
         is_active=is_active,
     )
@@ -172,6 +180,51 @@ def _rework_path(complaint_id, assignment_id):
     return f"{_assignment_path(complaint_id)}/{assignment_id}/request-rework"
 
 
+def _attachment_collection_path(complaint_id, assignment_id):
+    return (
+        f"{_assignment_path(complaint_id)}/{assignment_id}/attachments"
+    )
+
+
+def _attachment_download_path(complaint_id, assignment_id, attachment_id):
+    return (
+        f"{_attachment_collection_path(complaint_id, assignment_id)}/"
+        f"{attachment_id}/download"
+    )
+
+
+def _create_assignment_attachment(
+    db_session,
+    admin,
+    department,
+    *,
+    filename="worker-report.pdf",
+    mime_type="application/pdf",
+):
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+    assignment = WorkerAssignment(
+        complaint_id=complaint.id,
+        worker_id=worker.id,
+        department_id=department.id,
+        assigned_by_admin_id=admin.id,
+        status=WorkerAssignmentStatus.ACCEPTED,
+    )
+    db_session.add(assignment)
+    db_session.flush()
+    attachment = WorkerAssignmentAttachment(
+        assignment_id=assignment.id,
+        storage_key=f"worker/{assignment.id}/{uuid4().hex}.pdf",
+        original_filename=filename,
+        mime_type=mime_type,
+        file_size_bytes=128,
+        uploader_worker_id=worker.id,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+    return complaint, assignment, attachment
+
+
 def _assign(client, admin, complaint_id, worker_id):
     return client.post(
         _assignment_path(complaint_id),
@@ -200,12 +253,222 @@ def test_worker_assignment_endpoints_require_authentication(
     department_list = worker_assignment_client.get(
         "/api/admin/worker-assignments"
     )
+    attachment_list = worker_assignment_client.get(
+        _attachment_collection_path(uuid4(), uuid4())
+    )
+    attachment_download = worker_assignment_client.get(
+        _attachment_download_path(uuid4(), uuid4(), uuid4())
+    )
 
     assert complaint_history.status_code == 401
     assert department_list.status_code == 401
+    assert attachment_list.status_code == 401
+    assert attachment_download.status_code == 401
 
 
-def test_superadmin_cannot_read_worker_assignment_endpoints(
+def test_department_admin_can_list_and_download_worker_attachments(
+    worker_assignment_client,
+    db_session,
+    monkeypatch,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint, assignment, attachment = _create_assignment_attachment(
+        db_session,
+        admin,
+        department,
+        filename="résumé final.pdf",
+    )
+    downloaded_keys = []
+    content = b"%PDF-1.7 test payload"
+
+    async def download(storage_key):
+        downloaded_keys.append(storage_key)
+        return SupabaseDownloadResult(
+            content=content,
+            size_bytes=len(content),
+        )
+
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "get_supabase_storage_service",
+        lambda: SimpleNamespace(download=download),
+    )
+    headers = _auth_headers(admin)
+
+    listed = worker_assignment_client.get(
+        _attachment_collection_path(complaint.id, assignment.id),
+        headers=headers,
+    )
+    downloaded = worker_assignment_client.get(
+        _attachment_download_path(
+            complaint.id,
+            assignment.id,
+            attachment.id,
+        ),
+        headers=headers,
+    )
+
+    assert listed.status_code == 200
+    assert listed.json() == [
+        {
+            "id": str(attachment.id),
+            "assignment_id": str(assignment.id),
+            "original_filename": "résumé final.pdf",
+            "mime_type": "application/pdf",
+            "file_size_bytes": 128,
+            "uploader_worker_id": str(attachment.uploader_worker_id),
+            "created_at": attachment.created_at.isoformat(),
+        }
+    ]
+    assert "storage_key" not in listed.text
+    assert downloaded.status_code == 200
+    assert downloaded.content == content
+    assert downloaded.headers["content-type"] == "application/pdf"
+    disposition = downloaded.headers["content-disposition"]
+    assert "\r" not in disposition and "\n" not in disposition
+    assert 'filename="r_sum__final.pdf"' in disposition
+    assert "filename*=UTF-8''r%C3%A9sum%C3%A9%20final.pdf" in disposition
+    assert downloaded_keys == [attachment.storage_key]
+
+
+def test_department_admin_cannot_access_another_departments_attachments(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    own_department = _create_department(db_session)
+    _create_membership(db_session, admin, own_department)
+    other_department = _create_department(db_session)
+    assignment_owner = _create_admin(db_session)
+    own_complaint, own_assignment, _ = _create_assignment_attachment(
+        db_session,
+        admin,
+        own_department,
+    )
+    complaint, assignment, attachment = _create_assignment_attachment(
+        db_session,
+        assignment_owner,
+        other_department,
+    )
+    headers = _auth_headers(admin)
+
+    inaccessible_list = worker_assignment_client.get(
+        _attachment_collection_path(complaint.id, assignment.id),
+        headers=headers,
+    )
+    inaccessible_download = worker_assignment_client.get(
+        _attachment_download_path(
+            complaint.id,
+            assignment.id,
+            attachment.id,
+        ),
+        headers=headers,
+    )
+    missing_assignment = worker_assignment_client.get(
+        _attachment_collection_path(own_complaint.id, uuid4()),
+        headers=headers,
+    )
+    missing_attachment = worker_assignment_client.get(
+        _attachment_download_path(
+            own_complaint.id,
+            own_assignment.id,
+            uuid4(),
+        ),
+        headers=headers,
+    )
+
+    assert inaccessible_list.status_code == 404
+    assert inaccessible_list.json() == missing_assignment.json()
+    assert inaccessible_download.status_code == 404
+    assert inaccessible_download.json() == missing_attachment.json()
+
+
+def test_superadmin_can_access_worker_attachments_across_departments(
+    worker_assignment_client,
+    db_session,
+    monkeypatch,
+):
+    superadmin = _create_admin(db_session, role=AdminRole.SUPER_ADMIN)
+    department = _create_department(db_session)
+    complaint, assignment, attachment = _create_assignment_attachment(
+        db_session,
+        superadmin,
+        department,
+    )
+    content = b"worker attachment bytes"
+
+    async def download(storage_key):
+        assert storage_key == attachment.storage_key
+        return SupabaseDownloadResult(
+            content=content,
+            size_bytes=len(content),
+        )
+
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "get_supabase_storage_service",
+        lambda: SimpleNamespace(download=download),
+    )
+    headers = _auth_headers(superadmin)
+
+    listed = worker_assignment_client.get(
+        _attachment_collection_path(complaint.id, assignment.id),
+        headers=headers,
+    )
+    downloaded = worker_assignment_client.get(
+        _attachment_download_path(
+            complaint.id,
+            assignment.id,
+            attachment.id,
+        ),
+        headers=headers,
+    )
+
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()] == [str(attachment.id)]
+    assert downloaded.status_code == 200
+    assert downloaded.content == content
+
+
+def test_worker_attachment_download_storage_failure_returns_bad_gateway(
+    worker_assignment_client,
+    db_session,
+    monkeypatch,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint, assignment, attachment = _create_assignment_attachment(
+        db_session,
+        admin,
+        department,
+    )
+
+    async def fail_download(storage_key):
+        assert storage_key == attachment.storage_key
+        raise SupabaseStorageHTTPError(503)
+
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "get_supabase_storage_service",
+        lambda: SimpleNamespace(download=fail_download),
+    )
+    response = worker_assignment_client.get(
+        _attachment_download_path(
+            complaint.id,
+            assignment.id,
+            attachment.id,
+        ),
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Attachment storage is unavailable"
+
+
+def test_superadmin_can_read_assignment_history_but_not_assignment_list(
     worker_assignment_client,
     db_session,
 ):
@@ -223,8 +486,171 @@ def test_superadmin_cannot_read_worker_assignment_endpoints(
         headers=headers,
     )
 
-    assert complaint_history.status_code == 403
+    assert complaint_history.status_code == 200
+    assert complaint_history.json() == {"items": [], "total": 0}
     assert assignment_list.status_code == 403
+
+
+def test_new_assignment_email_notification_and_duplicate_request(
+    worker_assignment_client,
+    db_session,
+    monkeypatch,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(
+        db_session,
+        department,
+        email="  Worker.Email@Example.COM  ",
+    )
+    worker.email = "worker.email@example.com"
+
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "get_settings",
+        lambda: SimpleNamespace(
+            worker_portal_entry_url="https://portal.example.test/worker/login"
+        ),
+    )
+    calls = []
+    real_enqueue_email = worker_assignment_service.enqueue_email
+
+    def tracking_enqueue(db, **kwargs):
+        calls.append(kwargs)
+        return real_enqueue_email(db, **kwargs)
+
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "enqueue_email",
+        tracking_enqueue,
+    )
+
+    initial = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    repeated = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+
+    assert initial.status_code == 201
+    assert repeated.status_code == 200
+    assert len(calls) == 1
+    assignment_id = initial.json()["id"]
+    assert calls[0]["recipient"] == "worker.email@example.com"
+    assert calls[0]["subject"] == (
+        f"Complaint assigned: {complaint.complaint_number}"
+    )
+    assert calls[0]["idempotency_key"] == (
+        f"worker_assignment_created:{assignment_id}"
+    )
+    assert complaint.complaint_number in calls[0]["body"]
+    assert (
+        f"https://portal.example.test/worker/assignments/{assignment_id}"
+        in calls[0]["body"]
+    )
+
+    db_session.expire_all()
+    outbox_rows = db_session.scalars(
+        select(EmailOutboxMessage).where(
+            EmailOutboxMessage.idempotency_key == calls[0]["idempotency_key"]
+        )
+    ).all()
+    assert len(outbox_rows) == 1
+    assert outbox_rows[0].recipient == "worker.email@example.com"
+
+
+def test_assignment_without_email_succeeds_without_enqueue(
+    worker_assignment_client,
+    db_session,
+    monkeypatch,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+
+    def unexpected_enqueue(*args, **kwargs):
+        raise AssertionError("Email enqueue must be skipped without Worker email")
+
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "enqueue_email",
+        unexpected_enqueue,
+    )
+
+    response = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+
+    assert response.status_code == 201
+    assert db_session.scalar(
+        select(func.count(WorkerAssignment.id)).where(
+            WorkerAssignment.complaint_id == complaint.id
+        )
+    ) == 1
+    assert db_session.scalar(
+        select(func.count(EmailOutboxMessage.id))
+    ) == 0
+
+
+def test_assignment_email_enqueue_failure_rolls_back_assignment(
+    db_session,
+    monkeypatch,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(
+        db_session,
+        department,
+        email="worker@example.com",
+    )
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "get_settings",
+        lambda: SimpleNamespace(
+            worker_portal_entry_url="https://portal.example.test/worker/login"
+        ),
+    )
+
+    def failing_enqueue(*args, **kwargs):
+        raise RuntimeError("Email outbox unavailable")
+
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "enqueue_email",
+        failing_enqueue,
+    )
+
+    with pytest.raises(RuntimeError, match="Email outbox unavailable"):
+        assign_worker_to_complaint(
+            db_session,
+            complaint_id=complaint.id,
+            worker_id=worker.id,
+            admin=admin,
+        )
+
+    assert db_session.scalar(
+        select(func.count(WorkerAssignment.id)).where(
+            WorkerAssignment.complaint_id == complaint.id
+        )
+    ) == 0
+    assert db_session.scalar(
+        select(func.count(EmailOutboxMessage.id))
+    ) == 0
 
 
 def test_initial_assignment_reassignment_idempotency_and_history(

@@ -1,4 +1,10 @@
-import { BrowserRouter, useRoutes } from "react-router-dom";
+import {
+  BrowserRouter,
+  Navigate,
+  useLocation,
+  useParams,
+  useRoutes,
+} from "react-router-dom";
 import {
   AuthProvider,
   getAuthProfileErrorMessage,
@@ -7,6 +13,7 @@ import {
 import DashboardPage from "./pages/DashboardPage";
 import LoginPage from "./pages/LoginPage";
 import WorkerApplication from "./worker/WorkerApplication";
+import { getValidAdminComplaintPath } from "./utils/adminComplaintRedirect";
 
 function AdminRouter() {
   const { token, loading, profileError, refreshAdmin, logout } = useAuth();
@@ -35,15 +42,28 @@ function AdminRouter() {
 }
 
 function AdminApplication() {
-  return (
-    <AuthProvider>
-      <AdminRouter />
-    </AuthProvider>
+  return <AdminRouter />;
+}
+
+function AdminComplaintDetailRoute() {
+  const { complaintId } = useParams();
+  const complaintPath = getValidAdminComplaintPath(
+    `/complaints/${complaintId}`
   );
+  if (!complaintPath) {
+    return <NavigateToDefault />;
+  }
+  return <AdminApplication />;
+}
+
+function NavigateToDefault() {
+  return <Navigate to="/" replace />;
 }
 
 export const ROOT_ROUTE_CONFIG = [
   { path: "/worker/*", element: <WorkerApplication /> },
+  { path: "/complaints/:complaintId", element: <AdminComplaintDetailRoute /> },
+  { path: "/complaints", element: <AdminApplication /> },
   { path: "*", element: <AdminApplication /> },
 ];
 
@@ -51,10 +71,25 @@ export function RootRoutes() {
   return useRoutes(ROOT_ROUTE_CONFIG);
 }
 
+function RouteApplication() {
+  const location = useLocation();
+  if (
+    location.pathname === "/worker" ||
+    location.pathname.startsWith("/worker/")
+  ) {
+    return <WorkerApplication />;
+  }
+  return (
+    <AuthProvider>
+      <RootRoutes />
+    </AuthProvider>
+  );
+}
+
 export default function RootApplication() {
   return (
     <BrowserRouter>
-      <RootRoutes />
+      <RouteApplication />
     </BrowserRouter>
   );
 }

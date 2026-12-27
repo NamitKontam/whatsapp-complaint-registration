@@ -810,7 +810,7 @@ export default function ComplaintDetailPage({ complaintId, onBack }) {
 
       <ComplaintRoutingInformation complaint={detail} />
 
-      {isDepartmentAdmin && (
+      {(isDepartmentAdmin || isSuperAdmin) && (
         <ComplaintWorkerAssignmentPanel
           key={complaintId}
           complaint={{ ...detail, id: complaintId }}
