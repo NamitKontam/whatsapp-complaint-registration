@@ -6,6 +6,7 @@ import {
   useNavigate,
 } from "react-router-dom";
 import { useWorkerAuth, WorkerAuthProvider } from "./WorkerAuthContext";
+import LogoutConfirmation from "../components/LogoutConfirmation";
 import WorkerAssignmentDetailPage from "./WorkerAssignmentDetailPage";
 import WorkerAssignmentsPage from "./WorkerAssignmentsPage";
 import WorkerLayout from "./WorkerLayout";
@@ -45,13 +46,17 @@ function WorkerProfileError() {
           >
             Retry
           </button>
-          <button
-            type="button"
-            onClick={() => logout()}
-            className="min-h-11 rounded-lg border border-line px-4 text-sm font-semibold text-body hover:bg-wa-tint"
-          >
-            Sign in again
-          </button>
+          <LogoutConfirmation onConfirm={() => logout()}>
+            {(showConfirmation) => (
+              <button
+                type="button"
+                onClick={showConfirmation}
+                className="min-h-11 rounded-lg border border-line px-4 text-sm font-semibold text-body hover:bg-wa-tint"
+              >
+                Sign in again
+              </button>
+            )}
+          </LogoutConfirmation>
         </div>
       </section>
     </main>

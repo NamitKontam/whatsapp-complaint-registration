@@ -224,7 +224,7 @@ test("View all Recent Complaints updates the URL to /complaints", async () => {
   await unmountApp();
 });
 
-test("Worker routes do not trigger Admin authentication", async () => {
+test("Worker login renders without triggering Admin authentication", async () => {
   let adminProfileRequests = 0;
   const fetchMock = async (input, options) => {
     const path = new URL(input, "http://localhost").pathname;
@@ -237,11 +237,117 @@ test("Worker routes do not trigger Admin authentication", async () => {
     return defaultFetch()(input, options);
   };
 
+  dom.window.sessionStorage.clear();
   await mountApp(fetchMock, "/worker/login", "admin-token");
 
   assert.equal(adminProfileRequests, 0);
+  assert.match(container.textContent, /Sign in to your workspace/);
+  assert.ok(container.querySelector('input[aria-label="Phone number"]'));
+  assert.ok(
+    Array.from(container.querySelectorAll("button")).some((button) =>
+      button.textContent.includes("Request OTP")
+    )
+  );
   await unmountApp();
 });
+
+for (const { role, path } of [
+  {
+    role: "ADMIN",
+    path: "/complaints/550e8400-e29b-41d4-a716-446655440000",
+  },
+  { role: "SUPER_ADMIN", path: "/" },
+]) {
+  test(`${role} logout requires confirmation and returns to login`, async () => {
+    let logoutRequests = 0;
+    const fetchMock = async (input, options) => {
+      const path = new URL(input, "http://localhost").pathname;
+      if (path === "/api/admin/auth/me") {
+        return jsonResponse({
+          id: "admin-1",
+          name: role === "ADMIN" ? "Department Admin" : "Super Admin",
+          role,
+          is_active: true,
+        });
+      }
+      if (path === "/api/admin/auth/logout") {
+        logoutRequests += 1;
+        return jsonResponse({ message: "Logged out" });
+      }
+      return defaultFetch()(input, options);
+    };
+
+    const originalBodyOverflow = document.body.style.overflow;
+    await mountApp(fetchMock, path, "admin-token");
+    const logoutButton = container.querySelector(
+      'button[aria-label="Logout"]'
+    );
+    assert.ok(logoutButton);
+    await act(async () => logoutButton.click());
+    await flushReact();
+
+    let dialog = document.querySelector('[role="dialog"]');
+    assert.ok(dialog);
+    const backdrop = dialog.parentElement;
+    assert.equal(backdrop.parentElement, document.body);
+    assert.match(backdrop.className, /fixed/);
+    assert.match(backdrop.className, /inset-0/);
+    assert.match(backdrop.className, /h-screen/);
+    assert.match(backdrop.className, /w-full/);
+    assert.match(backdrop.className, /items-center/);
+    assert.match(backdrop.className, /justify-center/);
+    assert.match(dialog.className, /max-w-md/);
+    assert.match(dialog.className, /max-h-/);
+    assert.match(dialog.className, /overflow-y-auto/);
+    assert.equal(document.body.style.overflow, "hidden");
+    assert.match(dialog.textContent, /Log out\?/);
+    assert.match(
+      dialog.textContent,
+      /Are you sure you want to log out of your account\?/
+    );
+    await act(async () => {
+      Array.from(dialog.querySelectorAll("button"))
+        .find((button) => button.textContent.trim() === "Cancel")
+        .click();
+    });
+    await flushReact();
+    assert.equal(document.querySelector('[role="dialog"]'), null);
+    assert.equal(document.body.style.overflow, originalBodyOverflow);
+    assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-token");
+    assert.equal(logoutRequests, 0);
+    assert.doesNotMatch(container.textContent, /Admin Login/);
+    assert.equal(dom.window.location.pathname, path);
+
+    await act(async () =>
+      container.querySelector('button[aria-label="Logout"]').click()
+    );
+    await flushReact();
+    dialog = document.querySelector('[role="dialog"]');
+    const confirmButton = Array.from(dialog.querySelectorAll("button")).find(
+      (button) => button.textContent.trim() === "Log out"
+    );
+    await act(async () => {
+      confirmButton.click();
+      confirmButton.click();
+    });
+    await flushReact();
+
+    assert.equal(document.body.style.overflow, originalBodyOverflow);
+    assert.equal(logoutRequests, 1);
+    assert.equal(dom.window.localStorage.getItem("admin_token"), null);
+    assert.match(container.textContent, /Admin Login/);
+    assert.doesNotMatch(container.textContent, /Department Admin|Super Admin/);
+    assert.equal(dom.window.location.pathname, path);
+
+    await act(async () => {
+      dom.window.history.pushState({}, "", "/complaints");
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+    });
+    await flushReact();
+    assert.match(container.textContent, /Admin Login/);
+    await unmountApp();
+  });
+}
 
 test("Admin navigation does not remount the AuthProvider", async () => {
   let profileRequests = 0;

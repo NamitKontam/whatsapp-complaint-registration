@@ -1,9 +1,11 @@
 import { ClipboardList, LogOut, UserRound } from "lucide-react";
-import { Link, Outlet } from "react-router-dom";
+import { Link, Outlet, useNavigate } from "react-router-dom";
+import LogoutConfirmation from "../components/LogoutConfirmation";
 import { useWorkerAuth } from "./WorkerAuthContext";
 
 export default function WorkerLayout() {
   const { worker, logout } = useWorkerAuth();
+  const navigate = useNavigate();
   const initials = worker?.name
     ? worker.name
         .split(/\s+/)
@@ -12,6 +14,11 @@ export default function WorkerLayout() {
         .slice(0, 2)
         .toUpperCase()
     : "WK";
+
+  function handleLogout() {
+    logout();
+    navigate("/worker/login", { replace: true });
+  }
 
   return (
     <div className="min-h-screen bg-surface">
@@ -41,6 +48,19 @@ export default function WorkerLayout() {
             >
               My assignments
             </Link>
+            <LogoutConfirmation onConfirm={handleLogout}>
+              {(showConfirmation) => (
+                <button
+                  type="button"
+                  onClick={showConfirmation}
+                  aria-label="Logout"
+                  className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-lg border border-line px-2.5 text-sm font-semibold text-body hover:bg-wa-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal sm:px-3"
+                >
+                  <LogOut className="h-4 w-4" aria-hidden="true" />
+                  Logout
+                </button>
+              )}
+            </LogoutConfirmation>
             <details className="relative">
               <summary
                 aria-label="Worker profile menu"
@@ -69,14 +89,6 @@ export default function WorkerLayout() {
                     {worker.phone_number}
                   </p>
                 )}
-                <button
-                  type="button"
-                  onClick={() => logout()}
-                  className="mt-4 inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border border-line px-3 text-sm font-semibold text-body hover:bg-wa-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal"
-                >
-                  <LogOut className="h-4 w-4" aria-hidden="true" />
-                  Sign out
-                </button>
               </div>
             </details>
           </div>

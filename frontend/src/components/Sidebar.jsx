@@ -10,6 +10,7 @@ import {
   UserRound,
   Building2,
 } from "lucide-react";
+import LogoutConfirmation from "./LogoutConfirmation";
 import { getNavigationItems } from "../utils/dashboardNavigation";
 import { getAdminRoleLabel } from "../utils/adminRoleLabel";
 
@@ -118,15 +119,19 @@ export default function Sidebar({
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onLogout}
-              className="rounded-lg p-1.5 text-white/70 transition duration-150 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25D366]"
-              aria-label="Logout"
-              title="Logout"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
+            <LogoutConfirmation onConfirm={onLogout}>
+              {(showConfirmation) => (
+                <button
+                  type="button"
+                  onClick={showConfirmation}
+                  className="rounded-lg p-1.5 text-white/70 transition duration-150 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25D366]"
+                  aria-label="Logout"
+                  title="Logout"
+                >
+                  <LogOut className="h-4 w-4" />
+                </button>
+              )}
+            </LogoutConfirmation>
           </div>
         </div>
       </aside>

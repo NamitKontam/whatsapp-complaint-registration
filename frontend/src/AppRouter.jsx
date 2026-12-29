@@ -13,6 +13,7 @@ import {
 import DashboardPage from "./pages/DashboardPage";
 import LoginPage from "./pages/LoginPage";
 import WorkerApplication from "./worker/WorkerApplication";
+import LogoutConfirmation from "./components/LogoutConfirmation";
 import { getValidAdminComplaintPath } from "./utils/adminComplaintRedirect";
 
 function AdminRouter() {
@@ -77,7 +78,7 @@ function RouteApplication() {
     location.pathname === "/worker" ||
     location.pathname.startsWith("/worker/")
   ) {
-    return <WorkerApplication />;
+    return <RootRoutes />;
   }
   return (
     <AuthProvider>
@@ -117,13 +118,17 @@ function ProfileLoadError({ message, onRetry, onLogout }) {
           >
             Retry
           </button>
-          <button
-            type="button"
-            onClick={onLogout}
-            className="rounded-lg border border-line px-4 py-2.5 text-sm font-semibold text-body transition hover:bg-wa-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal"
-          >
-            Sign out
-          </button>
+          <LogoutConfirmation onConfirm={onLogout}>
+            {(showConfirmation) => (
+              <button
+                type="button"
+                onClick={showConfirmation}
+                className="rounded-lg border border-line px-4 py-2.5 text-sm font-semibold text-body transition hover:bg-wa-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal"
+              >
+                Sign out
+              </button>
+            )}
+          </LogoutConfirmation>
         </div>
       </section>
     </main>

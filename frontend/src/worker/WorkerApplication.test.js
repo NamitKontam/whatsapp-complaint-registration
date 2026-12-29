@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { act, createElement } from "react";
+import { Fragment, act, createElement } from "react";
 import { JSDOM } from "jsdom";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
 import { createServer } from "vite";
 
 let server;
 let createRoot;
 let RootRoutes;
+let AuthProvider;
 let WorkerAuthProvider;
 let useWorkerAuth;
 let workerApi;
@@ -167,6 +174,61 @@ function createRootHarness(initialPath) {
   );
 }
 
+function createAdminRootHarness(initialPath) {
+  return createElement(
+    MemoryRouter,
+    { initialEntries: [initialPath] },
+    createElement(AuthProvider, null, createElement(RootRoutes))
+  );
+}
+
+function TestHistoryControls() {
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+
+  return createElement(
+    Fragment,
+    null,
+    createElement("output", { "data-testid": "current-path" }, pathname),
+    createElement(
+      "button",
+      {
+        type: "button",
+        "data-testid": "browser-back",
+        onClick: () => navigate(-1),
+      },
+      "Browser back"
+    ),
+    createElement(
+      "button",
+      {
+        type: "button",
+        "data-testid": "browser-forward",
+        onClick: () => navigate(1),
+      },
+      "Browser forward"
+    )
+  );
+}
+
+function createLogoutHistoryHarness() {
+  return createElement(
+    MemoryRouter,
+    {
+      initialEntries: [
+        "/worker/assignments",
+        "/worker/assignments/assignment-1",
+      ],
+    },
+    createElement(
+      Fragment,
+      null,
+      createElement(RootRoutes),
+      createElement(TestHistoryControls)
+    )
+  );
+}
+
 function WorkerAuthStateProbe() {
   const { pendingPhone, pendingLoginRequestId, whatsappLink, otpRequestedAt } =
     useWorkerAuth();
@@ -230,6 +292,7 @@ before(async () => {
     appType: "custom",
   });
   const modules = await Promise.all([
+    server.ssrLoadModule("/src/context/AuthContext.jsx"),
     server.ssrLoadModule("/src/worker/WorkerAuthContext.jsx"),
     server.ssrLoadModule("/src/worker/WorkerLoginPage.jsx"),
     server.ssrLoadModule("/src/worker/WorkerVerifyOtpPage.jsx"),
@@ -237,12 +300,13 @@ before(async () => {
     server.ssrLoadModule("/src/worker/WorkerAssignmentDetailPage.jsx"),
     server.ssrLoadModule("/src/worker/workerApi.js"),
   ]);
-  ({ WorkerAuthProvider, useWorkerAuth } = modules[0]);
-  WorkerLoginPage = modules[1].default;
-  WorkerVerifyOtpPage = modules[2].default;
-  WorkerAssignmentsPage = modules[3].default;
-  WorkerAssignmentDetailPage = modules[4].default;
-  workerApi = modules[5];
+  ({ AuthProvider } = modules[0]);
+  ({ WorkerAuthProvider, useWorkerAuth } = modules[1]);
+  WorkerLoginPage = modules[2].default;
+  WorkerVerifyOtpPage = modules[3].default;
+  WorkerAssignmentsPage = modules[4].default;
+  WorkerAssignmentDetailPage = modules[5].default;
+  workerApi = modules[6];
   ({ RootRoutes } = await server.ssrLoadModule("/src/AppRouter.jsx"));
 });
 
@@ -409,6 +473,9 @@ test("Worker sign out clears only the Worker session", async () => {
         page_size: 20,
       });
     }
+    if (url.pathname === "/api/worker/assignments/assignment-1") {
+      return jsonResponse(assignment());
+    }
     if (url.pathname.endsWith("/auth/logout")) {
       logoutOptions = options;
       return jsonResponse({ message: "Logged out" });
@@ -416,19 +483,163 @@ test("Worker sign out clears only the Worker session", async () => {
     throw new Error(`Unexpected request: ${url.pathname}`);
   };
 
-  await render(createRootHarness("/worker/assignments"));
+  await render(createLogoutHistoryHarness());
   await flushReact();
-  const profileMenu = container.querySelector(
-    'summary[aria-label="Worker profile menu"]'
-  );
-  await act(async () => profileMenu.click());
-  const signOutButton = Array.from(container.querySelectorAll("button")).find(
-    (button) => button.textContent.includes("Sign out")
-  );
-  await act(async () => signOutButton.click());
+  const logoutButton = container.querySelector('button[aria-label="Logout"]');
+  assert.ok(logoutButton);
+  assert.match(logoutButton.textContent, /Logout/);
+  const originalBodyOverflow = document.body.style.overflow;
+  await act(async () => logoutButton.click());
   await flushReact();
 
+  let dialog = document.querySelector('[role="dialog"]');
+  assert.ok(dialog);
+  const backdrop = dialog.parentElement;
+  assert.equal(backdrop.parentElement, document.body);
+  assert.match(backdrop.className, /fixed/);
+  assert.match(backdrop.className, /inset-0/);
+  assert.match(backdrop.className, /h-screen/);
+  assert.match(backdrop.className, /w-full/);
+  assert.match(backdrop.className, /items-center/);
+  assert.match(backdrop.className, /justify-center/);
+  assert.match(dialog.className, /max-w-md/);
+  assert.match(dialog.className, /max-h-/);
+  assert.match(dialog.className, /overflow-y-auto/);
+  assert.equal(document.body.style.overflow, "hidden");
+  assert.match(dialog.textContent, /Log out\?/);
+  assert.match(
+    dialog.textContent,
+    /Are you sure you want to log out of your account\?/
+  );
+  assert.ok(
+    Array.from(dialog.querySelectorAll("button")).some(
+      (button) => button.textContent.trim() === "Cancel"
+    )
+  );
+  assert.ok(
+    Array.from(dialog.querySelectorAll("button")).some(
+      (button) => button.textContent.trim() === "Log out"
+    )
+  );
+
+  await act(async () => dialog.click());
+  await flushReact();
+  assert.ok(document.querySelector('[role="dialog"]'));
+
+  await act(async () => {
+    Array.from(dialog.querySelectorAll("button"))
+      .find((button) => button.textContent.trim() === "Cancel")
+      .click();
+  });
+  await flushReact();
+  assert.equal(document.querySelector('[role="dialog"]'), null);
+  assert.equal(document.body.style.overflow, originalBodyOverflow);
+  assert.equal(
+    container.querySelector('[data-testid="current-path"]').textContent,
+    "/worker/assignments/assignment-1"
+  );
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_access_token"),
+    "worker-session-token"
+  );
+  assert.equal(
+    calls.filter((path) => path === "/api/worker/auth/logout").length,
+    0
+  );
+
+  await act(async () =>
+    container.querySelector('[data-testid="browser-back"]').click()
+  );
+  await flushReact();
+  assert.equal(
+    container.querySelector('[data-testid="current-path"]').textContent,
+    "/worker/assignments"
+  );
+  await act(async () =>
+    container.querySelector('button[aria-label="Logout"]').click()
+  );
+  await flushReact();
+  dialog = document.querySelector('[role="dialog"]');
+  assert.equal(dialog.parentElement.parentElement, document.body);
+  assert.equal(document.body.style.overflow, "hidden");
+  await act(async () => {
+    Array.from(dialog.querySelectorAll("button"))
+      .find((button) => button.textContent.trim() === "Cancel")
+      .click();
+  });
+  await flushReact();
+  assert.equal(document.body.style.overflow, originalBodyOverflow);
+  await act(async () =>
+    container.querySelector('[data-testid="browser-forward"]').click()
+  );
+  await flushReact();
+  assert.equal(
+    container.querySelector('[data-testid="current-path"]').textContent,
+    "/worker/assignments/assignment-1"
+  );
+
+  await act(async () =>
+    container.querySelector('button[aria-label="Logout"]').click()
+  );
+  await flushReact();
+  await act(async () => {
+    document.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+      })
+    );
+  });
+  await flushReact();
+  assert.equal(document.querySelector('[role="dialog"]'), null);
+  assert.equal(document.body.style.overflow, originalBodyOverflow);
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_access_token"),
+    "worker-session-token"
+  );
+  assert.equal(
+    calls.filter((path) => path === "/api/worker/auth/logout").length,
+    0
+  );
+
+  await act(async () =>
+    container.querySelector('button[aria-label="Logout"]').click()
+  );
+  await flushReact();
+  dialog = document.querySelector('[role="dialog"]');
+  await act(async () => dialog.parentElement.click());
+  await flushReact();
+  assert.equal(document.querySelector('[role="dialog"]'), null);
+  assert.equal(document.body.style.overflow, originalBodyOverflow);
+  assert.equal(
+    dom.window.sessionStorage.getItem("worker_access_token"),
+    "worker-session-token"
+  );
+  assert.equal(
+    calls.filter((path) => path === "/api/worker/auth/logout").length,
+    0
+  );
+
+  await act(async () =>
+    container.querySelector('button[aria-label="Logout"]').click()
+  );
+  await flushReact();
+  dialog = document.querySelector('[role="dialog"]');
+  const confirmButton = Array.from(dialog.querySelectorAll("button")).find(
+    (button) => button.textContent.trim() === "Log out"
+  );
+  await act(async () => {
+    confirmButton.click();
+    confirmButton.click();
+  });
+  await flushReact();
+  assert.equal(document.body.style.overflow, originalBodyOverflow);
+
   assert.match(container.textContent, /Sign in to your workspace/);
+  assert.equal(
+    container.querySelector('[data-testid="current-path"]').textContent,
+    "/worker/login"
+  );
   assert.equal(dom.window.sessionStorage.getItem("worker_access_token"), null);
   assert.equal(dom.window.sessionStorage.getItem("worker_pending_phone"), null);
   assert.equal(
@@ -440,10 +651,23 @@ test("Worker sign out clears only the Worker session", async () => {
     null
   );
   assert.equal(dom.window.localStorage.getItem("admin_token"), "admin-session-token");
-  assert.ok(calls.includes("/api/worker/auth/logout"));
+  assert.equal(
+    calls.filter((path) => path === "/api/worker/auth/logout").length,
+    1
+  );
   assert.equal(logoutOptions.method, "POST");
   assert.equal(logoutOptions.credentials, "include");
   assert.ok(calls.every((path) => path.startsWith("/api/worker/")));
+
+  await act(async () =>
+    container.querySelector('[data-testid="browser-back"]').click()
+  );
+  await flushReact();
+  assert.equal(
+    container.querySelector('[data-testid="current-path"]').textContent,
+    "/worker/login"
+  );
+  assert.match(container.textContent, /Sign in to your workspace/);
   await unmount();
 });
 
@@ -1865,7 +2089,7 @@ test("root routing keeps Worker and Admin applications and authentication isolat
     await unmount();
 
     storage.removeItem("admin_token");
-    await render(createRootHarness("/admin"));
+    await render(createAdminRootHarness("/admin"));
     await flushReact();
     assert.match(document.body.textContent, /Admin Login/);
     await unmount();
