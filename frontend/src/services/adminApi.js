@@ -765,7 +765,9 @@ export function assignWorkerToComplaint(token, complaintId, workerId) {
 export function requestWorkerAssignmentRework(
   token,
   complaintId,
-  assignmentId
+  assignmentId,
+  reworkReason,
+  workerId
 ) {
   return apiRequest(
     buildAdminResourceUrl([
@@ -776,6 +778,12 @@ export function requestWorkerAssignmentRework(
       "request-rework",
     ]),
     token,
-    { method: "PATCH" }
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        rework_reason: reworkReason,
+        ...(workerId ? { worker_id: workerId } : {}),
+      }),
+    }
   );
 }

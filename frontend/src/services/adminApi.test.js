@@ -264,10 +264,16 @@ test(
           requestWorkerAssignmentRework(
             "admin-token",
             "complaint-1",
-            "assignment-1"
+            "assignment-1",
+            "Recheck the inspection",
+            "worker-2"
           ),
         path: "/api/admin/complaints/complaint-1/worker-assignments/assignment-1/request-rework",
         method: "PATCH",
+        body: {
+          rework_reason: "Recheck the inspection",
+          worker_id: "worker-2",
+        },
       },
     ];
 

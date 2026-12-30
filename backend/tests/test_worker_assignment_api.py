@@ -32,6 +32,9 @@ from app.models.worker_assignment import (
     WorkerAssignmentStatus,
 )
 from app.models.worker_assignment_attachment import WorkerAssignmentAttachment
+from app.models.worker_assignment_action_event import (
+    WorkerAssignmentActionEvent,
+)
 from app.services import worker_assignment_service
 from app.services.supabase_storage_service import (
     SupabaseDownloadResult,
@@ -319,6 +322,7 @@ def test_department_admin_can_list_and_download_worker_attachments(
             "mime_type": "application/pdf",
             "file_size_bytes": 128,
             "uploader_worker_id": str(attachment.uploader_worker_id),
+            "action_event_id": None,
             "created_at": attachment.created_at.isoformat(),
         }
     ]
@@ -331,6 +335,84 @@ def test_department_admin_can_list_and_download_worker_attachments(
     assert 'filename="r_sum__final.pdf"' in disposition
     assert "filename*=UTF-8''r%C3%A9sum%C3%A9%20final.pdf" in disposition
     assert downloaded_keys == [attachment.storage_key]
+
+
+def test_assignment_history_groups_attachment_by_action_event(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint, assignment, legacy_attachment = _create_assignment_attachment(
+        db_session,
+        admin,
+        department,
+    )
+    completion_event = WorkerAssignmentActionEvent(
+        assignment_id=assignment.id,
+        worker_id=assignment.worker_id,
+        action_type=WorkerAssignmentStatus.WORK_COMPLETED,
+        comments="Repaired the streetlight.",
+    )
+    issue_event = WorkerAssignmentActionEvent(
+        assignment_id=assignment.id,
+        worker_id=assignment.worker_id,
+        action_type=WorkerAssignmentStatus.ISSUE_REPORTED,
+        comments="Replacement part is required.",
+    )
+    db_session.add_all([completion_event, issue_event])
+    db_session.flush()
+
+    completion_attachment = WorkerAssignmentAttachment(
+        assignment_id=assignment.id,
+        action_event_id=completion_event.id,
+        storage_key=f"worker/{assignment.id}/{completion_event.id}/completion.jpg",
+        original_filename="completion.jpg",
+        mime_type="image/jpeg",
+        file_size_bytes=128,
+        uploader_worker_id=assignment.worker_id,
+    )
+    issue_attachment = WorkerAssignmentAttachment(
+        assignment_id=assignment.id,
+        action_event_id=issue_event.id,
+        storage_key=f"worker/{assignment.id}/{issue_event.id}/issue.pdf",
+        original_filename="issue.pdf",
+        mime_type="application/pdf",
+        file_size_bytes=256,
+        uploader_worker_id=assignment.worker_id,
+    )
+    db_session.add_all([completion_attachment, issue_attachment])
+    db_session.commit()
+
+    response = worker_assignment_client.get(
+        _assignment_path(complaint.id),
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 200
+    item = next(
+        assignment_item
+        for assignment_item in response.json()["items"]
+        if assignment_item["id"] == str(assignment.id)
+    )
+    events = {
+        event["action_type"]: event
+        for event in item["action_events"]
+    }
+    assert events["WORK_COMPLETED"]["comments"] == "Repaired the streetlight."
+    assert [
+        attachment["original_filename"]
+        for attachment in events["WORK_COMPLETED"]["attachments"]
+    ] == ["completion.jpg"]
+    assert events["ISSUE_REPORTED"]["comments"] == (
+        "Replacement part is required."
+    )
+    assert [
+        attachment["original_filename"]
+        for attachment in events["ISSUE_REPORTED"]["attachments"]
+    ] == ["issue.pdf"]
+    assert legacy_attachment.action_event_id is None
 
 
 def test_department_admin_cannot_access_another_departments_attachments(
@@ -1175,7 +1257,11 @@ def test_admin_can_review_worker_issue_and_request_rework(
     department = _create_department(db_session)
     _create_membership(db_session, admin, department)
     complaint = _create_classified_complaint(db_session, department)
-    worker = _create_worker(db_session, department)
+    worker = _create_worker(
+        db_session,
+        department,
+        email="issue-worker@example.com",
+    )
     assigned = _assign(
         worker_assignment_client,
         admin,
@@ -1195,6 +1281,7 @@ def test_admin_can_review_worker_issue_and_request_rework(
     )
     rework = worker_assignment_client.patch(
         _rework_path(complaint.id, assignment.id),
+        json={"rework_reason": "Replace the damaged replacement part."},
         headers=_auth_headers(admin),
     )
 
@@ -1205,8 +1292,11 @@ def test_admin_can_review_worker_issue_and_request_rework(
     assert rework.status_code == 200
     assert rework.json()["status"] == WorkerAssignmentStatus.NEEDS_REWORK.value
     assert rework.json()["issue_description"] == "A replacement part is needed."
+    assert rework.json()["rework_reason"] == "Replace the damaged replacement part."
+    assert rework.json()["rework_requested_at"] is not None
     repeated_rework = worker_assignment_client.patch(
         _rework_path(complaint.id, assignment.id),
+        json={"rework_reason": "Repeat the rework"},
         headers=_auth_headers(admin),
     )
     db_session.refresh(complaint)
@@ -1242,6 +1332,7 @@ def test_superadmin_cannot_request_worker_rework(
 
     rework = worker_assignment_client.patch(
         _rework_path(complaint.id, assignment.id),
+        json={"rework_reason": "Needs rework"},
         headers=_auth_headers(superadmin),
     )
 
@@ -1272,12 +1363,456 @@ def test_department_admin_cannot_request_rework_outside_department(
 
     response = worker_assignment_client.patch(
         _rework_path(complaint.id, assignment.id),
+        json={"rework_reason": "Needs rework"},
         headers=_auth_headers(admin),
     )
 
     assert response.status_code == 404
     db_session.refresh(assignment)
     assert assignment.status is WorkerAssignmentStatus.ISSUE_REPORTED
+
+
+def test_department_admin_can_rework_completed_assignment_for_same_worker(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(
+        db_session,
+        department,
+        complaint_status=ComplaintStatus.UNDER_REVIEW,
+    )
+    worker = _create_worker(
+        db_session,
+        department,
+        email="selected-worker@example.com",
+    )
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    assignment = db_session.get(
+        WorkerAssignment,
+        assigned.json()["id"],
+    )
+    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
+    assignment.completed_at = datetime(2026, 12, 29, 12, tzinfo=UTC)
+    db_session.commit()
+
+    original_id = assignment.id
+    response = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        json={
+            "rework_reason": "  Recheck the installation  ",
+            "worker_id": str(worker.id),
+        },
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(original_id)
+    assert response.json()["worker_id"] == str(worker.id)
+    assert response.json()["status"] == WorkerAssignmentStatus.NEEDS_REWORK.value
+    assert response.json()["rework_reason"] == "Recheck the installation"
+    assert response.json()["rework_requested_at"] is not None
+    db_session.refresh(assignment)
+    assert assignment.id == original_id
+    assert assignment.status is WorkerAssignmentStatus.NEEDS_REWORK
+    assert assignment.is_current is True
+    assert assignment.completed_at == datetime(2026, 12, 29, 12, tzinfo=UTC)
+    db_session.refresh(complaint)
+    assert complaint.status is ComplaintStatus.UNDER_REVIEW
+
+
+def test_department_admin_can_rework_completed_assignment_for_different_worker(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    original_worker = _create_worker(
+        db_session,
+        department,
+        email="original-worker@example.com",
+    )
+    selected_worker = _create_worker(
+        db_session,
+        department,
+        email="selected-worker@example.com",
+    )
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        original_worker.id,
+    )
+    previous = db_session.get(
+        WorkerAssignment,
+        assigned.json()["id"],
+    )
+    previous.status = WorkerAssignmentStatus.WORK_COMPLETED
+    previous.completed_at = datetime(2026, 12, 29, 13, tzinfo=UTC)
+    db_session.commit()
+    previous_id = previous.id
+
+    response = worker_assignment_client.patch(
+        _rework_path(complaint.id, previous.id),
+        json={
+            "rework_reason": "A specialist should verify the work.",
+            "worker_id": str(selected_worker.id),
+        },
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] != str(previous_id)
+    assert response.json()["worker_id"] == str(selected_worker.id)
+    assert response.json()["status"] == WorkerAssignmentStatus.NEEDS_REWORK.value
+    assert response.json()["is_current"] is True
+    assert response.json()["rework_reason"] == (
+        "A specialist should verify the work."
+    )
+
+    db_session.refresh(previous)
+    assert previous.id == previous_id
+    assert previous.is_current is False
+    assert previous.status is WorkerAssignmentStatus.WORK_COMPLETED
+    assert previous.completed_at == datetime(2026, 12, 29, 13, tzinfo=UTC)
+    assert previous.rework_reason is None
+    new_assignment = db_session.get(
+        WorkerAssignment,
+        response.json()["id"],
+    )
+    assert new_assignment is not None
+    assert new_assignment.worker_id == selected_worker.id
+    assert new_assignment.is_current is True
+    assert new_assignment.status is WorkerAssignmentStatus.NEEDS_REWORK
+    assert new_assignment.rework_reason == (
+        "A specialist should verify the work."
+    )
+    assert db_session.scalar(
+        select(func.count(WorkerAssignment.id)).where(
+            WorkerAssignment.complaint_id == complaint.id
+        )
+    ) == 2
+    assert db_session.scalar(
+        select(func.count(WorkerAssignment.id)).where(
+            WorkerAssignment.complaint_id == complaint.id,
+            WorkerAssignment.is_current.is_(True),
+        )
+    ) == 1
+    db_session.refresh(complaint)
+    assert complaint.status is ComplaintStatus.SUBMITTED
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["", "   ", "x" * 501],
+)
+def test_rework_reason_is_validated(
+    worker_assignment_client,
+    db_session,
+    reason,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department)
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    assignment = db_session.get(
+        WorkerAssignment,
+        assigned.json()["id"],
+    )
+    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
+    db_session.commit()
+
+    response = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        json={"rework_reason": reason},
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 422
+    db_session.refresh(assignment)
+    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
+    assert assignment.rework_reason is None
+
+
+def test_rework_rejects_inactive_and_cross_department_workers(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    other_department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    original_worker = _create_worker(db_session, department)
+    inactive_worker = _create_worker(
+        db_session,
+        department,
+        is_active=False,
+    )
+    cross_department_worker = _create_worker(
+        db_session,
+        other_department,
+    )
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        original_worker.id,
+    )
+    assignment = db_session.get(
+        WorkerAssignment,
+        assigned.json()["id"],
+    )
+    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
+    db_session.commit()
+
+    inactive = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        json={
+            "rework_reason": "Retry the work.",
+            "worker_id": str(inactive_worker.id),
+        },
+        headers=_auth_headers(admin),
+    )
+    cross_department = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        json={
+            "rework_reason": "Retry the work.",
+            "worker_id": str(cross_department_worker.id),
+        },
+        headers=_auth_headers(admin),
+    )
+
+    assert inactive.status_code == 409
+    assert cross_department.status_code == 422
+    db_session.refresh(assignment)
+    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
+    assert assignment.is_current is True
+
+
+def test_rework_rejects_worker_without_email(
+    worker_assignment_client,
+    db_session,
+):
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(db_session, department, email=None)
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    assignment = db_session.get(
+        WorkerAssignment,
+        assigned.json()["id"],
+    )
+    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
+    db_session.commit()
+
+    response = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        json={"rework_reason": "Please correct the final section."},
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 409
+    assert "email address" in response.json()["detail"]
+    db_session.refresh(assignment)
+    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
+    assert assignment.is_current is True
+    assert assignment.rework_reason is None
+
+
+def test_rework_rejects_missing_worker_portal_url(
+    worker_assignment_client,
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "get_settings",
+        lambda: SimpleNamespace(worker_portal_entry_url=None),
+    )
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(
+        db_session,
+        department,
+        email="worker@example.com",
+    )
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    assignment = db_session.get(
+        WorkerAssignment,
+        assigned.json()["id"],
+    )
+    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
+    db_session.commit()
+
+    response = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        json={"rework_reason": "Please correct the final section."},
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 503
+    assert "Worker Portal URL" in response.json()["detail"]
+    db_session.refresh(assignment)
+    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
+    assert assignment.is_current is True
+    assert assignment.rework_reason is None
+
+
+def test_rework_email_is_enqueued_once(
+    worker_assignment_client,
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "get_settings",
+        lambda: SimpleNamespace(
+            worker_portal_entry_url="https://worker.example",
+        ),
+    )
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    worker = _create_worker(
+        db_session,
+        department,
+        email="worker@example.com",
+    )
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        worker.id,
+    )
+    assignment = db_session.get(
+        WorkerAssignment,
+        assigned.json()["id"],
+    )
+    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
+    db_session.commit()
+
+    response = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        json={"rework_reason": "Check the final measurement again."},
+        headers=_auth_headers(admin),
+    )
+    repeated = worker_assignment_client.patch(
+        _rework_path(complaint.id, assignment.id),
+        json={"rework_reason": "Try once more."},
+        headers=_auth_headers(admin),
+    )
+
+    assert response.status_code == 200
+    assert repeated.status_code == 409
+    rework_messages = db_session.scalars(
+        select(EmailOutboxMessage).where(
+            EmailOutboxMessage.idempotency_key.startswith(
+                "worker_assignment_rework_requested:"
+            )
+        )
+    ).all()
+    assert len(rework_messages) == 1
+    assert rework_messages[0].recipient == "worker@example.com"
+    assert complaint.complaint_number in rework_messages[0].subject
+    assert "Check the final measurement again." in rework_messages[0].body
+    assert "/worker/assignments/" in rework_messages[0].body
+
+
+def test_rework_notification_failure_rolls_back_assignment_changes(
+    worker_assignment_client,
+    db_session,
+    monkeypatch,
+):
+    def failing_enqueue(*args, **kwargs):
+        raise RuntimeError("Email outbox unavailable")
+
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "enqueue_email",
+        failing_enqueue,
+    )
+    monkeypatch.setattr(
+        worker_assignment_service,
+        "get_settings",
+        lambda: SimpleNamespace(
+            worker_portal_entry_url="https://worker.example",
+        ),
+    )
+    admin = _create_admin(db_session)
+    department = _create_department(db_session)
+    _create_membership(db_session, admin, department)
+    complaint = _create_classified_complaint(db_session, department)
+    original_worker = _create_worker(db_session, department)
+    selected_worker = _create_worker(
+        db_session,
+        department,
+        email="selected-worker@example.com",
+    )
+    assigned = _assign(
+        worker_assignment_client,
+        admin,
+        complaint.id,
+        original_worker.id,
+    )
+    previous = db_session.get(
+        WorkerAssignment,
+        assigned.json()["id"],
+    )
+    previous.status = WorkerAssignmentStatus.WORK_COMPLETED
+    db_session.commit()
+    previous_id = previous.id
+
+    with pytest.raises(RuntimeError, match="Email outbox unavailable"):
+        worker_assignment_client.patch(
+            _rework_path(complaint.id, previous.id),
+            json={
+                "rework_reason": "Please correct the final section.",
+                "worker_id": str(selected_worker.id),
+            },
+            headers=_auth_headers(admin),
+        )
+
+    db_session.expire_all()
+    restored_previous = db_session.get(WorkerAssignment, previous_id)
+    assert restored_previous.status is WorkerAssignmentStatus.WORK_COMPLETED
+    assert restored_previous.is_current is True
+    assert restored_previous.rework_reason is None
+    assert db_session.scalar(
+        select(func.count(WorkerAssignment.id)).where(
+            WorkerAssignment.complaint_id == complaint.id
+        )
+    ) == 1
 
 
 def test_worker_assignment_list_filters_and_paginates(

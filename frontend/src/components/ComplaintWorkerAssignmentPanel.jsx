@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ChevronLeft,
   ChevronRight,
@@ -62,6 +63,7 @@ export function DepartmentAdminWorkerAssignmentPanel({
   const [success, setSuccess] = useState("");
   const [actionError, setActionError] = useState("");
   const [historyVersion, setHistoryVersion] = useState(0);
+  const [reworkAssignment, setReworkAssignment] = useState(null);
   const currentAssignment = history.find((assignment) => assignment.is_current);
   const workerPageCount = Math.max(
     1,
@@ -75,6 +77,7 @@ export function DepartmentAdminWorkerAssignmentPanel({
     setActionError("");
     setSuccess("");
     setPendingReassignment(null);
+    setReworkAssignment(null);
     return () => {
       if (activeViewRef.current === view) activeViewRef.current = null;
     };
@@ -135,7 +138,12 @@ export function DepartmentAdminWorkerAssignmentPanel({
     })
       .then((response) => {
         if (!active) return;
-        setWorkers(response.items);
+        const eligibleWorkers = response.items.filter(
+          (worker) =>
+            worker.is_active === true &&
+            worker.department_id === complaint.department_id
+        );
+        setWorkers(eligibleWorkers);
         setWorkerTotal(response.total);
       })
       .catch((requestError) => {
@@ -215,7 +223,7 @@ export function DepartmentAdminWorkerAssignmentPanel({
     }
   }
 
-  async function requestRework(assignmentId) {
+  async function requestRework(assignmentId, reworkReason, workerId) {
     if (assignmentLock.current) return;
     const view = activeViewRef.current;
     if (!view) return;
@@ -227,10 +235,13 @@ export function DepartmentAdminWorkerAssignmentPanel({
       await requestWorkerAssignmentRework(
         token,
         complaint.id,
-        assignmentId
+        assignmentId,
+        reworkReason,
+        workerId
       );
       if (activeViewRef.current !== view) return;
       setSuccess("Rework requested for the Worker.");
+      setReworkAssignment(null);
       setHistoryVersion((version) => version + 1);
     } catch (requestError) {
       if (activeViewRef.current !== view) return;
@@ -513,11 +524,20 @@ export function DepartmentAdminWorkerAssignmentPanel({
                   <AssignmentTimestamp label="Started" value={assignment.started_at} />
                   <AssignmentTimestamp label="Completed" value={assignment.completed_at} />
                 </dl>
+                <WorkerActionEvents
+                  complaintId={complaint.id}
+                  assignment={assignment}
+                  token={token}
+                  logout={logout}
+                />
                 <WorkerIssueReport
+                  assignment={assignment}
+                />
+                <WorkerReworkAction
                   assignment={assignment}
                   saving={saving}
                   readOnly={readOnly}
-                  onRequestRework={() => requestRework(assignment.id)}
+                  onRequestRework={() => setReworkAssignment(assignment)}
                 />
                 <WorkerAssignmentAttachments
                   complaintId={complaint.id}
@@ -530,15 +550,152 @@ export function DepartmentAdminWorkerAssignmentPanel({
           </ol>
         )}
       </div>
+
+      {reworkAssignment && (
+        <RequestReworkDialog
+          assignment={reworkAssignment}
+          workers={workers}
+          saving={saving}
+          error={actionError}
+          onCancel={() => setReworkAssignment(null)}
+          onSubmit={(reworkReason, workerId) =>
+            void requestRework(
+              reworkAssignment.id,
+              reworkReason,
+              workerId
+            )
+          }
+        />
+      )}
     </section>
+  );
+}
+
+export function WorkerActionEvents({
+  complaintId,
+  assignment,
+  token,
+  logout,
+}) {
+  const events = Array.isArray(assignment.action_events)
+    ? assignment.action_events
+    : [];
+  const [downloadingId, setDownloadingId] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+  if (events.length === 0) return null;
+
+  async function downloadAttachment(attachment) {
+    setDownloadingId(attachment.id);
+    setDownloadError("");
+    try {
+      const blob = await downloadComplaintWorkerAssignmentAttachment(
+        token,
+        complaintId,
+        assignment.id,
+        attachment.id
+      );
+      const objectUrl = URL.createObjectURL(blob);
+      let link;
+      try {
+        link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = attachment.original_filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        link.click();
+      } finally {
+        if (link) link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      }
+    } catch (requestError) {
+      if (
+        requestError.status === 401 ||
+        requestError.message === "UNAUTHORIZED"
+      ) {
+        logout();
+      }
+      setDownloadError(
+        getWorkerManagementErrorMessage(
+          requestError,
+          "Unable to download this attachment."
+        )
+      );
+    } finally {
+      setDownloadingId("");
+    }
+  }
+
+  return (
+    <div className="mt-3 space-y-3">
+      {events.map((event) => (
+        <div
+          key={event.id}
+          className={
+            event.action_type === "WORK_COMPLETED"
+              ? "rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-sm dark:border-emerald-900/60 dark:bg-emerald-950/20"
+              : "rounded-lg border border-rose-200 bg-rose-50/70 p-3 text-sm dark:border-rose-900/60 dark:bg-rose-950/20"
+          }
+        >
+          <h5 className="font-semibold text-ink">
+            {event.action_type === "WORK_COMPLETED"
+              ? "Work submission"
+              : "Issue report"}
+          </h5>
+          <p className="mt-1 text-xs text-muted">
+            Worker {assignment.worker_name} · {formatTimestamp(event.occurred_at)}
+          </p>
+          {event.comments && (
+            <p className="mt-2 whitespace-pre-wrap text-body">
+              {event.comments}
+            </p>
+          )}
+          {event.attachments?.length > 0 && (
+            <div className="mt-2">
+              <h6 className="text-xs font-semibold text-ink">
+                {event.action_type === "WORK_COMPLETED"
+                  ? "Completion attachments"
+                  : "Issue attachments"}
+              </h6>
+              <ul className="mt-1 space-y-1">
+                {event.attachments.map((attachment) => (
+                  <li
+                    key={attachment.id}
+                    className="flex items-center justify-between gap-2"
+                  >
+                    <span className="break-all text-xs text-muted">
+                      {attachment.original_filename} · {formatFileSize(attachment.file_size_bytes)}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Download ${attachment.original_filename}`}
+                      disabled={Boolean(downloadingId)}
+                      onClick={() => void downloadAttachment(attachment)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-line px-2 py-1 text-xs font-semibold text-body disabled:opacity-50"
+                    >
+                      <Download className="h-3 w-3" aria-hidden="true" />
+                      {downloadingId === attachment.id ? "Downloading..." : "Download"}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {(!event.attachments || event.attachments.length === 0) && (
+            <p className="mt-2 text-xs text-muted">No attachments uploaded</p>
+          )}
+        </div>
+      ))}
+      {downloadError && (
+        <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+          {downloadError}
+        </p>
+      )}
+    </div>
   );
 }
 
 export function WorkerIssueReport({
   assignment,
-  saving,
-  readOnly = false,
-  onRequestRework,
 }) {
   if (!assignment.issue_description) return null;
 
@@ -551,19 +708,192 @@ export function WorkerIssueReport({
         </p>
       )}
       <p className="mt-2 whitespace-pre-wrap">{assignment.issue_description}</p>
-      {!readOnly &&
-        assignment.is_current &&
-        assignment.status === "ISSUE_REPORTED" && (
-          <button
-            type="button"
-            onClick={onRequestRework}
-            disabled={saving}
-            className="mt-3 rounded-lg bg-wa-teal px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
-          >
-            {saving ? "Requesting rework..." : "Request rework"}
-          </button>
-        )}
     </div>
+  );
+}
+
+export function WorkerReworkAction({
+  assignment,
+  saving,
+  readOnly = false,
+  onRequestRework,
+}) {
+  if (
+    readOnly ||
+    !assignment.is_current ||
+    !["WORK_COMPLETED", "ISSUE_REPORTED"].includes(assignment.status)
+  ) {
+    return null;
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onRequestRework}
+      disabled={saving}
+      className="mt-3 rounded-lg bg-wa-teal px-3 py-2 text-sm font-semibold text-white transition hover:bg-wa-teal-dark focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-wa-green/30 disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      Request Rework
+    </button>
+  );
+}
+
+export function RequestReworkDialog({
+  assignment,
+  workers,
+  saving,
+  error = "",
+  onCancel,
+  onSubmit,
+}) {
+  const [reason, setReason] = useState("");
+  const eligibleWorkers = (Array.isArray(workers) ? workers : []).filter(
+    (worker) =>
+      worker.is_active === true &&
+      worker.department_id === assignment?.department_id
+  );
+  const [workerId, setWorkerId] = useState(
+    eligibleWorkers.some((worker) => worker.id === assignment?.worker_id)
+      ? assignment.worker_id
+      : eligibleWorkers[0]?.id || ""
+  );
+  const [reasonError, setReasonError] = useState("");
+  const submitButtonRef = useRef(null);
+
+  useEffect(() => {
+    setReason("");
+    const nextEligibleWorkers = (Array.isArray(workers) ? workers : []).filter(
+      (worker) =>
+        worker.is_active === true &&
+        worker.department_id === assignment?.department_id
+    );
+    setWorkerId(
+      nextEligibleWorkers.some(
+        (worker) => worker.id === assignment?.worker_id
+      )
+        ? assignment.worker_id
+        : nextEligibleWorkers[0]?.id || ""
+    );
+    setReasonError("");
+  }, [assignment?.id, assignment?.worker_id, assignment?.department_id, workers]);
+
+  useEffect(() => {
+    if (submitButtonRef.current) submitButtonRef.current.focus();
+  }, []);
+
+  if (!assignment) return null;
+
+  const workerOptions = eligibleWorkers;
+
+  function submit(event) {
+    event.preventDefault();
+    const trimmedReason = reason.trim();
+    if (!trimmedReason) {
+      setReasonError("Enter a rework reason.");
+      return;
+    }
+    if (!workerId) {
+      setReasonError("Select a Worker.");
+      return;
+    }
+    setReasonError("");
+    onSubmit(trimmedReason, workerId);
+  }
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[100] flex h-screen w-full items-end justify-center overflow-y-auto bg-slate-900/60 p-3 sm:items-center sm:p-4"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !saving) onCancel();
+      }}
+    >
+      <section
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="request-rework-title"
+        className="max-h-[calc(100vh-1.5rem)] w-full max-w-lg overflow-y-auto rounded-xl border border-line bg-white p-5 shadow-[0_10px_40px_rgba(0,0,0,0.2)] dark:bg-[#111B21] sm:p-6"
+      >
+        <h2
+          id="request-rework-title"
+          className="text-lg font-semibold text-ink"
+        >
+          Request Rework
+        </h2>
+        <p className="mt-1 text-sm text-muted">
+          Select a Worker and explain what needs to be corrected.
+        </p>
+        <form onSubmit={submit} className="mt-4 space-y-4">
+          <label className="block">
+            <span className="mb-1.5 block text-sm font-medium text-body">
+              Rework reason
+            </span>
+            <textarea
+              aria-label="Rework reason"
+              required
+              maxLength={500}
+              value={reason}
+              onChange={(event) => {
+                setReason(event.target.value);
+                setReasonError("");
+              }}
+              className="min-h-28 w-full resize-y rounded-lg border border-line bg-white px-3 py-2.5 text-sm text-ink outline-none focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
+            />
+            <span className="mt-1 flex justify-between text-xs text-muted">
+              <span>{reasonError || "Required, maximum 500 characters"}</span>
+              <span>{reason.length}/500</span>
+            </span>
+          </label>
+
+          <label className="block">
+            <span className="mb-1.5 block text-sm font-medium text-body">
+              Worker
+            </span>
+            <select
+              value={workerId}
+              onChange={(event) => setWorkerId(event.target.value)}
+              disabled={saving}
+              required
+              className="w-full rounded-lg border border-line bg-white px-3 py-2.5 text-sm text-ink outline-none focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 disabled:opacity-60 dark:bg-[#182229]"
+            >
+              {workerOptions.map((worker) => (
+                <option key={worker.id} value={worker.id}>
+                  {worker.name} · {worker.phone_number}
+                  {worker.id === assignment.worker_id
+                    ? " (currently assigned)"
+                    : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {error && (
+            <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+              {error}
+            </p>
+          )}
+
+          <div className="flex flex-col-reverse gap-2 border-t border-line pt-4 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              onClick={onCancel}
+              disabled={saving}
+              className="rounded-lg border border-line bg-white px-4 py-2.5 text-sm font-medium text-body transition hover:bg-gray-50 disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
+            >
+              Cancel
+            </button>
+            <button
+              ref={submitButtonRef}
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center justify-center rounded-lg bg-wa-teal px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-wa-teal-dark focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-wa-green/30 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {saving ? "Requesting..." : "Request Rework"}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>,
+    document.body
   );
 }
 
@@ -676,35 +1006,25 @@ export function WorkerAssignmentAttachments({
     }
   }
 
+  if (attachmentState.status !== "loaded") return null;
+  const legacyAttachments = attachmentState.items.filter(
+    (attachment) =>
+      attachment.action_event_id === null ||
+      attachment.action_event_id === undefined
+  );
+  if (legacyAttachments.length === 0) return null;
+
   return (
     <section
-      aria-label={`Attachments for ${assignment.worker_name}`}
+      aria-label={`Legacy unassociated attachments for ${assignment.worker_name}`}
       data-assignment-id={assignment.id}
       className="mt-3 rounded-lg bg-slate-50 p-3 dark:bg-slate-900/40"
     >
-      <h5 className="text-sm font-semibold text-ink">Attachments</h5>
-      {attachmentState.status === "loading" ? (
-        <p role="status" className="mt-2 text-sm text-muted">
-          Loading attachments...
-        </p>
-      ) : attachmentState.status === "error" ? (
-        <div className="mt-2 flex flex-wrap items-center gap-3">
-          <p role="alert" className="text-sm text-red-700 dark:text-red-300">
-            {attachmentState.error}
-          </p>
-          <button
-            type="button"
-            onClick={() => setRequestVersion((version) => version + 1)}
-            className="rounded border border-line px-2.5 py-1 text-xs font-semibold text-body"
-          >
-            Retry attachments
-          </button>
-        </div>
-      ) : attachmentState.items.length === 0 ? (
-        <p className="mt-2 text-sm text-muted">No attachments uploaded.</p>
-      ) : (
-        <ul className="mt-2 space-y-2">
-          {attachmentState.items.map((attachment) => (
+      <h5 className="text-sm font-semibold text-ink">
+        Legacy/unassociated attachments
+      </h5>
+      <ul className="mt-2 space-y-2">
+          {legacyAttachments.map((attachment) => (
             <li
               key={attachment.id}
               className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
@@ -742,7 +1062,6 @@ export function WorkerAssignmentAttachments({
             </li>
           ))}
         </ul>
-      )}
       {downloadError && (
         <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">
           {downloadError}

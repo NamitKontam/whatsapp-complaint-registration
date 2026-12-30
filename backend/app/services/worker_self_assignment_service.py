@@ -2,7 +2,9 @@ import hashlib
 import ipaddress
 import logging
 import uuid
+import hashlib
 from urllib.parse import urlsplit
+from fastapi import UploadFile
 
 from fastapi import HTTPException, status
 from pydantic import EmailStr, TypeAdapter, ValidationError
@@ -22,9 +24,28 @@ from app.models.worker_assignment import (
     WorkerAssignment,
     WorkerAssignmentStatus,
 )
+from app.models.worker_assignment_action_event import (
+    WorkerAssignmentActionEvent,
+)
+from app.models.worker_assignment_attachment import WorkerAssignmentAttachment
+from app.schemas.worker_assignment_attachments import (
+    WorkerAssignmentAttachmentResponse,
+)
 from app.schemas.worker_self_assignments import (
     WorkerSelfAssignmentListResponse,
     WorkerSelfAssignmentResponse,
+    WorkerAssignmentActionEventResponse,
+)
+from app.services.worker_assignment_attachment_service import (
+    MAX_WORKER_ATTACHMENT_SIZE_BYTES,
+    _detect_attachment_mime_type,
+    _MIME_TYPE_EXTENSIONS,
+    _original_filename,
+)
+from app.services.supabase_storage_service import (
+    SupabaseStorageError,
+    SupabaseStorageHTTPError,
+    get_supabase_storage_service,
 )
 from app.services.complaint_processing_service import (
     get_complaint_status_summaries,
@@ -174,6 +195,80 @@ def _worker_assignment_query():
     )
 
 
+def _action_events_for_assignments(
+        db: Session,
+        assignment_ids: set[uuid.UUID],
+) -> dict[uuid.UUID, list[WorkerAssignmentActionEventResponse]]:
+        if not assignment_ids:
+            return {}
+
+        events = db.scalars(
+            select(WorkerAssignmentActionEvent)
+            .where(
+                WorkerAssignmentActionEvent.assignment_id.in_(assignment_ids)
+            )
+            .order_by(
+                WorkerAssignmentActionEvent.occurred_at.asc(),
+                WorkerAssignmentActionEvent.id.asc(),
+            )
+        ).all()
+        event_ids = {event.id for event in events}
+        attachments = (
+            db.scalars(
+                select(WorkerAssignmentAttachment)
+                .where(
+                    WorkerAssignmentAttachment.action_event_id.in_(event_ids)
+                )
+                .order_by(
+                    WorkerAssignmentAttachment.created_at.asc(),
+                    WorkerAssignmentAttachment.id.asc(),
+                )
+            ).all()
+            if event_ids
+            else []
+        )
+        attachments_by_event: dict[
+            uuid.UUID,
+            list[WorkerAssignmentAttachmentResponse],
+        ] = {}
+        for attachment in attachments:
+            attachments_by_event.setdefault(
+                attachment.action_event_id,
+                [],
+            ).append(
+                WorkerAssignmentAttachmentResponse(
+                    id=attachment.id,
+                    assignment_id=attachment.assignment_id,
+                    original_filename=attachment.original_filename,
+                    mime_type=attachment.mime_type,
+                    file_size_bytes=attachment.file_size_bytes,
+                    uploader_worker_id=attachment.uploader_worker_id,
+                    action_event_id=attachment.action_event_id,
+                    created_at=attachment.created_at,
+                )
+            )
+
+        events_by_assignment: dict[
+            uuid.UUID,
+            list[WorkerAssignmentActionEventResponse],
+        ] = {}
+        for event in events:
+            events_by_assignment.setdefault(
+                event.assignment_id,
+                [],
+            ).append(
+                WorkerAssignmentActionEventResponse(
+                    id=event.id,
+                    action_type=event.action_type,
+                    comments=event.comments,
+                    occurred_at=event.occurred_at,
+                    worker_id=event.worker_id,
+                    attachments=attachments_by_event.get(event.id, []),
+                )
+            )
+        return events_by_assignment
+
+
 def _assignment_responses(
     db: Session,
     rows: list[tuple],
@@ -217,6 +312,11 @@ def _assignment_responses(
     for complaint_id, name, address in location_rows:
         locations.setdefault(complaint_id, (name, address))
 
+    events_by_assignment = _action_events_for_assignments(
+        db,
+        {assignment.id for assignment, _, _, _ in rows},
+    )
+
     responses = []
     for assignment, complaint, category_name, department_name in rows:
         location_name, location_address = locations.get(
@@ -234,6 +334,8 @@ def _assignment_responses(
                 completed_at=assignment.completed_at,
                 issue_reported_at=assignment.issue_reported_at,
                 issue_description=assignment.issue_description,
+                rework_reason=assignment.rework_reason,
+                rework_requested_at=assignment.rework_requested_at,
                 created_at=assignment.created_at,
                 updated_at=assignment.updated_at,
                 complaint_id=complaint.id,
@@ -244,6 +346,10 @@ def _assignment_responses(
                 department_name=department_name,
                 location_name=location_name,
                 location_address=location_address,
+                action_events=events_by_assignment.get(
+                    assignment.id,
+                    [],
+                ),
             )
         )
     return responses
@@ -628,7 +734,6 @@ def _transition_worker_assignment(
         changed_at = db.scalar(select(func.now()))
         assignment.status = target_status
         setattr(assignment, timestamp_field, changed_at)
-        db.flush()
         if target_status is WorkerAssignmentStatus.ISSUE_REPORTED:
             _enqueue_issue_report_notification(
                 db,
@@ -711,6 +816,204 @@ def complete_worker_assignment(
         target_status=WorkerAssignmentStatus.WORK_COMPLETED,
         timestamp_field="completed_at",
     )
+
+
+async def submit_worker_action(
+    db: Session,
+    *,
+    worker_id: uuid.UUID,
+    expected_token_version: int,
+    assignment_id: uuid.UUID,
+    action_type: WorkerAssignmentStatus,
+    comments: str,
+    files: list[UploadFile],
+) -> WorkerSelfAssignmentResponse:
+    normalized_comments = comments.strip()
+    if len(normalized_comments) > 500:
+        _abort_transition(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Comments must contain 500 characters or fewer",
+        )
+    if not normalized_comments and not files:
+        _abort_transition(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Provide comments or at least one attachment",
+        )
+
+    uploaded_keys: list[str] = []
+    uploaded_attachments: list[tuple[WorkerAssignmentAttachment, bytes, str]] = []
+    try:
+        worker = db.scalar(
+            select(Worker)
+            .where(Worker.id == worker_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if (
+            worker is None
+            or not worker.is_active
+            or worker.token_version != expected_token_version
+        ):
+            _abort_transition(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired authentication credentials",
+            )
+
+        assignment = db.scalar(
+            select(WorkerAssignment)
+            .where(
+                WorkerAssignment.id == assignment_id,
+                WorkerAssignment.worker_id == worker_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if assignment is None:
+            _abort_transition(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Worker assignment not found",
+            )
+        if not assignment.is_current:
+            _abort_transition(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Historical worker assignments cannot be changed",
+            )
+
+        if action_type is WorkerAssignmentStatus.WORK_COMPLETED:
+            if assignment.status is not WorkerAssignmentStatus.IN_PROGRESS:
+                _abort_transition(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Worker assignment cannot transition from its current status",
+                )
+        elif action_type is WorkerAssignmentStatus.ISSUE_REPORTED:
+            if assignment.status not in {
+                WorkerAssignmentStatus.ASSIGNED,
+                WorkerAssignmentStatus.ACCEPTED,
+                WorkerAssignmentStatus.IN_PROGRESS,
+            }:
+                _abort_transition(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Worker assignment cannot transition from its current status",
+                )
+        else:
+            _abort_transition(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Unsupported Worker assignment action",
+            )
+
+        event = WorkerAssignmentActionEvent(
+            assignment_id=assignment.id,
+            worker_id=worker.id,
+            action_type=action_type,
+            comments=normalized_comments or None,
+        )
+        db.add(event)
+        db.flush()
+
+        storage = get_supabase_storage_service()
+        for file in files:
+            original_filename = _original_filename(file.filename)
+            content = await file.read(MAX_WORKER_ATTACHMENT_SIZE_BYTES + 1)
+            if len(content) > MAX_WORKER_ATTACHMENT_SIZE_BYTES:
+                _abort_transition(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="Attachments must be 10 MB or smaller",
+                )
+            if not content:
+                _abort_transition(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="The attachment file is empty",
+                )
+            mime_type = _detect_attachment_mime_type(content)
+            if mime_type is None:
+                _abort_transition(
+                    status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                    detail="Only PDF, JPEG, PNG, and WebP attachments are supported",
+                )
+
+            storage_key = (
+                f"worker/{assignment.id}/{event.id}/{uuid.uuid4().hex}"
+                f"{_MIME_TYPE_EXTENSIONS[mime_type]}"
+            )
+            try:
+                upload_result = await storage.upload(
+                    storage_key,
+                    content,
+                    content_type=mime_type,
+                )
+            except (SupabaseStorageHTTPError, SupabaseStorageError):
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Attachment storage is unavailable",
+                )
+            uploaded_keys.append(upload_result.storage_key)
+            attachment = WorkerAssignmentAttachment(
+                assignment_id=assignment.id,
+                action_event_id=event.id,
+                storage_key=upload_result.storage_key,
+                original_filename=original_filename,
+                mime_type=mime_type,
+                file_size_bytes=len(content),
+                uploader_worker_id=worker.id,
+            )
+            db.add(attachment)
+            uploaded_attachments.append((attachment, content, mime_type))
+
+        changed_at = db.scalar(select(func.now()))
+        assignment.status = action_type
+        if action_type is WorkerAssignmentStatus.WORK_COMPLETED:
+            assignment.completed_at = changed_at
+        else:
+            assignment.issue_description = normalized_comments or None
+            assignment.issue_reported_at = changed_at
+
+        db.flush()
+        if action_type is WorkerAssignmentStatus.ISSUE_REPORTED:
+            _enqueue_issue_report_notification(
+                db,
+                assignment=assignment,
+            )
+        else:
+            _enqueue_completion_notification(
+                db,
+                assignment=assignment,
+            )
+
+        row = db.execute(
+            _worker_assignment_query().where(
+                WorkerAssignment.id == assignment_id,
+                WorkerAssignment.worker_id == worker_id,
+            )
+        ).one()
+        response = _assignment_responses(db, [row])[0]
+        db.commit()
+        return response
+    except HTTPException:
+        db.rollback()
+        for storage_key in uploaded_keys:
+            try:
+                await get_supabase_storage_service().delete(storage_key)
+            except Exception:
+                logger.exception(
+                    "Worker action attachment cleanup failed: "
+                    "assignment_id=%s worker_id=%s",
+                    assignment_id,
+                    worker_id,
+                )
+        raise
+    except Exception:
+        db.rollback()
+        for storage_key in uploaded_keys:
+            try:
+                await get_supabase_storage_service().delete(storage_key)
+            except Exception:
+                logger.exception(
+                    "Worker action attachment cleanup failed: "
+                    "assignment_id=%s worker_id=%s",
+                    assignment_id,
+                    worker_id,
+                )
+        raise
 
 
 def report_worker_assignment_issue(

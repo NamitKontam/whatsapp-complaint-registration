@@ -31,6 +31,9 @@ from app.models.worker_assignment import (
 from app.models.worker_assignment_attachment import (
     WorkerAssignmentAttachment,
 )
+from app.models.worker_assignment_action_event import (
+    WorkerAssignmentActionEvent,
+)
 from app.models.worker_invitation import WorkerInvitation
 from app.models.worker_login_request import (
     WorkerLoginRequest,
@@ -70,6 +73,7 @@ __all__ = [
     "Worker",
     "WorkerAssignment",
     "WorkerAssignmentAttachment",
+    "WorkerAssignmentActionEvent",
     "WorkerAssignmentStatus",
     "WorkerInvitation",
     "WorkerLoginRequest",

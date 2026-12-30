@@ -38,6 +38,9 @@ from app.models.worker_assignment import (
 from app.models.worker_assignment_attachment import (
     WorkerAssignmentAttachment,
 )
+from app.models.worker_assignment_action_event import (
+    WorkerAssignmentActionEvent,
+)
 from app.services import (
     worker_assignment_attachment_service,
     worker_self_assignment_service,
@@ -424,6 +427,264 @@ def test_worker_accept_start_and_complete_lifecycle_without_complaint_changes(
     assert case.complaint.department_id == case.department.id
     assert case.complaint.category_id == case.category.id
     assert case.complaint.assigned_admin_id is None
+
+
+def test_action_comments_create_completion_and_issue_events(
+    worker_self_assignment_context,
+):
+    context = worker_self_assignment_context
+
+    completion = _create_case(context.db, status=WorkerAssignmentStatus.IN_PROGRESS)
+    completion_headers = _worker_headers(completion.worker)
+    completed = context.client.patch(
+        f"{_assignment_url(completion.assignment.id)}/complete",
+        json={"comments": "  Repaired the streetlight.  "},
+        headers=completion_headers,
+    )
+    assert completed.status_code == 200
+    assert completed.json()["status"] == WorkerAssignmentStatus.WORK_COMPLETED.value
+    completion_events = context.db.scalars(
+        select(WorkerAssignmentActionEvent).where(
+            WorkerAssignmentActionEvent.assignment_id
+            == completion.assignment.id
+        )
+    ).all()
+    assert len(completion_events) == 1
+    assert completion_events[0].action_type is WorkerAssignmentStatus.WORK_COMPLETED
+    assert completion_events[0].comments == "Repaired the streetlight."
+
+    issue = _create_case(context.db, status=WorkerAssignmentStatus.IN_PROGRESS)
+    reported = context.client.patch(
+        f"{_assignment_url(issue.assignment.id)}/report-issue",
+        json={"description": "  Access is blocked.  "},
+        headers=_worker_headers(issue.worker),
+    )
+    assert reported.status_code == 200
+    assert reported.json()["status"] == WorkerAssignmentStatus.ISSUE_REPORTED.value
+    issue_events = context.db.scalars(
+        select(WorkerAssignmentActionEvent).where(
+            WorkerAssignmentActionEvent.assignment_id == issue.assignment.id
+        )
+    ).all()
+    assert len(issue_events) == 1
+    assert issue_events[0].action_type is WorkerAssignmentStatus.ISSUE_REPORTED
+    assert issue_events[0].comments == "Access is blocked."
+
+
+def test_multipart_completion_persists_attachment_on_action_event(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(
+        context.db,
+        status=WorkerAssignmentStatus.IN_PROGRESS,
+        assigned_admin_id=True,
+    )
+    uploads = []
+
+    class MultipartCompletionStorage:
+        async def upload(self, storage_key, content, *, content_type):
+            uploads.append((storage_key, content, content_type))
+            return SupabaseUploadResult(
+                storage_key=storage_key,
+                bucket="private-worker-files",
+            )
+
+        async def delete(self, storage_key):
+            return None
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "get_supabase_storage_service",
+        lambda: MultipartCompletionStorage(),
+    )
+    image = b"\xff\xd8\xff\xe0multipart-test\xff\xd9"
+    response = context.client.patch(
+        f"{_assignment_url(case.assignment.id)}/complete",
+        data={"comments": "  Replaced the damaged fixture.  "},
+        files={"files": ("completion.jpg", image, "image/jpeg")},
+        headers=_worker_headers(case.worker),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == WorkerAssignmentStatus.WORK_COMPLETED.value
+    assert len(uploads) == 1
+    storage_key, uploaded_bytes, uploaded_mime_type = uploads[0]
+    assert uploaded_bytes == image
+    assert uploaded_mime_type == "image/jpeg"
+
+    events = context.db.scalars(
+        select(WorkerAssignmentActionEvent).where(
+            WorkerAssignmentActionEvent.assignment_id == case.assignment.id
+        )
+    ).all()
+    assert [event.action_type for event in events] == [
+        WorkerAssignmentStatus.WORK_COMPLETED
+    ]
+    attachment = context.db.scalar(
+        select(WorkerAssignmentAttachment).where(
+            WorkerAssignmentAttachment.assignment_id == case.assignment.id
+        )
+    )
+    assert attachment is not None
+    assert attachment.action_event_id == events[0].id
+    assert attachment.assignment_id == case.assignment.id
+    assert attachment.storage_key == storage_key
+
+    history = context.client.get(
+        f"/api/admin/complaints/{case.complaint.id}/worker-assignments",
+        headers=_admin_headers(case.admin),
+    )
+    assert history.status_code == 200
+    assignment_item = history.json()["items"][0]
+    event_item = next(
+        event
+        for event in assignment_item["action_events"]
+        if event["action_type"] == "WORK_COMPLETED"
+    )
+    assert event_item["attachments"][0]["original_filename"] == "completion.jpg"
+    assert event_item["attachments"][0]["action_event_id"] == str(events[0].id)
+
+
+def test_multipart_issue_report_persists_attachment_on_action_event(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(
+        context.db,
+        status=WorkerAssignmentStatus.IN_PROGRESS,
+        assigned_admin_id=True,
+    )
+    uploads = []
+
+    class MultipartIssueStorage:
+        async def upload(self, storage_key, content, *, content_type):
+            uploads.append((storage_key, content, content_type))
+            return SupabaseUploadResult(
+                storage_key=storage_key,
+                bucket="private-worker-files",
+            )
+
+        async def delete(self, storage_key):
+            return None
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "get_supabase_storage_service",
+        lambda: MultipartIssueStorage(),
+    )
+    image = b"\xff\xd8\xff\xe0issue-test\xff\xd9"
+    response = context.client.patch(
+        f"{_assignment_url(case.assignment.id)}/report-issue",
+        data={"comments": "  The access gate is blocked.  "},
+        files={"files": ("issue.jpg", image, "image/jpeg")},
+        headers=_worker_headers(case.worker),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == WorkerAssignmentStatus.ISSUE_REPORTED.value
+    assert len(uploads) == 1
+    storage_key, uploaded_bytes, uploaded_mime_type = uploads[0]
+    assert uploaded_bytes == image
+    assert uploaded_mime_type == "image/jpeg"
+
+    events = context.db.scalars(
+        select(WorkerAssignmentActionEvent).where(
+            WorkerAssignmentActionEvent.assignment_id == case.assignment.id
+        )
+    ).all()
+    assert [event.action_type for event in events] == [
+        WorkerAssignmentStatus.ISSUE_REPORTED
+    ]
+    attachment = context.db.scalar(
+        select(WorkerAssignmentAttachment).where(
+            WorkerAssignmentAttachment.assignment_id == case.assignment.id
+        )
+    )
+    assert attachment is not None
+    assert attachment.action_event_id == events[0].id
+    assert attachment.assignment_id == case.assignment.id
+    assert attachment.storage_key == storage_key
+
+    history = context.client.get(
+        f"/api/admin/complaints/{case.complaint.id}/worker-assignments",
+        headers=_admin_headers(case.admin),
+    )
+    assert history.status_code == 200
+    assignment_item = history.json()["items"][0]
+    event_item = next(
+        event
+        for event in assignment_item["action_events"]
+        if event["action_type"] == "ISSUE_REPORTED"
+    )
+    assert event_item["comments"] == "The access gate is blocked."
+    assert event_item["attachments"][0]["original_filename"] == "issue.jpg"
+
+
+def test_multipart_issue_report_falls_back_to_description(
+    worker_self_assignment_context,
+    monkeypatch,
+):
+    context = worker_self_assignment_context
+    case = _create_case(
+        context.db,
+        status=WorkerAssignmentStatus.IN_PROGRESS,
+    )
+
+    class MultipartFallbackStorage:
+        async def upload(self, storage_key, content, *, content_type):
+            return SupabaseUploadResult(
+                storage_key=storage_key,
+                bucket="private-worker-files",
+            )
+
+        async def delete(self, storage_key):
+            return None
+
+    monkeypatch.setattr(
+        worker_self_assignment_service,
+        "get_supabase_storage_service",
+        lambda: MultipartFallbackStorage(),
+    )
+    response = context.client.patch(
+        f"{_assignment_url(case.assignment.id)}/report-issue",
+        data={"description": "  Legacy description fallback.  "},
+        files={"files": ("legacy.jpg", b"\xff\xd8\xff\xefallback\xff\xd9", "image/jpeg")},
+        headers=_worker_headers(case.worker),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == WorkerAssignmentStatus.ISSUE_REPORTED.value
+    assert response.json()["issue_description"] == "Legacy description fallback."
+
+
+@pytest.mark.parametrize(
+    ("action", "status"),
+    [
+        ("complete", WorkerAssignmentStatus.IN_PROGRESS),
+        ("report-issue", WorkerAssignmentStatus.IN_PROGRESS),
+    ],
+)
+def test_action_submission_rejects_empty_comments_and_files(
+    worker_self_assignment_context,
+    action,
+    status,
+):
+    context = worker_self_assignment_context
+    case = _create_case(context.db, status=status)
+    body = (
+        {"comments": "   "}
+        if action == "complete"
+        else {"description": "   "}
+    )
+    response = context.client.patch(
+        f"{_assignment_url(case.assignment.id)}/{action}",
+        json=body,
+        headers=_worker_headers(case.worker),
+    )
+    assert response.status_code == 422
 
 
 @pytest.mark.parametrize(

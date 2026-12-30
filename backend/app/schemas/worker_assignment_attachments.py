@@ -13,4 +13,5 @@ class WorkerAssignmentAttachmentResponse(BaseModel):
     mime_type: str
     file_size_bytes: int = Field(gt=0, le=10 * 1024 * 1024)
     uploader_worker_id: uuid.UUID
+    action_event_id: uuid.UUID | None = None
     created_at: datetime

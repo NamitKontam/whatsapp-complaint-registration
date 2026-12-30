@@ -12,7 +12,7 @@ from sqlalchemy import (
     Uuid,
     func,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
 
@@ -36,6 +36,10 @@ class WorkerAssignmentAttachment(Base):
         Index(
             "ix_worker_assignment_attachments_uploader_worker_id",
             "uploader_worker_id",
+        ),
+        Index(
+            "ix_worker_assignment_attachments_action_event_id",
+            "action_event_id",
         ),
         UniqueConstraint(
             "storage_key",
@@ -89,8 +93,23 @@ class WorkerAssignmentAttachment(Base):
         nullable=False,
     )
 
+    action_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "worker_assignment_action_events.id",
+            name="fk_waa_action_event",
+            ondelete="CASCADE",
+        ),
+        nullable=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
+    )
+
+    action_event = relationship(
+        "WorkerAssignmentActionEvent",
+        back_populates="attachments",
     )

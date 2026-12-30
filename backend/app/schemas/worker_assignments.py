@@ -1,15 +1,41 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.worker_assignment import WorkerAssignmentStatus
+from app.schemas.worker_assignment_attachments import (
+    WorkerAssignmentAttachmentResponse,
+)
+
+
+class WorkerAssignmentActionEventResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    action_type: WorkerAssignmentStatus
+    comments: str | None
+    occurred_at: datetime
+    worker_id: uuid.UUID
+    attachments: list[WorkerAssignmentAttachmentResponse] = []
 
 
 class WorkerAssignmentCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     worker_id: uuid.UUID
+
+
+class WorkerAssignmentReworkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rework_reason: str = Field(min_length=1, max_length=500)
+    worker_id: uuid.UUID | None = None
+
+    @field_validator("rework_reason", mode="before")
+    @classmethod
+    def trim_rework_reason(cls, value: str) -> str:
+        return value.strip() if isinstance(value, str) else value
 
 
 class WorkerAssignmentResponse(BaseModel):
@@ -32,8 +58,11 @@ class WorkerAssignmentResponse(BaseModel):
     completed_at: datetime | None
     issue_reported_at: datetime | None
     issue_description: str | None
+    rework_reason: str | None
+    rework_requested_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    action_events: list[WorkerAssignmentActionEventResponse] = []
 
 
 class WorkerAssignmentHistoryResponse(BaseModel):

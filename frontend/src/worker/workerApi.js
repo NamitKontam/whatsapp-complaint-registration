@@ -262,15 +262,6 @@ export function fetchWorkerAssignment(assignmentId) {
   return workerRequest(assignmentPath(assignmentId));
 }
 
-export function uploadWorkerAssignmentAttachment(assignmentId, file) {
-  const body = new FormData();
-  body.append("file", file);
-  return workerRequest(assignmentPath(assignmentId, "attachments"), {
-    method: "POST",
-    body,
-  });
-}
-
 export function acceptWorkerAssignment(assignmentId) {
   return workerRequest(assignmentPath(assignmentId, "accept"), {
     method: "PATCH",
@@ -283,16 +274,49 @@ export function startWorkerAssignment(assignmentId) {
   });
 }
 
-export function completeWorkerAssignment(assignmentId) {
+export function completeWorkerAssignment(
+  assignmentId,
+  comments = "",
+  files = []
+) {
+  if (!files.length) {
+    return workerRequest(
+      assignmentPath(assignmentId, "complete"),
+      {
+        method: "PATCH",
+        body: JSON.stringify({ comments }),
+      }
+    );
+  }
+  const body = new FormData();
+  body.append("comments", comments);
+  for (const file of files) body.append("files", file);
   return workerRequest(assignmentPath(assignmentId, "complete"), {
     method: "PATCH",
+    body,
   });
 }
 
-export function reportWorkerAssignmentIssue(assignmentId, description) {
+export function reportWorkerAssignmentIssue(
+  assignmentId,
+  comments = "",
+  files = []
+) {
+  if (!files.length) {
+    return workerRequest(
+      assignmentPath(assignmentId, "report-issue"),
+      {
+        method: "PATCH",
+        body: JSON.stringify({ description: comments }),
+      }
+    );
+  }
+  const body = new FormData();
+  body.append("comments", comments);
+  for (const file of files) body.append("files", file);
   return workerRequest(assignmentPath(assignmentId, "report-issue"), {
     method: "PATCH",
-    body: JSON.stringify({ description }),
+    body,
   });
 }
 

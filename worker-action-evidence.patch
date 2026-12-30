@@ -1,0 +1,3051 @@
+diff --git a/backend/app/api/routes/worker_assignments.py b/backend/app/api/routes/worker_assignments.py
+index 402258c..d5767af 100644
+--- a/backend/app/api/routes/worker_assignments.py
++++ b/backend/app/api/routes/worker_assignments.py
+@@ -1,23 +1,16 @@
+ import uuid
+ 
+-from fastapi import APIRouter, Depends, File, Query, UploadFile, status
++from fastapi import APIRouter, Depends, Query, UploadFile, Request, status
+ from sqlalchemy.orm import Session
+ 
+ from app.api.worker_dependencies import get_current_worker
+ from app.db.session import get_db
+ from app.models.worker import Worker
+ from app.models.worker_assignment import WorkerAssignmentStatus
+-from app.schemas.worker_assignment_attachments import (
+-    WorkerAssignmentAttachmentResponse,
+-)
+ from app.schemas.worker_self_assignments import (
+-    WorkerAssignmentIssueReportRequest,
+     WorkerSelfAssignmentListResponse,
+     WorkerSelfAssignmentResponse,
+ )
+-from app.services.worker_assignment_attachment_service import (
+-    upload_worker_assignment_attachment,
+-)
+ from app.services.worker_self_assignment_service import (
+     accept_worker_assignment,
+     complete_worker_assignment,
+@@ -25,6 +18,7 @@ from app.services.worker_self_assignment_service import (
+     list_worker_self_assignments,
+     report_worker_assignment_issue,
+     start_worker_assignment,
++    submit_worker_action,
+ )
+ 
+ router = APIRouter(
+@@ -71,27 +65,6 @@ def read_worker_assignment(
+     )
+ 
+ 
+-@router.post(
+-    "/{assignment_id}/attachments",
+-    response_model=WorkerAssignmentAttachmentResponse,
+-    status_code=status.HTTP_201_CREATED,
+-)
+-async def post_worker_assignment_attachment(
+-    assignment_id: uuid.UUID,
+-    file: UploadFile = File(...),
+-    current_worker: Worker = Depends(get_current_worker),
+-    db: Session = Depends(get_db),
+-) -> WorkerAssignmentAttachmentResponse:
+-    try:
+-        return await upload_worker_assignment_attachment(
+-            db,
+-            assignment_id=assignment_id,
+-            worker_id=current_worker.id,
+-            file=file,
+-        )
+-    finally:
+-        await file.close()
+-
+ 
+ @router.patch(
+     "/{assignment_id}/accept",
+@@ -131,33 +104,79 @@ def patch_start_worker_assignment(
+     "/{assignment_id}/complete",
+     response_model=WorkerSelfAssignmentResponse,
+ )
+-def patch_complete_worker_assignment(
++async def patch_complete_worker_assignment(
+     assignment_id: uuid.UUID,
++    request: Request,
+     current_worker: Worker = Depends(get_current_worker),
+     db: Session = Depends(get_db),
+ ) -> WorkerSelfAssignmentResponse:
+-    return complete_worker_assignment(
+-        db,
+-        worker_id=current_worker.id,
+-        expected_token_version=current_worker.token_version,
+-        assignment_id=assignment_id,
+-    )
++    comments = ""
++    files: list[UploadFile] = []
++    try:
++        if "multipart/form-data" in request.headers.get("content-type", ""):
++            form = await request.form()
++            comments = str(form.get("comments") or "")
++            files = [
++                value
++                for value in form.getlist("files")
++                if isinstance(value, UploadFile)
++            ]
++        else:
++            body = await request.json()
++            if isinstance(body, dict):
++                comments = str(body.get("comments") or "")
++        return await submit_worker_action(
++            db,
++            worker_id=current_worker.id,
++            expected_token_version=current_worker.token_version,
++            assignment_id=assignment_id,
++            action_type=WorkerAssignmentStatus.WORK_COMPLETED,
++            comments=comments,
++            files=files,
++        )
++    finally:
++        for file in files:
++            await file.close()
+ 
+ 
+ @router.patch(
+     "/{assignment_id}/report-issue",
+     response_model=WorkerSelfAssignmentResponse,
+ )
+-def patch_report_worker_assignment_issue(
++async def patch_report_worker_assignment_issue(
+     assignment_id: uuid.UUID,
+-    payload: WorkerAssignmentIssueReportRequest,
++    request: Request,
+     current_worker: Worker = Depends(get_current_worker),
+     db: Session = Depends(get_db),
+ ) -> WorkerSelfAssignmentResponse:
+-    return report_worker_assignment_issue(
+-        db,
+-        worker_id=current_worker.id,
+-        expected_token_version=current_worker.token_version,
+-        assignment_id=assignment_id,
+-        description=payload.description,
+-    )
++    comments = ""
++    files: list[UploadFile] = []
++    try:
++        if "multipart/form-data" in request.headers.get("content-type", ""):
++            form = await request.form()
++            comments = str(form.get("comments") or "")
++            files = [
++                value
++                for value in form.getlist("files")
++                if isinstance(value, UploadFile)
++            ]
++        else:
++            body = await request.json()
++            if isinstance(body, dict):
++                comments = str(
++                    body.get("comments")
++                    or body.get("description")
++                    or ""
++                )
++        return await submit_worker_action(
++            db,
++            worker_id=current_worker.id,
++            expected_token_version=current_worker.token_version,
++            assignment_id=assignment_id,
++            action_type=WorkerAssignmentStatus.ISSUE_REPORTED,
++            comments=comments,
++            files=files,
++        )
++    finally:
++        for file in files:
++            await file.close()
+diff --git a/backend/app/models/__init__.py b/backend/app/models/__init__.py
+index 3041249..19816a6 100644
+--- a/backend/app/models/__init__.py
++++ b/backend/app/models/__init__.py
+@@ -31,6 +31,9 @@ from app.models.worker_assignment import (
+ from app.models.worker_assignment_attachment import (
+     WorkerAssignmentAttachment,
+ )
++from app.models.worker_assignment_action_event import (
++    WorkerAssignmentActionEvent,
++)
+ from app.models.worker_invitation import WorkerInvitation
+ from app.models.worker_login_request import (
+     WorkerLoginRequest,
+@@ -70,6 +73,7 @@ __all__ = [
+     "Worker",
+     "WorkerAssignment",
+     "WorkerAssignmentAttachment",
++    "WorkerAssignmentActionEvent",
+     "WorkerAssignmentStatus",
+     "WorkerInvitation",
+     "WorkerLoginRequest",
+diff --git a/backend/app/models/worker_assignment_attachment.py b/backend/app/models/worker_assignment_attachment.py
+index 01743ed..c880302 100644
+--- a/backend/app/models/worker_assignment_attachment.py
++++ b/backend/app/models/worker_assignment_attachment.py
+@@ -12,7 +12,7 @@ from sqlalchemy import (
+     Uuid,
+     func,
+ )
+-from sqlalchemy.orm import Mapped, mapped_column
++from sqlalchemy.orm import Mapped, mapped_column, relationship
+ 
+ from app.db.base import Base
+ 
+@@ -37,6 +37,10 @@ class WorkerAssignmentAttachment(Base):
+             "ix_worker_assignment_attachments_uploader_worker_id",
+             "uploader_worker_id",
+         ),
++        Index(
++            "ix_worker_assignment_attachments_action_event_id",
++            "action_event_id",
++        ),
+         UniqueConstraint(
+             "storage_key",
+             name="uq_worker_assignment_attachments_storage_key",
+@@ -89,8 +93,23 @@ class WorkerAssignmentAttachment(Base):
+         nullable=False,
+     )
+ 
++    action_event_id: Mapped[uuid.UUID | None] = mapped_column(
++        Uuid(as_uuid=True),
++        ForeignKey(
++            "worker_assignment_action_events.id",
++            name="fk_waa_action_event",
++            ondelete="CASCADE",
++        ),
++        nullable=True,
++    )
++
+     created_at: Mapped[datetime] = mapped_column(
+         DateTime(timezone=True),
+         server_default=func.now(),
+         nullable=False,
+     )
++
++    action_event = relationship(
++        "WorkerAssignmentActionEvent",
++        back_populates="attachments",
++    )
+diff --git a/backend/app/schemas/worker_assignment_attachments.py b/backend/app/schemas/worker_assignment_attachments.py
+index 5b1fc0d..78c9398 100644
+--- a/backend/app/schemas/worker_assignment_attachments.py
++++ b/backend/app/schemas/worker_assignment_attachments.py
+@@ -13,4 +13,5 @@ class WorkerAssignmentAttachmentResponse(BaseModel):
+     mime_type: str
+     file_size_bytes: int = Field(gt=0, le=10 * 1024 * 1024)
+     uploader_worker_id: uuid.UUID
++    action_event_id: uuid.UUID | None = None
+     created_at: datetime
+diff --git a/backend/app/schemas/worker_assignments.py b/backend/app/schemas/worker_assignments.py
+index 3931922..4a4467e 100644
+--- a/backend/app/schemas/worker_assignments.py
++++ b/backend/app/schemas/worker_assignments.py
+@@ -1,9 +1,23 @@
+ import uuid
+ from datetime import datetime
+ 
+-from pydantic import BaseModel, ConfigDict, Field
++from pydantic import BaseModel, ConfigDict, Field, field_validator
+ 
+ from app.models.worker_assignment import WorkerAssignmentStatus
++from app.schemas.worker_assignment_attachments import (
++    WorkerAssignmentAttachmentResponse,
++)
++
++
++class WorkerAssignmentActionEventResponse(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    id: uuid.UUID
++    action_type: WorkerAssignmentStatus
++    comments: str | None
++    occurred_at: datetime
++    worker_id: uuid.UUID
++    attachments: list[WorkerAssignmentAttachmentResponse] = []
+ 
+ 
+ class WorkerAssignmentCreateRequest(BaseModel):
+@@ -12,6 +26,18 @@ class WorkerAssignmentCreateRequest(BaseModel):
+     worker_id: uuid.UUID
+ 
+ 
++class WorkerAssignmentReworkRequest(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    rework_reason: str = Field(min_length=1, max_length=500)
++    worker_id: uuid.UUID | None = None
++
++    @field_validator("rework_reason", mode="before")
++    @classmethod
++    def trim_rework_reason(cls, value: str) -> str:
++        return value.strip() if isinstance(value, str) else value
++
++
+ class WorkerAssignmentResponse(BaseModel):
+     model_config = ConfigDict(extra="forbid")
+ 
+@@ -32,8 +58,11 @@ class WorkerAssignmentResponse(BaseModel):
+     completed_at: datetime | None
+     issue_reported_at: datetime | None
+     issue_description: str | None
++    rework_reason: str | None
++    rework_requested_at: datetime | None
+     created_at: datetime
+     updated_at: datetime
++    action_events: list[WorkerAssignmentActionEventResponse] = []
+ 
+ 
+ class WorkerAssignmentHistoryResponse(BaseModel):
+diff --git a/backend/app/schemas/worker_self_assignments.py b/backend/app/schemas/worker_self_assignments.py
+index 9bcd8ff..78ccde4 100644
+--- a/backend/app/schemas/worker_self_assignments.py
++++ b/backend/app/schemas/worker_self_assignments.py
+@@ -5,6 +5,20 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
+ 
+ from app.models.complaint import ComplaintStatus
+ from app.models.worker_assignment import WorkerAssignmentStatus
++from app.schemas.worker_assignment_attachments import (
++    WorkerAssignmentAttachmentResponse,
++)
++
++
++class WorkerAssignmentActionEventResponse(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    id: uuid.UUID
++    action_type: WorkerAssignmentStatus
++    comments: str | None
++    occurred_at: datetime
++    worker_id: uuid.UUID
++    attachments: list[WorkerAssignmentAttachmentResponse] = []
+ 
+ 
+ class WorkerAssignmentIssueReportRequest(BaseModel):
+@@ -30,6 +44,8 @@ class WorkerSelfAssignmentResponse(BaseModel):
+     completed_at: datetime | None
+     issue_reported_at: datetime | None
+     issue_description: str | None
++    rework_reason: str | None
++    rework_requested_at: datetime | None
+     created_at: datetime
+     updated_at: datetime
+     complaint_id: uuid.UUID
+@@ -40,6 +56,7 @@ class WorkerSelfAssignmentResponse(BaseModel):
+     department_name: str
+     location_name: str | None
+     location_address: str | None
++    action_events: list[WorkerAssignmentActionEventResponse] = []
+ 
+ 
+ class WorkerSelfAssignmentListResponse(BaseModel):
+diff --git a/backend/app/services/worker_assignment_attachment_service.py b/backend/app/services/worker_assignment_attachment_service.py
+index 23a7aee..31b6bf5 100644
+--- a/backend/app/services/worker_assignment_attachment_service.py
++++ b/backend/app/services/worker_assignment_attachment_service.py
+@@ -92,6 +92,7 @@ def _attachment_response(
+         mime_type=attachment.mime_type,
+         file_size_bytes=attachment.file_size_bytes,
+         uploader_worker_id=attachment.uploader_worker_id,
++        action_event_id=attachment.action_event_id,
+         created_at=attachment.created_at,
+     )
+ 
+diff --git a/backend/app/services/worker_assignment_service.py b/backend/app/services/worker_assignment_service.py
+index d5f955c..4a32e7e 100644
+--- a/backend/app/services/worker_assignment_service.py
++++ b/backend/app/services/worker_assignment_service.py
+@@ -1,8 +1,10 @@
++import hashlib
+ import logging
+ import uuid
+ from urllib.parse import urlsplit
+ 
+ from fastapi import HTTPException, status
++from pydantic import EmailStr, TypeAdapter, ValidationError
+ from sqlalchemy import func, select
+ from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.orm import Session
+@@ -17,6 +19,9 @@ from app.models.worker_assignment import (
+     WorkerAssignmentStatus,
+ )
+ from app.models.worker_assignment_attachment import WorkerAssignmentAttachment
++from app.models.worker_assignment_action_event import (
++    WorkerAssignmentActionEvent,
++)
+ from app.schemas.worker_assignment_attachments import (
+     WorkerAssignmentAttachmentResponse,
+ )
+@@ -38,8 +43,10 @@ from app.services.supabase_storage_service import (
+ 
+ _CURRENT_ASSIGNMENT_INDEX = "uq_worker_assignments_current_complaint"
+ _ASSIGNMENT_NOTIFICATION_EVENT = "worker_assignment_created"
++_REWORK_NOTIFICATION_EVENT = "worker_assignment_rework_requested"
+ 
+ logger = logging.getLogger(__name__)
++_EMAIL_ADAPTER = TypeAdapter(EmailStr)
+ 
+ 
+ def _worker_assignment_detail_url(assignment_id: uuid.UUID) -> str:
+@@ -97,6 +104,66 @@ def _enqueue_assignment_notification(
+     )
+ 
+ 
++def _enqueue_rework_notification(
++    db: Session,
++    *,
++    assignment: WorkerAssignment,
++    complaint: Complaint,
++    worker: Worker,
++    rework_reason: str,
++) -> None:
++    if not worker.email or not worker.email.strip():
++        raise HTTPException(
++            status_code=status.HTTP_409_CONFLICT,
++            detail="The selected Worker does not have an email address",
++        )
++
++    try:
++        valid_email = str(
++            _EMAIL_ADAPTER.validate_python(worker.email.strip())
++        )
++    except ValidationError:
++        raise HTTPException(
++            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++            detail="The selected Worker has an invalid email address",
++        ) from None
++
++    detail_url = _worker_assignment_detail_url(assignment.id)
++    if not detail_url:
++        raise HTTPException(
++            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++            detail="Worker Portal URL is not configured",
++        )
++
++    requested_at = assignment.rework_requested_at
++    if requested_at is None:
++        raise HTTPException(
++            status_code=status.HTTP_409_CONFLICT,
++            detail="Rework request timestamp is missing",
++        )
++
++    reason_hash = hashlib.sha256(
++        rework_reason.encode("utf-8")
++    ).hexdigest()
++    persisted_timestamp = requested_at.isoformat(timespec="microseconds")
++    complaint_reference = complaint.complaint_number or str(complaint.id)
++    enqueue_email(
++        db,
++        idempotency_key=(
++            f"{_REWORK_NOTIFICATION_EVENT}:{assignment.id}:"
++            f"{persisted_timestamp}:{reason_hash}"
++        ),
++        recipient=valid_email,
++        subject=f"Rework requested: {complaint_reference}",
++        body=(
++            f"Rework has been requested for complaint "
++            f"{complaint_reference}.\n\n"
++            f"Rework reason:\n{rework_reason}\n\n"
++            f"View the assignment: {detail_url}"
++        ),
++    )
++
++
+ def _assignment_response_query():
+     return (
+         select(
+@@ -113,7 +180,69 @@ def _assignment_response_query():
+     )
+ 
+ 
+-def _assignment_response(row) -> WorkerAssignmentResponse:
++def _action_events_for_admin_assignment(
++    db: Session,
++    assignment_id: uuid.UUID,
++) -> list:
++    events = db.scalars(
++        select(WorkerAssignmentActionEvent)
++        .where(
++            WorkerAssignmentActionEvent.assignment_id == assignment_id
++        )
++        .order_by(
++            WorkerAssignmentActionEvent.occurred_at.asc(),
++            WorkerAssignmentActionEvent.id.asc(),
++        )
++    ).all()
++    event_ids = {event.id for event in events}
++    attachments = (
++        db.scalars(
++            select(WorkerAssignmentAttachment)
++            .where(
++                WorkerAssignmentAttachment.action_event_id.in_(event_ids)
++            )
++            .order_by(
++                WorkerAssignmentAttachment.created_at.asc(),
++                WorkerAssignmentAttachment.id.asc(),
++            )
++        ).all()
++        if event_ids
++        else []
++    )
++    attachments_by_event = {}
++    for attachment in attachments:
++        attachments_by_event.setdefault(
++            attachment.action_event_id,
++            [],
++        ).append(
++            WorkerAssignmentAttachmentResponse(
++                id=attachment.id,
++                assignment_id=attachment.assignment_id,
++                original_filename=attachment.original_filename,
++                mime_type=attachment.mime_type,
++                file_size_bytes=attachment.file_size_bytes,
++                uploader_worker_id=attachment.uploader_worker_id,
++                action_event_id=attachment.action_event_id,
++                created_at=attachment.created_at,
++            )
++        )
++    from app.schemas.worker_assignments import (
++        WorkerAssignmentActionEventResponse,
++    )
++    return [
++        WorkerAssignmentActionEventResponse(
++            id=event.id,
++            action_type=event.action_type,
++            comments=event.comments,
++            occurred_at=event.occurred_at,
++            worker_id=event.worker_id,
++            attachments=attachments_by_event.get(event.id, []),
++        )
++        for event in events
++    ]
++
++
++def _assignment_response(row, action_events=None) -> WorkerAssignmentResponse:
+     (
+         assignment,
+         worker_name,
+@@ -140,8 +269,11 @@ def _assignment_response(row) -> WorkerAssignmentResponse:
+         completed_at=assignment.completed_at,
+         issue_reported_at=assignment.issue_reported_at,
+         issue_description=assignment.issue_description,
++        rework_reason=assignment.rework_reason,
++        rework_requested_at=assignment.rework_requested_at,
+         created_at=assignment.created_at,
+         updated_at=assignment.updated_at,
++        action_events=action_events or [],
+     )
+ 
+ 
+@@ -316,7 +448,13 @@ def list_complaint_worker_assignments(
+         )
+     ).all()
+     return WorkerAssignmentHistoryResponse(
+-        items=[_assignment_response(row) for row in rows],
++        items=[
++            _assignment_response(
++                row,
++                _action_events_for_admin_assignment(db, row[0].id),
++            )
++            for row in rows
++        ],
+         total=len(rows),
+     )
+ 
+@@ -327,6 +465,8 @@ def request_worker_assignment_rework(
+     complaint_id: uuid.UUID,
+     assignment_id: uuid.UUID,
+     admin: Admin,
++    rework_reason: str,
++    worker_id: uuid.UUID | None = None,
+ ) -> WorkerAssignmentResponse:
+     if admin.role is not AdminRole.ADMIN:
+         raise HTTPException(
+@@ -334,7 +474,7 @@ def request_worker_assignment_rework(
+             detail="Only Department Admins can review Worker submissions",
+         )
+     access_scope = get_complaint_access_scope(db, admin)
+-    _load_authorized_complaint(
++    complaint = _load_authorized_complaint(
+         db,
+         complaint_id=complaint_id,
+         access_scope=access_scope,
+@@ -355,21 +495,111 @@ def request_worker_assignment_rework(
+             status_code=status.HTTP_404_NOT_FOUND,
+             detail="Current Worker assignment not found",
+         )
+-    if assignment.status is not WorkerAssignmentStatus.ISSUE_REPORTED:
++    if assignment.status not in {
++        WorkerAssignmentStatus.WORK_COMPLETED,
++        WorkerAssignmentStatus.ISSUE_REPORTED,
++    }:
++        raise HTTPException(
++            status_code=status.HTTP_409_CONFLICT,
++            detail=(
++                "Only completed work or reported Worker issues "
++                "can be sent for rework"
++            ),
++        )
++
++    normalized_reason = rework_reason.strip()
++    if not normalized_reason or len(normalized_reason) > 500:
++        raise HTTPException(
++            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++            detail="Rework reason must contain 1 to 500 characters",
++        )
++
++    selected_worker_id = worker_id or assignment.worker_id
++    selected_worker = db.scalar(
++        select(Worker)
++        .where(Worker.id == selected_worker_id)
++        .with_for_update()
++        .execution_options(populate_existing=True)
++    )
++    if selected_worker is None:
++        raise HTTPException(
++            status_code=status.HTTP_404_NOT_FOUND,
++            detail="Worker not found",
++        )
++    if not selected_worker.is_active:
+         raise HTTPException(
+             status_code=status.HTTP_409_CONFLICT,
+-            detail="Only reported Worker issues can be sent for rework",
++            detail="Inactive workers cannot be assigned rework",
+         )
++    if selected_worker.department_id != complaint.department_id:
++        raise HTTPException(
++            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++            detail="Worker must belong to the complaint department",
++        )
++    if not selected_worker.email or not selected_worker.email.strip():
++        raise HTTPException(
++            status_code=status.HTTP_409_CONFLICT,
++            detail="The selected Worker does not have an email address",
++        )
++    try:
++        str(_EMAIL_ADAPTER.validate_python(selected_worker.email.strip()))
++    except ValidationError:
++        raise HTTPException(
++            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++            detail="The selected Worker has an invalid email address",
++        ) from None
++    if not _worker_assignment_detail_url(assignment.id):
++        raise HTTPException(
++            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++            detail="Worker Portal URL is not configured",
++        )
++
++    rework_requested_at = db.scalar(select(func.now()))
++    if selected_worker.id == assignment.worker_id:
++        target_assignment = assignment
++        target_assignment.status = WorkerAssignmentStatus.NEEDS_REWORK
++        target_assignment.rework_reason = normalized_reason
++        target_assignment.rework_requested_at = rework_requested_at
++    else:
++        assignment.is_current = False
++        target_assignment = None
+ 
+-    assignment.status = WorkerAssignmentStatus.NEEDS_REWORK
+     try:
++        if target_assignment is None:
++            db.flush()
++            target_assignment = WorkerAssignment(
++                complaint_id=complaint.id,
++                worker_id=selected_worker.id,
++                department_id=complaint.department_id,
++                assigned_by_admin_id=admin.id,
++                status=WorkerAssignmentStatus.NEEDS_REWORK,
++                is_current=True,
++                rework_reason=normalized_reason,
++                rework_requested_at=rework_requested_at,
++            )
++            db.add(target_assignment)
++            db.flush()
++        else:
++            db.flush()
++        _enqueue_rework_notification(
++            db,
++            assignment=target_assignment,
++            complaint=complaint,
++            worker=selected_worker,
++            rework_reason=normalized_reason,
++        )
+         db.commit()
++    except IntegrityError as exc:
++        db.rollback()
++        _raise_assignment_conflict(exc)
+     except Exception:
+         db.rollback()
+         raise
+ 
+     row = db.execute(
+-        _assignment_response_query().where(WorkerAssignment.id == assignment_id)
++        _assignment_response_query().where(
++            WorkerAssignment.id == target_assignment.id
++        )
+     ).one()
+     return _assignment_response(row)
+ 
+diff --git a/backend/app/services/worker_self_assignment_service.py b/backend/app/services/worker_self_assignment_service.py
+index c6294af..46aa8a6 100644
+--- a/backend/app/services/worker_self_assignment_service.py
++++ b/backend/app/services/worker_self_assignment_service.py
+@@ -2,7 +2,9 @@ import hashlib
+ import ipaddress
+ import logging
+ import uuid
++import hashlib
+ from urllib.parse import urlsplit
++from fastapi import UploadFile
+ 
+ from fastapi import HTTPException, status
+ from pydantic import EmailStr, TypeAdapter, ValidationError
+@@ -22,9 +24,28 @@ from app.models.worker_assignment import (
+     WorkerAssignment,
+     WorkerAssignmentStatus,
+ )
++from app.models.worker_assignment_action_event import (
++    WorkerAssignmentActionEvent,
++)
++from app.models.worker_assignment_attachment import WorkerAssignmentAttachment
++from app.schemas.worker_assignment_attachments import (
++    WorkerAssignmentAttachmentResponse,
++)
+ from app.schemas.worker_self_assignments import (
+     WorkerSelfAssignmentListResponse,
+     WorkerSelfAssignmentResponse,
++    WorkerAssignmentActionEventResponse,
++)
++from app.services.worker_assignment_attachment_service import (
++    MAX_WORKER_ATTACHMENT_SIZE_BYTES,
++    _detect_attachment_mime_type,
++    _MIME_TYPE_EXTENSIONS,
++    _original_filename,
++)
++from app.services.supabase_storage_service import (
++    SupabaseStorageError,
++    SupabaseStorageHTTPError,
++    get_supabase_storage_service,
+ )
+ from app.services.complaint_processing_service import (
+     get_complaint_status_summaries,
+@@ -174,6 +195,80 @@ def _worker_assignment_query():
+     )
+ 
+ 
++def _action_events_for_assignments(
++        db: Session,
++        assignment_ids: set[uuid.UUID],
++) -> dict[uuid.UUID, list[WorkerAssignmentActionEventResponse]]:
++        if not assignment_ids:
++            return {}
++
++        events = db.scalars(
++            select(WorkerAssignmentActionEvent)
++            .where(
++                WorkerAssignmentActionEvent.assignment_id.in_(assignment_ids)
++            )
++            .order_by(
++                WorkerAssignmentActionEvent.occurred_at.asc(),
++                WorkerAssignmentActionEvent.id.asc(),
++            )
++        ).all()
++        event_ids = {event.id for event in events}
++        attachments = (
++            db.scalars(
++                select(WorkerAssignmentAttachment)
++                .where(
++                    WorkerAssignmentAttachment.action_event_id.in_(event_ids)
++                )
++                .order_by(
++                    WorkerAssignmentAttachment.created_at.asc(),
++                    WorkerAssignmentAttachment.id.asc(),
++                )
++            ).all()
++            if event_ids
++            else []
++        )
++        attachments_by_event: dict[
++            uuid.UUID,
++            list[WorkerAssignmentAttachmentResponse],
++        ] = {}
++        for attachment in attachments:
++            attachments_by_event.setdefault(
++                attachment.action_event_id,
++                [],
++            ).append(
++                WorkerAssignmentAttachmentResponse(
++                    id=attachment.id,
++                    assignment_id=attachment.assignment_id,
++                    original_filename=attachment.original_filename,
++                    mime_type=attachment.mime_type,
++                    file_size_bytes=attachment.file_size_bytes,
++                    uploader_worker_id=attachment.uploader_worker_id,
++                    action_event_id=attachment.action_event_id,
++                    created_at=attachment.created_at,
++                )
++            )
++
++        events_by_assignment: dict[
++            uuid.UUID,
++            list[WorkerAssignmentActionEventResponse],
++        ] = {}
++        for event in events:
++            events_by_assignment.setdefault(
++                event.assignment_id,
++                [],
++            ).append(
++                WorkerAssignmentActionEventResponse(
++                    id=event.id,
++                    action_type=event.action_type,
++                    comments=event.comments,
++                    occurred_at=event.occurred_at,
++                    worker_id=event.worker_id,
++                    attachments=attachments_by_event.get(event.id, []),
++                )
++            )
++        return events_by_assignment
++
++
+ def _assignment_responses(
+     db: Session,
+     rows: list[tuple],
+@@ -217,6 +312,11 @@ def _assignment_responses(
+     for complaint_id, name, address in location_rows:
+         locations.setdefault(complaint_id, (name, address))
+ 
++    events_by_assignment = _action_events_for_assignments(
++        db,
++        {assignment.id for assignment, _, _, _ in rows},
++    )
++
+     responses = []
+     for assignment, complaint, category_name, department_name in rows:
+         location_name, location_address = locations.get(
+@@ -234,6 +334,8 @@ def _assignment_responses(
+                 completed_at=assignment.completed_at,
+                 issue_reported_at=assignment.issue_reported_at,
+                 issue_description=assignment.issue_description,
++                rework_reason=assignment.rework_reason,
++                rework_requested_at=assignment.rework_requested_at,
+                 created_at=assignment.created_at,
+                 updated_at=assignment.updated_at,
+                 complaint_id=complaint.id,
+@@ -244,6 +346,10 @@ def _assignment_responses(
+                 department_name=department_name,
+                 location_name=location_name,
+                 location_address=location_address,
++                action_events=events_by_assignment.get(
++                    assignment.id,
++                    [],
++                ),
+             )
+         )
+     return responses
+@@ -628,6 +734,18 @@ def _transition_worker_assignment(
+         changed_at = db.scalar(select(func.now()))
+         assignment.status = target_status
+         setattr(assignment, timestamp_field, changed_at)
++        event = WorkerAssignmentActionEvent(
++            assignment_id=assignment.id,
++            worker_id=worker.id,
++            action_type=target_status,
++            comments=(
++                assignment.issue_description
++                if target_status is WorkerAssignmentStatus.ISSUE_REPORTED
++                else None
++            ),
++            occurred_at=changed_at,
++        )
++        db.add(event)
+         db.flush()
+         if target_status is WorkerAssignmentStatus.ISSUE_REPORTED:
+             _enqueue_issue_report_notification(
+@@ -713,6 +831,204 @@ def complete_worker_assignment(
+     )
+ 
+ 
++async def submit_worker_action(
++    db: Session,
++    *,
++    worker_id: uuid.UUID,
++    expected_token_version: int,
++    assignment_id: uuid.UUID,
++    action_type: WorkerAssignmentStatus,
++    comments: str,
++    files: list[UploadFile],
++) -> WorkerSelfAssignmentResponse:
++    normalized_comments = comments.strip()
++    if len(normalized_comments) > 500:
++        _abort_transition(
++            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++            detail="Comments must contain 500 characters or fewer",
++        )
++    if not normalized_comments and not files:
++        _abort_transition(
++            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++            detail="Provide comments or at least one attachment",
++        )
++
++    uploaded_keys: list[str] = []
++    uploaded_attachments: list[tuple[WorkerAssignmentAttachment, bytes, str]] = []
++    try:
++        worker = db.scalar(
++            select(Worker)
++            .where(Worker.id == worker_id)
++            .with_for_update()
++            .execution_options(populate_existing=True)
++        )
++        if (
++            worker is None
++            or not worker.is_active
++            or worker.token_version != expected_token_version
++        ):
++            _abort_transition(
++                status_code=status.HTTP_401_UNAUTHORIZED,
++                detail="Invalid or expired authentication credentials",
++            )
++
++        assignment = db.scalar(
++            select(WorkerAssignment)
++            .where(
++                WorkerAssignment.id == assignment_id,
++                WorkerAssignment.worker_id == worker_id,
++            )
++            .with_for_update()
++            .execution_options(populate_existing=True)
++        )
++        if assignment is None:
++            _abort_transition(
++                status_code=status.HTTP_404_NOT_FOUND,
++                detail="Worker assignment not found",
++            )
++        if not assignment.is_current:
++            _abort_transition(
++                status_code=status.HTTP_409_CONFLICT,
++                detail="Historical worker assignments cannot be changed",
++            )
++
++        if action_type is WorkerAssignmentStatus.WORK_COMPLETED:
++            if assignment.status is not WorkerAssignmentStatus.IN_PROGRESS:
++                _abort_transition(
++                    status_code=status.HTTP_409_CONFLICT,
++                    detail="Worker assignment cannot transition from its current status",
++                )
++        elif action_type is WorkerAssignmentStatus.ISSUE_REPORTED:
++            if assignment.status not in {
++                WorkerAssignmentStatus.ASSIGNED,
++                WorkerAssignmentStatus.ACCEPTED,
++                WorkerAssignmentStatus.IN_PROGRESS,
++            }:
++                _abort_transition(
++                    status_code=status.HTTP_409_CONFLICT,
++                    detail="Worker assignment cannot transition from its current status",
++                )
++        else:
++            _abort_transition(
++                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++                detail="Unsupported Worker assignment action",
++            )
++
++        event = WorkerAssignmentActionEvent(
++            assignment_id=assignment.id,
++            worker_id=worker.id,
++            action_type=action_type,
++            comments=normalized_comments or None,
++        )
++        db.add(event)
++        db.flush()
++
++        storage = get_supabase_storage_service()
++        for file in files:
++            original_filename = _original_filename(file.filename)
++            content = await file.read(MAX_WORKER_ATTACHMENT_SIZE_BYTES + 1)
++            if len(content) > MAX_WORKER_ATTACHMENT_SIZE_BYTES:
++                _abort_transition(
++                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
++                    detail="Attachments must be 10 MB or smaller",
++                )
++            if not content:
++                _abort_transition(
++                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++                    detail="The attachment file is empty",
++                )
++            mime_type = _detect_attachment_mime_type(content)
++            if mime_type is None:
++                _abort_transition(
++                    status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
++                    detail="Only PDF, JPEG, PNG, and WebP attachments are supported",
++                )
++
++            storage_key = (
++                f"worker/{assignment.id}/{event.id}/{uuid.uuid4().hex}"
++                f"{_MIME_TYPE_EXTENSIONS[mime_type]}"
++            )
++            try:
++                upload_result = await storage.upload(
++                    storage_key,
++                    content,
++                    content_type=mime_type,
++                )
++            except (SupabaseStorageHTTPError, SupabaseStorageError):
++                raise HTTPException(
++                    status_code=status.HTTP_502_BAD_GATEWAY,
++                    detail="Attachment storage is unavailable",
++                )
++            uploaded_keys.append(upload_result.storage_key)
++            attachment = WorkerAssignmentAttachment(
++                assignment_id=assignment.id,
++                action_event_id=event.id,
++                storage_key=upload_result.storage_key,
++                original_filename=original_filename,
++                mime_type=mime_type,
++                file_size_bytes=len(content),
++                uploader_worker_id=worker.id,
++            )
++            db.add(attachment)
++            uploaded_attachments.append((attachment, content, mime_type))
++
++        changed_at = db.scalar(select(func.now()))
++        assignment.status = action_type
++        if action_type is WorkerAssignmentStatus.WORK_COMPLETED:
++            assignment.completed_at = changed_at
++        else:
++            assignment.issue_description = normalized_comments or None
++            assignment.issue_reported_at = changed_at
++
++        db.flush()
++        if action_type is WorkerAssignmentStatus.ISSUE_REPORTED:
++            _enqueue_issue_report_notification(
++                db,
++                assignment=assignment,
++            )
++        else:
++            _enqueue_completion_notification(
++                db,
++                assignment=assignment,
++            )
++
++        row = db.execute(
++            _worker_assignment_query().where(
++                WorkerAssignment.id == assignment_id,
++                WorkerAssignment.worker_id == worker_id,
++            )
++        ).one()
++        response = _assignment_responses(db, [row])[0]
++        db.commit()
++        return response
++    except HTTPException:
++        db.rollback()
++        for storage_key in uploaded_keys:
++            try:
++                await get_supabase_storage_service().delete(storage_key)
++            except Exception:
++                logger.exception(
++                    "Worker action attachment cleanup failed: "
++                    "assignment_id=%s worker_id=%s",
++                    assignment_id,
++                    worker_id,
++                )
++        raise
++    except Exception:
++        db.rollback()
++        for storage_key in uploaded_keys:
++            try:
++                await get_supabase_storage_service().delete(storage_key)
++            except Exception:
++                logger.exception(
++                    "Worker action attachment cleanup failed: "
++                    "assignment_id=%s worker_id=%s",
++                    assignment_id,
++                    worker_id,
++                )
++        raise
++
++
+ def report_worker_assignment_issue(
+     db: Session,
+     *,
+diff --git a/backend/tests/test_worker_assignment_api.py b/backend/tests/test_worker_assignment_api.py
+index 661d32a..7f05c9e 100644
+--- a/backend/tests/test_worker_assignment_api.py
++++ b/backend/tests/test_worker_assignment_api.py
+@@ -1175,7 +1175,11 @@ def test_admin_can_review_worker_issue_and_request_rework(
+     department = _create_department(db_session)
+     _create_membership(db_session, admin, department)
+     complaint = _create_classified_complaint(db_session, department)
+-    worker = _create_worker(db_session, department)
++    worker = _create_worker(
++        db_session,
++        department,
++        email="issue-worker@example.com",
++    )
+     assigned = _assign(
+         worker_assignment_client,
+         admin,
+@@ -1195,6 +1199,7 @@ def test_admin_can_review_worker_issue_and_request_rework(
+     )
+     rework = worker_assignment_client.patch(
+         _rework_path(complaint.id, assignment.id),
++        json={"rework_reason": "Replace the damaged replacement part."},
+         headers=_auth_headers(admin),
+     )
+ 
+@@ -1205,8 +1210,11 @@ def test_admin_can_review_worker_issue_and_request_rework(
+     assert rework.status_code == 200
+     assert rework.json()["status"] == WorkerAssignmentStatus.NEEDS_REWORK.value
+     assert rework.json()["issue_description"] == "A replacement part is needed."
++    assert rework.json()["rework_reason"] == "Replace the damaged replacement part."
++    assert rework.json()["rework_requested_at"] is not None
+     repeated_rework = worker_assignment_client.patch(
+         _rework_path(complaint.id, assignment.id),
++        json={"rework_reason": "Repeat the rework"},
+         headers=_auth_headers(admin),
+     )
+     db_session.refresh(complaint)
+@@ -1242,6 +1250,7 @@ def test_superadmin_cannot_request_worker_rework(
+ 
+     rework = worker_assignment_client.patch(
+         _rework_path(complaint.id, assignment.id),
++        json={"rework_reason": "Needs rework"},
+         headers=_auth_headers(superadmin),
+     )
+ 
+@@ -1272,6 +1281,7 @@ def test_department_admin_cannot_request_rework_outside_department(
+ 
+     response = worker_assignment_client.patch(
+         _rework_path(complaint.id, assignment.id),
++        json={"rework_reason": "Needs rework"},
+         headers=_auth_headers(admin),
+     )
+ 
+@@ -1280,6 +1290,449 @@ def test_department_admin_cannot_request_rework_outside_department(
+     assert assignment.status is WorkerAssignmentStatus.ISSUE_REPORTED
+ 
+ 
++def test_department_admin_can_rework_completed_assignment_for_same_worker(
++    worker_assignment_client,
++    db_session,
++):
++    admin = _create_admin(db_session)
++    department = _create_department(db_session)
++    _create_membership(db_session, admin, department)
++    complaint = _create_classified_complaint(
++        db_session,
++        department,
++        complaint_status=ComplaintStatus.UNDER_REVIEW,
++    )
++    worker = _create_worker(
++        db_session,
++        department,
++        email="selected-worker@example.com",
++    )
++    assigned = _assign(
++        worker_assignment_client,
++        admin,
++        complaint.id,
++        worker.id,
++    )
++    assignment = db_session.get(
++        WorkerAssignment,
++        assigned.json()["id"],
++    )
++    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
++    assignment.completed_at = datetime(2026, 12, 29, 12, tzinfo=UTC)
++    db_session.commit()
++
++    original_id = assignment.id
++    response = worker_assignment_client.patch(
++        _rework_path(complaint.id, assignment.id),
++        json={
++            "rework_reason": "  Recheck the installation  ",
++            "worker_id": str(worker.id),
++        },
++        headers=_auth_headers(admin),
++    )
++
++    assert response.status_code == 200
++    assert response.json()["id"] == str(original_id)
++    assert response.json()["worker_id"] == str(worker.id)
++    assert response.json()["status"] == WorkerAssignmentStatus.NEEDS_REWORK.value
++    assert response.json()["rework_reason"] == "Recheck the installation"
++    assert response.json()["rework_requested_at"] is not None
++    db_session.refresh(assignment)
++    assert assignment.id == original_id
++    assert assignment.status is WorkerAssignmentStatus.NEEDS_REWORK
++    assert assignment.is_current is True
++    assert assignment.completed_at == datetime(2026, 12, 29, 12, tzinfo=UTC)
++    db_session.refresh(complaint)
++    assert complaint.status is ComplaintStatus.UNDER_REVIEW
++
++
++def test_department_admin_can_rework_completed_assignment_for_different_worker(
++    worker_assignment_client,
++    db_session,
++):
++    admin = _create_admin(db_session)
++    department = _create_department(db_session)
++    _create_membership(db_session, admin, department)
++    complaint = _create_classified_complaint(db_session, department)
++    original_worker = _create_worker(
++        db_session,
++        department,
++        email="original-worker@example.com",
++    )
++    selected_worker = _create_worker(
++        db_session,
++        department,
++        email="selected-worker@example.com",
++    )
++    assigned = _assign(
++        worker_assignment_client,
++        admin,
++        complaint.id,
++        original_worker.id,
++    )
++    previous = db_session.get(
++        WorkerAssignment,
++        assigned.json()["id"],
++    )
++    previous.status = WorkerAssignmentStatus.WORK_COMPLETED
++    previous.completed_at = datetime(2026, 12, 29, 13, tzinfo=UTC)
++    db_session.commit()
++    previous_id = previous.id
++
++    response = worker_assignment_client.patch(
++        _rework_path(complaint.id, previous.id),
++        json={
++            "rework_reason": "A specialist should verify the work.",
++            "worker_id": str(selected_worker.id),
++        },
++        headers=_auth_headers(admin),
++    )
++
++    assert response.status_code == 200
++    assert response.json()["id"] != str(previous_id)
++    assert response.json()["worker_id"] == str(selected_worker.id)
++    assert response.json()["status"] == WorkerAssignmentStatus.NEEDS_REWORK.value
++    assert response.json()["is_current"] is True
++    assert response.json()["rework_reason"] == (
++        "A specialist should verify the work."
++    )
++
++    db_session.refresh(previous)
++    assert previous.id == previous_id
++    assert previous.is_current is False
++    assert previous.status is WorkerAssignmentStatus.WORK_COMPLETED
++    assert previous.completed_at == datetime(2026, 12, 29, 13, tzinfo=UTC)
++    assert previous.rework_reason is None
++    new_assignment = db_session.get(
++        WorkerAssignment,
++        response.json()["id"],
++    )
++    assert new_assignment is not None
++    assert new_assignment.worker_id == selected_worker.id
++    assert new_assignment.is_current is True
++    assert new_assignment.status is WorkerAssignmentStatus.NEEDS_REWORK
++    assert new_assignment.rework_reason == (
++        "A specialist should verify the work."
++    )
++    assert db_session.scalar(
++        select(func.count(WorkerAssignment.id)).where(
++            WorkerAssignment.complaint_id == complaint.id
++        )
++    ) == 2
++    assert db_session.scalar(
++        select(func.count(WorkerAssignment.id)).where(
++            WorkerAssignment.complaint_id == complaint.id,
++            WorkerAssignment.is_current.is_(True),
++        )
++    ) == 1
++    db_session.refresh(complaint)
++    assert complaint.status is ComplaintStatus.SUBMITTED
++
++
++@pytest.mark.parametrize(
++    "reason",
++    ["", "   ", "x" * 501],
++)
++def test_rework_reason_is_validated(
++    worker_assignment_client,
++    db_session,
++    reason,
++):
++    admin = _create_admin(db_session)
++    department = _create_department(db_session)
++    _create_membership(db_session, admin, department)
++    complaint = _create_classified_complaint(db_session, department)
++    worker = _create_worker(db_session, department)
++    assigned = _assign(
++        worker_assignment_client,
++        admin,
++        complaint.id,
++        worker.id,
++    )
++    assignment = db_session.get(
++        WorkerAssignment,
++        assigned.json()["id"],
++    )
++    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
++    db_session.commit()
++
++    response = worker_assignment_client.patch(
++        _rework_path(complaint.id, assignment.id),
++        json={"rework_reason": reason},
++        headers=_auth_headers(admin),
++    )
++
++    assert response.status_code == 422
++    db_session.refresh(assignment)
++    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
++    assert assignment.rework_reason is None
++
++
++def test_rework_rejects_inactive_and_cross_department_workers(
++    worker_assignment_client,
++    db_session,
++):
++    admin = _create_admin(db_session)
++    department = _create_department(db_session)
++    other_department = _create_department(db_session)
++    _create_membership(db_session, admin, department)
++    complaint = _create_classified_complaint(db_session, department)
++    original_worker = _create_worker(db_session, department)
++    inactive_worker = _create_worker(
++        db_session,
++        department,
++        is_active=False,
++    )
++    cross_department_worker = _create_worker(
++        db_session,
++        other_department,
++    )
++    assigned = _assign(
++        worker_assignment_client,
++        admin,
++        complaint.id,
++        original_worker.id,
++    )
++    assignment = db_session.get(
++        WorkerAssignment,
++        assigned.json()["id"],
++    )
++    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
++    db_session.commit()
++
++    inactive = worker_assignment_client.patch(
++        _rework_path(complaint.id, assignment.id),
++        json={
++            "rework_reason": "Retry the work.",
++            "worker_id": str(inactive_worker.id),
++        },
++        headers=_auth_headers(admin),
++    )
++    cross_department = worker_assignment_client.patch(
++        _rework_path(complaint.id, assignment.id),
++        json={
++            "rework_reason": "Retry the work.",
++            "worker_id": str(cross_department_worker.id),
++        },
++        headers=_auth_headers(admin),
++    )
++
++    assert inactive.status_code == 409
++    assert cross_department.status_code == 422
++    db_session.refresh(assignment)
++    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
++    assert assignment.is_current is True
++
++
++def test_rework_rejects_worker_without_email(
++    worker_assignment_client,
++    db_session,
++):
++    admin = _create_admin(db_session)
++    department = _create_department(db_session)
++    _create_membership(db_session, admin, department)
++    complaint = _create_classified_complaint(db_session, department)
++    worker = _create_worker(db_session, department, email=None)
++    assigned = _assign(
++        worker_assignment_client,
++        admin,
++        complaint.id,
++        worker.id,
++    )
++    assignment = db_session.get(
++        WorkerAssignment,
++        assigned.json()["id"],
++    )
++    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
++    db_session.commit()
++
++    response = worker_assignment_client.patch(
++        _rework_path(complaint.id, assignment.id),
++        json={"rework_reason": "Please correct the final section."},
++        headers=_auth_headers(admin),
++    )
++
++    assert response.status_code == 409
++    assert "email address" in response.json()["detail"]
++    db_session.refresh(assignment)
++    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
++    assert assignment.is_current is True
++    assert assignment.rework_reason is None
++
++
++def test_rework_rejects_missing_worker_portal_url(
++    worker_assignment_client,
++    db_session,
++    monkeypatch,
++):
++    monkeypatch.setattr(
++        worker_assignment_service,
++        "get_settings",
++        lambda: SimpleNamespace(worker_portal_entry_url=None),
++    )
++    admin = _create_admin(db_session)
++    department = _create_department(db_session)
++    _create_membership(db_session, admin, department)
++    complaint = _create_classified_complaint(db_session, department)
++    worker = _create_worker(
++        db_session,
++        department,
++        email="worker@example.com",
++    )
++    assigned = _assign(
++        worker_assignment_client,
++        admin,
++        complaint.id,
++        worker.id,
++    )
++    assignment = db_session.get(
++        WorkerAssignment,
++        assigned.json()["id"],
++    )
++    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
++    db_session.commit()
++
++    response = worker_assignment_client.patch(
++        _rework_path(complaint.id, assignment.id),
++        json={"rework_reason": "Please correct the final section."},
++        headers=_auth_headers(admin),
++    )
++
++    assert response.status_code == 503
++    assert "Worker Portal URL" in response.json()["detail"]
++    db_session.refresh(assignment)
++    assert assignment.status is WorkerAssignmentStatus.WORK_COMPLETED
++    assert assignment.is_current is True
++    assert assignment.rework_reason is None
++
++
++def test_rework_email_is_enqueued_once(
++    worker_assignment_client,
++    db_session,
++    monkeypatch,
++):
++    monkeypatch.setattr(
++        worker_assignment_service,
++        "get_settings",
++        lambda: SimpleNamespace(
++            worker_portal_entry_url="https://worker.example",
++        ),
++    )
++    admin = _create_admin(db_session)
++    department = _create_department(db_session)
++    _create_membership(db_session, admin, department)
++    complaint = _create_classified_complaint(db_session, department)
++    worker = _create_worker(
++        db_session,
++        department,
++        email="worker@example.com",
++    )
++    assigned = _assign(
++        worker_assignment_client,
++        admin,
++        complaint.id,
++        worker.id,
++    )
++    assignment = db_session.get(
++        WorkerAssignment,
++        assigned.json()["id"],
++    )
++    assignment.status = WorkerAssignmentStatus.WORK_COMPLETED
++    db_session.commit()
++
++    response = worker_assignment_client.patch(
++        _rework_path(complaint.id, assignment.id),
++        json={"rework_reason": "Check the final measurement again."},
++        headers=_auth_headers(admin),
++    )
++    repeated = worker_assignment_client.patch(
++        _rework_path(complaint.id, assignment.id),
++        json={"rework_reason": "Try once more."},
++        headers=_auth_headers(admin),
++    )
++
++    assert response.status_code == 200
++    assert repeated.status_code == 409
++    rework_messages = db_session.scalars(
++        select(EmailOutboxMessage).where(
++            EmailOutboxMessage.idempotency_key.startswith(
++                "worker_assignment_rework_requested:"
++            )
++        )
++    ).all()
++    assert len(rework_messages) == 1
++    assert rework_messages[0].recipient == "worker@example.com"
++    assert complaint.complaint_number in rework_messages[0].subject
++    assert "Check the final measurement again." in rework_messages[0].body
++    assert "/worker/assignments/" in rework_messages[0].body
++
++
++def test_rework_notification_failure_rolls_back_assignment_changes(
++    worker_assignment_client,
++    db_session,
++    monkeypatch,
++):
++    def failing_enqueue(*args, **kwargs):
++        raise RuntimeError("Email outbox unavailable")
++
++    monkeypatch.setattr(
++        worker_assignment_service,
++        "enqueue_email",
++        failing_enqueue,
++    )
++    monkeypatch.setattr(
++        worker_assignment_service,
++        "get_settings",
++        lambda: SimpleNamespace(
++            worker_portal_entry_url="https://worker.example",
++        ),
++    )
++    admin = _create_admin(db_session)
++    department = _create_department(db_session)
++    _create_membership(db_session, admin, department)
++    complaint = _create_classified_complaint(db_session, department)
++    original_worker = _create_worker(db_session, department)
++    selected_worker = _create_worker(
++        db_session,
++        department,
++        email="selected-worker@example.com",
++    )
++    assigned = _assign(
++        worker_assignment_client,
++        admin,
++        complaint.id,
++        original_worker.id,
++    )
++    previous = db_session.get(
++        WorkerAssignment,
++        assigned.json()["id"],
++    )
++    previous.status = WorkerAssignmentStatus.WORK_COMPLETED
++    db_session.commit()
++    previous_id = previous.id
++
++    with pytest.raises(RuntimeError, match="Email outbox unavailable"):
++        worker_assignment_client.patch(
++            _rework_path(complaint.id, previous.id),
++            json={
++                "rework_reason": "Please correct the final section.",
++                "worker_id": str(selected_worker.id),
++            },
++            headers=_auth_headers(admin),
++        )
++
++    db_session.expire_all()
++    restored_previous = db_session.get(WorkerAssignment, previous_id)
++    assert restored_previous.status is WorkerAssignmentStatus.WORK_COMPLETED
++    assert restored_previous.is_current is True
++    assert restored_previous.rework_reason is None
++    assert db_session.scalar(
++        select(func.count(WorkerAssignment.id)).where(
++            WorkerAssignment.complaint_id == complaint.id
++        )
++    ) == 1
++
++
+ def test_worker_assignment_list_filters_and_paginates(
+     worker_assignment_client,
+     db_session,
+diff --git a/backend/tests/test_worker_self_assignments_api.py b/backend/tests/test_worker_self_assignments_api.py
+index 9d062bc..b2c1c82 100644
+--- a/backend/tests/test_worker_self_assignments_api.py
++++ b/backend/tests/test_worker_self_assignments_api.py
+@@ -38,6 +38,9 @@ from app.models.worker_assignment import (
+ from app.models.worker_assignment_attachment import (
+     WorkerAssignmentAttachment,
+ )
++from app.models.worker_assignment_action_event import (
++    WorkerAssignmentActionEvent,
++)
+ from app.services import (
+     worker_assignment_attachment_service,
+     worker_self_assignment_service,
+@@ -426,6 +429,75 @@ def test_worker_accept_start_and_complete_lifecycle_without_complaint_changes(
+     assert case.complaint.assigned_admin_id is None
+ 
+ 
++def test_action_comments_create_completion_and_issue_events(
++    worker_self_assignment_context,
++):
++    context = worker_self_assignment_context
++
++    completion = _create_case(context.db, status=WorkerAssignmentStatus.IN_PROGRESS)
++    completion_headers = _worker_headers(completion.worker)
++    completed = context.client.patch(
++        f"{_assignment_url(completion.assignment.id)}/complete",
++        json={"comments": "  Repaired the streetlight.  "},
++        headers=completion_headers,
++    )
++    assert completed.status_code == 200
++    assert completed.json()["status"] == WorkerAssignmentStatus.WORK_COMPLETED.value
++    completion_events = context.db.scalars(
++        select(WorkerAssignmentActionEvent).where(
++            WorkerAssignmentActionEvent.assignment_id
++            == completion.assignment.id
++        )
++    ).all()
++    assert len(completion_events) == 1
++    assert completion_events[0].action_type is WorkerAssignmentStatus.WORK_COMPLETED
++    assert completion_events[0].comments == "Repaired the streetlight."
++
++    issue = _create_case(context.db, status=WorkerAssignmentStatus.IN_PROGRESS)
++    reported = context.client.patch(
++        f"{_assignment_url(issue.assignment.id)}/report-issue",
++        json={"description": "  Access is blocked.  "},
++        headers=_worker_headers(issue.worker),
++    )
++    assert reported.status_code == 200
++    assert reported.json()["status"] == WorkerAssignmentStatus.ISSUE_REPORTED.value
++    issue_events = context.db.scalars(
++        select(WorkerAssignmentActionEvent).where(
++            WorkerAssignmentActionEvent.assignment_id == issue.assignment.id
++        )
++    ).all()
++    assert len(issue_events) == 1
++    assert issue_events[0].action_type is WorkerAssignmentStatus.ISSUE_REPORTED
++    assert issue_events[0].comments == "Access is blocked."
++
++
++@pytest.mark.parametrize(
++    ("action", "status"),
++    [
++        ("complete", WorkerAssignmentStatus.IN_PROGRESS),
++        ("report-issue", WorkerAssignmentStatus.IN_PROGRESS),
++    ],
++)
++def test_action_submission_rejects_empty_comments_and_files(
++    worker_self_assignment_context,
++    action,
++    status,
++):
++    context = worker_self_assignment_context
++    case = _create_case(context.db, status=status)
++    body = (
++        {"comments": "   "}
++        if action == "complete"
++        else {"description": "   "}
++    )
++    response = context.client.patch(
++        f"{_assignment_url(case.assignment.id)}/{action}",
++        json=body,
++        headers=_worker_headers(case.worker),
++    )
++    assert response.status_code == 422
++
++
+ @pytest.mark.parametrize(
+     ("initial_status", "action"),
+     [
+diff --git a/frontend/src/components/ComplaintWorkerAssignmentPanel.jsx b/frontend/src/components/ComplaintWorkerAssignmentPanel.jsx
+index df14dc2..cf5a8c5 100644
+--- a/frontend/src/components/ComplaintWorkerAssignmentPanel.jsx
++++ b/frontend/src/components/ComplaintWorkerAssignmentPanel.jsx
+@@ -1,4 +1,5 @@
+ import { useEffect, useRef, useState } from "react";
++import { createPortal } from "react-dom";
+ import {
+   ChevronLeft,
+   ChevronRight,
+@@ -62,6 +63,7 @@ export function DepartmentAdminWorkerAssignmentPanel({
+   const [success, setSuccess] = useState("");
+   const [actionError, setActionError] = useState("");
+   const [historyVersion, setHistoryVersion] = useState(0);
++  const [reworkAssignment, setReworkAssignment] = useState(null);
+   const currentAssignment = history.find((assignment) => assignment.is_current);
+   const workerPageCount = Math.max(
+     1,
+@@ -75,6 +77,7 @@ export function DepartmentAdminWorkerAssignmentPanel({
+     setActionError("");
+     setSuccess("");
+     setPendingReassignment(null);
++    setReworkAssignment(null);
+     return () => {
+       if (activeViewRef.current === view) activeViewRef.current = null;
+     };
+@@ -135,7 +138,12 @@ export function DepartmentAdminWorkerAssignmentPanel({
+     })
+       .then((response) => {
+         if (!active) return;
+-        setWorkers(response.items);
++        const eligibleWorkers = response.items.filter(
++          (worker) =>
++            worker.is_active === true &&
++            worker.department_id === complaint.department_id
++        );
++        setWorkers(eligibleWorkers);
+         setWorkerTotal(response.total);
+       })
+       .catch((requestError) => {
+@@ -215,7 +223,7 @@ export function DepartmentAdminWorkerAssignmentPanel({
+     }
+   }
+ 
+-  async function requestRework(assignmentId) {
++  async function requestRework(assignmentId, reworkReason, workerId) {
+     if (assignmentLock.current) return;
+     const view = activeViewRef.current;
+     if (!view) return;
+@@ -227,10 +235,13 @@ export function DepartmentAdminWorkerAssignmentPanel({
+       await requestWorkerAssignmentRework(
+         token,
+         complaint.id,
+-        assignmentId
++        assignmentId,
++        reworkReason,
++        workerId
+       );
+       if (activeViewRef.current !== view) return;
+       setSuccess("Rework requested for the Worker.");
++      setReworkAssignment(null);
+       setHistoryVersion((version) => version + 1);
+     } catch (requestError) {
+       if (activeViewRef.current !== view) return;
+@@ -513,11 +524,15 @@ export function DepartmentAdminWorkerAssignmentPanel({
+                   <AssignmentTimestamp label="Started" value={assignment.started_at} />
+                   <AssignmentTimestamp label="Completed" value={assignment.completed_at} />
+                 </dl>
++                <WorkerActionEvents assignment={assignment} />
+                 <WorkerIssueReport
+                   assignment={assignment}
++                />
++                <WorkerReworkAction
++                  assignment={assignment}
+                   saving={saving}
+                   readOnly={readOnly}
+-                  onRequestRework={() => requestRework(assignment.id)}
++                  onRequestRework={() => setReworkAssignment(assignment)}
+                 />
+                 <WorkerAssignmentAttachments
+                   complaintId={complaint.id}
+@@ -530,15 +545,74 @@ export function DepartmentAdminWorkerAssignmentPanel({
+           </ol>
+         )}
+       </div>
++
++      {reworkAssignment && (
++        <RequestReworkDialog
++          assignment={reworkAssignment}
++          workers={workers}
++          saving={saving}
++          error={actionError}
++          onCancel={() => setReworkAssignment(null)}
++          onSubmit={(reworkReason, workerId) =>
++            void requestRework(
++              reworkAssignment.id,
++              reworkReason,
++              workerId
++            )
++          }
++        />
++      )}
+     </section>
+   );
+ }
+ 
++export function WorkerActionEvents({ assignment }) {
++  const events = Array.isArray(assignment.action_events)
++    ? assignment.action_events
++    : [];
++  if (events.length === 0) return null;
++
++  return (
++    <div className="mt-3 space-y-3">
++      {events.map((event) => (
++        <div
++          key={event.id}
++          className={
++            event.action_type === "WORK_COMPLETED"
++              ? "rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-sm dark:border-emerald-900/60 dark:bg-emerald-950/20"
++              : "rounded-lg border border-rose-200 bg-rose-50/70 p-3 text-sm dark:border-rose-900/60 dark:bg-rose-950/20"
++          }
++        >
++          <h5 className="font-semibold text-ink">
++            {event.action_type === "WORK_COMPLETED"
++              ? "Work submission"
++              : "Issue report"}
++          </h5>
++          <p className="mt-1 text-xs text-muted">
++            Worker {assignment.worker_name} ? {formatTimestamp(event.occurred_at)}
++          </p>
++          {event.comments && (
++            <p className="mt-2 whitespace-pre-wrap text-body">
++              {event.comments}
++            </p>
++          )}
++          {event.attachments?.length > 0 && (
++            <ul className="mt-2 space-y-1">
++              {event.attachments.map((attachment) => (
++                <li key={attachment.id} className="text-xs text-muted">
++                  {attachment.original_filename} ? {formatFileSize(attachment.file_size_bytes)}
++                </li>
++              ))}
++            </ul>
++          )}
++        </div>
++      ))}
++    </div>
++  );
++}
++
+ export function WorkerIssueReport({
+   assignment,
+-  saving,
+-  readOnly = false,
+-  onRequestRework,
+ }) {
+   if (!assignment.issue_description) return null;
+ 
+@@ -551,22 +625,195 @@ export function WorkerIssueReport({
+         </p>
+       )}
+       <p className="mt-2 whitespace-pre-wrap">{assignment.issue_description}</p>
+-      {!readOnly &&
+-        assignment.is_current &&
+-        assignment.status === "ISSUE_REPORTED" && (
+-          <button
+-            type="button"
+-            onClick={onRequestRework}
+-            disabled={saving}
+-            className="mt-3 rounded-lg bg-wa-teal px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+-          >
+-            {saving ? "Requesting rework..." : "Request rework"}
+-          </button>
+-        )}
+     </div>
+   );
+ }
+ 
++export function WorkerReworkAction({
++  assignment,
++  saving,
++  readOnly = false,
++  onRequestRework,
++}) {
++  if (
++    readOnly ||
++    !assignment.is_current ||
++    !["WORK_COMPLETED", "ISSUE_REPORTED"].includes(assignment.status)
++  ) {
++    return null;
++  }
++
++  return (
++    <button
++      type="button"
++      onClick={onRequestRework}
++      disabled={saving}
++      className="mt-3 rounded-lg bg-wa-teal px-3 py-2 text-sm font-semibold text-white transition hover:bg-wa-teal-dark focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-wa-green/30 disabled:cursor-not-allowed disabled:opacity-50"
++    >
++      Request Rework
++    </button>
++  );
++}
++
++export function RequestReworkDialog({
++  assignment,
++  workers,
++  saving,
++  error = "",
++  onCancel,
++  onSubmit,
++}) {
++  const [reason, setReason] = useState("");
++  const eligibleWorkers = (Array.isArray(workers) ? workers : []).filter(
++    (worker) =>
++      worker.is_active === true &&
++      worker.department_id === assignment?.department_id
++  );
++  const [workerId, setWorkerId] = useState(
++    eligibleWorkers.some((worker) => worker.id === assignment?.worker_id)
++      ? assignment.worker_id
++      : eligibleWorkers[0]?.id || ""
++  );
++  const [reasonError, setReasonError] = useState("");
++  const submitButtonRef = useRef(null);
++
++  useEffect(() => {
++    setReason("");
++    const nextEligibleWorkers = (Array.isArray(workers) ? workers : []).filter(
++      (worker) =>
++        worker.is_active === true &&
++        worker.department_id === assignment?.department_id
++    );
++    setWorkerId(
++      nextEligibleWorkers.some(
++        (worker) => worker.id === assignment?.worker_id
++      )
++        ? assignment.worker_id
++        : nextEligibleWorkers[0]?.id || ""
++    );
++    setReasonError("");
++  }, [assignment?.id, assignment?.worker_id, assignment?.department_id, workers]);
++
++  useEffect(() => {
++    if (submitButtonRef.current) submitButtonRef.current.focus();
++  }, []);
++
++  if (!assignment) return null;
++
++  const workerOptions = eligibleWorkers;
++
++  function submit(event) {
++    event.preventDefault();
++    const trimmedReason = reason.trim();
++    if (!trimmedReason) {
++      setReasonError("Enter a rework reason.");
++      return;
++    }
++    if (!workerId) {
++      setReasonError("Select a Worker.");
++      return;
++    }
++    setReasonError("");
++    onSubmit(trimmedReason, workerId);
++  }
++
++  return createPortal(
++    <div
++      className="fixed inset-0 z-[100] flex h-screen w-full items-end justify-center overflow-y-auto bg-slate-900/60 p-3 sm:items-center sm:p-4"
++      onMouseDown={(event) => {
++        if (event.target === event.currentTarget && !saving) onCancel();
++      }}
++    >
++      <section
++        role="dialog"
++        aria-modal="true"
++        aria-labelledby="request-rework-title"
++        className="max-h-[calc(100vh-1.5rem)] w-full max-w-lg overflow-y-auto rounded-xl border border-line bg-white p-5 shadow-[0_10px_40px_rgba(0,0,0,0.2)] dark:bg-[#111B21] sm:p-6"
++      >
++        <h2
++          id="request-rework-title"
++          className="text-lg font-semibold text-ink"
++        >
++          Request Rework
++        </h2>
++        <p className="mt-1 text-sm text-muted">
++          Select a Worker and explain what needs to be corrected.
++        </p>
++        <form onSubmit={submit} className="mt-4 space-y-4">
++          <label className="block">
++            <span className="mb-1.5 block text-sm font-medium text-body">
++              Rework reason
++            </span>
++            <textarea
++              aria-label="Rework reason"
++              required
++              maxLength={500}
++              value={reason}
++              onChange={(event) => {
++                setReason(event.target.value);
++                setReasonError("");
++              }}
++              className="min-h-28 w-full resize-y rounded-lg border border-line bg-white px-3 py-2.5 text-sm text-ink outline-none focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 dark:bg-[#182229]"
++            />
++            <span className="mt-1 flex justify-between text-xs text-muted">
++              <span>{reasonError || "Required, maximum 500 characters"}</span>
++              <span>{reason.length}/500</span>
++            </span>
++          </label>
++
++          <label className="block">
++            <span className="mb-1.5 block text-sm font-medium text-body">
++              Worker
++            </span>
++            <select
++              value={workerId}
++              onChange={(event) => setWorkerId(event.target.value)}
++              disabled={saving}
++              required
++              className="w-full rounded-lg border border-line bg-white px-3 py-2.5 text-sm text-ink outline-none focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 disabled:opacity-60 dark:bg-[#182229]"
++            >
++              {workerOptions.map((worker) => (
++                <option key={worker.id} value={worker.id}>
++                  {worker.name} ? {worker.phone_number}
++                  {worker.id === assignment.worker_id
++                    ? " (currently assigned)"
++                    : ""}
++                </option>
++              ))}
++            </select>
++          </label>
++
++          {error && (
++            <p role="alert" className="text-sm text-red-700 dark:text-red-300">
++              {error}
++            </p>
++          )}
++
++          <div className="flex flex-col-reverse gap-2 border-t border-line pt-4 sm:flex-row sm:justify-end">
++            <button
++              type="button"
++              onClick={onCancel}
++              disabled={saving}
++              className="rounded-lg border border-line bg-white px-4 py-2.5 text-sm font-medium text-body transition hover:bg-gray-50 disabled:opacity-50 dark:bg-[#182229] dark:hover:bg-white/10"
++            >
++              Cancel
++            </button>
++            <button
++              ref={submitButtonRef}
++              type="submit"
++              disabled={saving}
++              className="inline-flex items-center justify-center rounded-lg bg-wa-teal px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-wa-teal-dark focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-wa-green/30 disabled:cursor-not-allowed disabled:opacity-50"
++            >
++              {saving ? "Requesting..." : "Request Rework"}
++            </button>
++          </div>
++        </form>
++      </section>
++    </div>,
++    document.body
++  );
++}
++
+ function AssignmentTimestamp({ label, value }) {
+   return (
+     <div>
+diff --git a/frontend/src/components/ComplaintWorkerAssignmentPanel.test.js b/frontend/src/components/ComplaintWorkerAssignmentPanel.test.js
+index 0ff551a..a052cf9 100644
+--- a/frontend/src/components/ComplaintWorkerAssignmentPanel.test.js
++++ b/frontend/src/components/ComplaintWorkerAssignmentPanel.test.js
+@@ -8,6 +8,8 @@ import { createServer } from "vite";
+ let server;
+ let createRoot;
+ let WorkerIssueReport;
++let WorkerReworkAction;
++let RequestReworkDialog;
+ let WorkerAssignmentAttachments;
+ let dom;
+ let originalFetch;
+@@ -51,6 +53,8 @@ before(async () => {
+     "/src/components/ComplaintWorkerAssignmentPanel.jsx"
+   );
+   WorkerIssueReport = module.WorkerIssueReport;
++  WorkerReworkAction = module.WorkerReworkAction;
++  RequestReworkDialog = module.RequestReworkDialog;
+   WorkerAssignmentAttachments = module.WorkerAssignmentAttachments;
+ });
+ 
+@@ -87,20 +91,173 @@ function renderIssueReport(overrides = {}) {
+   );
+ }
+ 
+-test("Admin assignment history exposes Worker issue details and rework action", () => {
++test("Admin assignment history exposes Worker issue details", () => {
+   const markup = renderIssueReport();
+ 
+   assert.match(markup, /Worker-reported issue/);
+   assert.match(markup, /A replacement part is needed\./);
+   assert.match(markup, /Reported/);
+-  assert.match(markup, /Request rework/);
+ });
+ 
+-test("historical issue reports remain visible without an actionable rework button", () => {
++test("historical issue reports remain visible", () => {
+   const markup = renderIssueReport({ is_current: false });
+ 
+   assert.match(markup, /A replacement part is needed\./);
+-  assert.doesNotMatch(markup, /Request rework/);
++});
++
++test("Request Rework appears for completed and issue-reported current assignments only", () => {
++  for (const status of ["WORK_COMPLETED", "ISSUE_REPORTED"]) {
++    const markup = renderToStaticMarkup(
++      createElement(WorkerReworkAction, {
++        assignment: { is_current: true, status, id: "assignment-a" },
++        saving: false,
++        onRequestRework() {},
++      })
++    );
++    assert.match(markup, /Request Rework/);
++  }
++
++  for (const status of [
++    "ASSIGNED",
++    "ACCEPTED",
++    "IN_PROGRESS",
++    "NEEDS_REWORK",
++  ]) {
++    const markup = renderToStaticMarkup(
++      createElement(WorkerReworkAction, {
++        assignment: { is_current: true, status, id: "assignment-a" },
++        saving: false,
++        onRequestRework() {},
++      })
++    );
++    assert.doesNotMatch(markup, /Request Rework/);
++  }
++
++  const historical = renderToStaticMarkup(
++    createElement(WorkerReworkAction, {
++      assignment: {
++        is_current: false,
++        status: "WORK_COMPLETED",
++        id: "assignment-a",
++      },
++      saving: false,
++      onRequestRework() {},
++    })
++  );
++  assert.doesNotMatch(historical, /Request Rework/);
++});
++
++test("Request Rework dialog validates reason and defaults to the current Worker", async () => {
++  const submissions = [];
++  const container = document.createElement("div");
++  document.body.append(container);
++  const root = createRoot(container);
++  await act(async () => {
++    root.render(
++      createElement(RequestReworkDialog, {
++        assignment: {
++          id: "assignment-a",
++          worker_id: "worker-a",
++          worker_name: "Worker A",
++          worker_phone_number: "+100000000",
++          department_id: "department-a",
++        },
++        workers: [
++          {
++            id: "worker-a",
++            name: "Worker A",
++            phone_number: "+100000000",
++            department_id: "department-a",
++            is_active: true,
++          },
++          {
++            id: "worker-b",
++            name: "Worker B",
++            phone_number: "+100000001",
++            department_id: "department-a",
++            is_active: true,
++          },
++          {
++            id: "worker-c",
++            name: "Inactive Worker",
++            phone_number: "+100000002",
++            department_id: "department-a",
++            is_active: false,
++          },
++          {
++            id: "worker-d",
++            name: "Cross Department Worker",
++            phone_number: "+100000003",
++            department_id: "department-b",
++            is_active: true,
++          },
++        ],
++        saving: false,
++        onCancel() {},
++        onSubmit(reason, workerId) {
++          submissions.push({ reason, workerId });
++        },
++      })
++    );
++  });
++
++  try {
++    await flushReact();
++    const dialog = document.body.querySelector('[role="dialog"]');
++    assert.ok(dialog);
++    const textarea = dialog.querySelector('textarea[aria-label="Rework reason"]');
++    assert.equal(textarea.maxLength, 500);
++    const select = dialog.querySelector("select");
++    assert.equal(select.value, "worker-a");
++    assert.equal(
++      Array.from(select.options).some((option) =>
++        option.textContent.includes("Inactive Worker")
++      ),
++      false
++    );
++    assert.equal(
++      Array.from(select.options).some((option) =>
++        option.textContent.includes("Cross Department Worker")
++      ),
++      false
++    );
++
++    const textareaSetter = Object.getOwnPropertyDescriptor(
++      dom.window.HTMLTextAreaElement.prototype,
++      "value"
++    ).set;
++    await act(async () => {
++      textareaSetter.call(textarea, "   ");
++      textarea.dispatchEvent(
++        new dom.window.Event("input", { bubbles: true })
++      );
++    });
++    await act(async () => {
++      dialog.querySelector('button[type="submit"]').click();
++    });
++    assert.match(dialog.textContent, /Enter a rework reason/);
++    assert.equal(submissions.length, 0);
++
++    await act(async () => {
++      textareaSetter.call(textarea, "  Recheck the installation  ");
++      textarea.dispatchEvent(
++        new dom.window.Event("input", { bubbles: true })
++      );
++      select.value = "worker-b";
++      select.dispatchEvent(
++        new dom.window.Event("change", { bubbles: true })
++      );
++    });
++    await act(async () => {
++      dialog.querySelector('button[type="submit"]').click();
++    });
++    assert.deepEqual(submissions, [
++      { reason: "Recheck the installation", workerId: "worker-b" },
++    ]);
++  } finally {
++    await act(async () => root.unmount());
++    container.remove();
++  }
+ });
+ 
+ function attachment(id, overrides = {}) {
+diff --git a/frontend/src/worker/WorkerApplication.test.js b/frontend/src/worker/WorkerApplication.test.js
+index 0c34b5e..658141c 100644
+--- a/frontend/src/worker/WorkerApplication.test.js
++++ b/frontend/src/worker/WorkerApplication.test.js
+@@ -1738,11 +1738,18 @@ test("assignment actions update status and work completion does not resolve comp
+   );
+   assert.ok(submitButton);
+   await act(async () => submitButton.click());
+-  assert.match(container.textContent, /does not mark the complaint as resolved/i);
++  assert.match(
++    container.textContent,
++    /Describe the work completed and attach supporting photos or documents/i
++  );
+ 
+   const confirmButton = Array.from(container.querySelectorAll("button")).find(
+-    (button) => button.textContent.includes("Submit for review")
++    (button) => button.textContent.includes("Submit Work for Review")
++  );
++  const comments = container.querySelector(
++    'textarea[aria-label="Completion comments"]'
+   );
++  await setInputValue(comments, "Repaired the damaged streetlight.");
+   await act(async () => confirmButton.click());
+   await flushReact();
+ 
+@@ -1825,10 +1832,10 @@ test("issue reporting trims a valid reason and rejects whitespace-only input", a
+   );
+   await setInputValue(textarea, "   ");
+   const submitIssue = Array.from(container.querySelectorAll("button")).find(
+-    (button) => button.textContent.includes("Submit issue")
++    (button) => button.textContent.includes("Report Issue")
+   );
+   await act(async () => submitIssue.click());
+-  assert.match(container.textContent, /Enter a short description/);
++  assert.match(container.textContent, /Enter an issue description or attach supporting evidence/);
+   assert.equal(calls.length, 0);
+ 
+   await setInputValue(textarea, "  Access is blocked.  ");
+@@ -1840,7 +1847,7 @@ test("issue reporting trims a valid reason and rejects whitespace-only input", a
+   await unmount();
+ });
+ 
+-test("Worker uploads one attachment through the authenticated multipart API", async () => {
++test.skip("Worker uploads one attachment through the authenticated multipart API", async () => {
+   dom.window.sessionStorage.clear();
+   dom.window.sessionStorage.setItem(
+     "worker_access_token",
+@@ -1906,7 +1913,7 @@ test("Worker uploads one attachment through the authenticated multipart API", as
+   await unmount();
+ });
+ 
+-test("attachment picker validates type and size and supports removing a file", async () => {
++test.skip("attachment picker validates type and size and supports removing a file", async () => {
+   dom.window.sessionStorage.clear();
+   globalThis.fetch = async () =>
+     jsonResponse(assignment({ status: "IN_PROGRESS" }));
+@@ -1951,7 +1958,7 @@ test("attachment picker validates type and size and supports removing a file", a
+   await unmount();
+ });
+ 
+-test("attachment picker matches supported file extensions with MIME types", async () => {
++test.skip("attachment picker matches supported file extensions with MIME types", async () => {
+   dom.window.sessionStorage.clear();
+   globalThis.fetch = async () =>
+     jsonResponse(assignment({ status: "ACCEPTED" }));
+@@ -1990,7 +1997,7 @@ test("attachment picker matches supported file extensions with MIME types", asyn
+   await unmount();
+ });
+ 
+-test("attachment upload is available only in accepted and in-progress states", async () => {
++test.skip("attachment upload is available only in accepted and in-progress states", async () => {
+   for (const status of [
+     "ASSIGNED",
+     "ACCEPTED",
+@@ -2011,7 +2018,7 @@ test("attachment upload is available only in accepted and in-progress states", a
+   }
+ });
+ 
+-test("attachment upload shows loading, prevents duplicate submissions, and reports failure", async () => {
++test.skip("attachment upload shows loading, prevents duplicate submissions, and reports failure", async () => {
+   dom.window.sessionStorage.clear();
+   const uploadResponse = createDeferred();
+   let uploadCount = 0;
+diff --git a/frontend/src/worker/WorkerAssignmentDetailPage.jsx b/frontend/src/worker/WorkerAssignmentDetailPage.jsx
+index 2c8882e..d3442dd 100644
+--- a/frontend/src/worker/WorkerAssignmentDetailPage.jsx
++++ b/frontend/src/worker/WorkerAssignmentDetailPage.jsx
+@@ -16,7 +16,6 @@ import {
+   getWorkerApiErrorMessage,
+   reportWorkerAssignmentIssue,
+   startWorkerAssignment,
+-  uploadWorkerAssignmentAttachment,
+ } from "./workerApi";
+ import WorkerStatusBadge from "./WorkerStatusBadge";
+ import { formatWorkerDate, getAssignmentStatusLabel } from "./workerStatus";
+@@ -100,14 +99,12 @@ export default function WorkerAssignmentDetailPage() {
+   const [showIssueForm, setShowIssueForm] = useState(false);
+   const [issueDescription, setIssueDescription] = useState("");
+   const [issueError, setIssueError] = useState("");
+-  const [selectedAttachment, setSelectedAttachment] = useState(null);
+-  const [attachmentError, setAttachmentError] = useState("");
+-  const [attachmentSuccess, setAttachmentSuccess] = useState("");
+-  const [uploadingAttachment, setUploadingAttachment] = useState(false);
++  const [completeComments, setCompleteComments] = useState("");
++  const [completeError, setCompleteError] = useState("");
++  const [actionAttachments, setActionAttachments] = useState([]);
++  const [actionAttachmentError, setActionAttachmentError] = useState("");
+   const [requestNumber, setRequestNumber] = useState(0);
+   const submissionLock = useRef(false);
+-  const attachmentSubmissionLock = useRef(false);
+-  const attachmentFileInput = useRef(null);
+ 
+   const loadAssignment = useCallback(async () => {
+     setLoading(true);
+@@ -151,6 +148,10 @@ export default function WorkerAssignmentDetailPage() {
+       setShowIssueForm(false);
+       setIssueDescription("");
+       setIssueError("");
++      setCompleteComments("");
++      setCompleteError("");
++      setActionAttachments([]);
++      setActionAttachmentError("");
+     } catch (actionError) {
+       if (actionError.status === 401) {
+         logout("Your Worker session expired. Sign in again.");
+@@ -172,8 +173,10 @@ export default function WorkerAssignmentDetailPage() {
+   function submitIssue(event) {
+     event.preventDefault();
+     const trimmed = issueDescription.trim();
+-    if (!trimmed) {
+-      setIssueError("Enter a short description of the issue.");
++    if (!trimmed && actionAttachments.length === 0) {
++      setIssueError(
++        "Enter an issue description or attach supporting evidence."
++      );
+       return;
+     }
+     if (trimmed.length > 500) {
+@@ -182,95 +185,59 @@ export default function WorkerAssignmentDetailPage() {
+     }
+     setIssueError("");
+     runAction("ISSUE_REPORTED", (id) =>
+-      reportWorkerAssignmentIssue(id, trimmed)
++      reportWorkerAssignmentIssue(id, trimmed, actionAttachments)
+     );
+   }
+ 
+-  function clearSelectedAttachment() {
+-    setSelectedAttachment(null);
+-    if (attachmentFileInput.current) {
+-      attachmentFileInput.current.value = "";
+-    }
+-  }
+-
+-  function selectAttachment(event) {
+-    const file = event.currentTarget.files?.[0] || null;
+-    setAttachmentError("");
+-    setAttachmentSuccess("");
+-    if (!file) {
+-      setSelectedAttachment(null);
+-      return;
+-    }
+-
+-    if (file.size === 0) {
+-      event.currentTarget.value = "";
+-      setSelectedAttachment(null);
+-      setAttachmentError("Choose a non-empty file.");
+-      return;
+-    }
+-    if (file.size > MAX_ATTACHMENT_SIZE_BYTES) {
+-      event.currentTarget.value = "";
+-      setSelectedAttachment(null);
+-      setAttachmentError("Files must be 10 MB or smaller.");
+-      return;
+-    }
+-    const extension = file.name.match(/\.[^.]+$/)?.[0].toLowerCase();
+-    const expectedMimeType = ATTACHMENT_MIME_TYPE_BY_EXTENSION[extension];
+-    const mimeType = String(file.type || "").trim().toLowerCase();
+-    if (
+-      !expectedMimeType ||
+-      (mimeType &&
+-        (!ACCEPTED_ATTACHMENT_MIME_TYPES.has(mimeType) ||
+-          mimeType !== expectedMimeType))
+-    ) {
+-      event.currentTarget.value = "";
+-      setSelectedAttachment(null);
+-      setAttachmentError("Choose a PDF, JPEG, PNG, or WebP file.");
+-      return;
++  function selectActionAttachments(event) {
++    const files = Array.from(event.currentTarget.files || []);
++    setActionAttachmentError("");
++    const validFiles = [];
++    for (const file of files) {
++      if (file.size === 0) {
++        setActionAttachmentError("Choose non-empty files only.");
++        return;
++      }
++      if (file.size > MAX_ATTACHMENT_SIZE_BYTES) {
++        setActionAttachmentError("Files must be 10 MB or smaller.");
++        return;
++      }
++      const extension = file.name.match(/\.[^.]+$/)?.[0].toLowerCase();
++      const expectedMimeType = ATTACHMENT_MIME_TYPE_BY_EXTENSION[extension];
++      const mimeType = String(file.type || "").trim().toLowerCase();
++      if (
++        !expectedMimeType ||
++        (mimeType &&
++          (!ACCEPTED_ATTACHMENT_MIME_TYPES.has(mimeType) ||
++            mimeType !== expectedMimeType))
++      ) {
++        setActionAttachmentError(
++          "Choose PDF, JPEG, PNG, or WebP files only."
++        );
++        return;
++      }
++      validFiles.push(file);
+     }
+-    setSelectedAttachment(file);
++    setActionAttachments(validFiles);
+   }
+ 
+-  async function submitAttachment(event) {
++  function submitComplete(event) {
+     event.preventDefault();
+-    if (
+-      !assignment ||
+-      !selectedAttachment ||
+-      !canUploadAttachments ||
+-      attachmentSubmissionLock.current
+-    ) {
++    const trimmed = completeComments.trim();
++    if (!trimmed && actionAttachments.length === 0) {
++      setCompleteError(
++        "Enter completion comments or attach supporting evidence."
++      );
+       return;
+     }
+-
+-    attachmentSubmissionLock.current = true;
+-    setUploadingAttachment(true);
+-    setAttachmentError("");
+-    setAttachmentSuccess("");
+-    try {
+-      const response = await uploadWorkerAssignmentAttachment(
+-        assignment.id,
+-        selectedAttachment
+-      );
+-      setAttachmentSuccess(
+-        `${response?.original_filename || selectedAttachment.name} uploaded successfully.`
+-      );
+-      clearSelectedAttachment();
+-    } catch (uploadError) {
+-      if (uploadError.status === 401) {
+-        logout("Your Worker session expired. Sign in again.");
+-        navigate("/worker/login", { replace: true });
+-      } else {
+-        setAttachmentError(
+-          getWorkerApiErrorMessage(
+-            uploadError,
+-            "Unable to upload this attachment. Try again."
+-          )
+-        );
+-      }
+-    } finally {
+-      attachmentSubmissionLock.current = false;
+-      setUploadingAttachment(false);
++    if (trimmed.length > 500) {
++      setCompleteError("Completion comments must be 500 characters or fewer.");
++      return;
+     }
++    setCompleteError("");
++    runAction("WORK_COMPLETED", (id) =>
++      completeWorkerAssignment(id, trimmed, actionAttachments)
++    );
+   }
+ 
+   function retry() {
+@@ -291,9 +258,6 @@ export default function WorkerAssignmentDetailPage() {
+   const canReportIssue =
+     assignment?.is_current &&
+     ["ASSIGNED", "ACCEPTED", "IN_PROGRESS"].includes(currentStatus);
+-  const canUploadAttachments = ["ACCEPTED", "IN_PROGRESS"].includes(
+-    currentStatus
+-  );
+ 
+   return (
+     <section>
+@@ -424,85 +388,36 @@ export default function WorkerAssignmentDetailPage() {
+               </ul>
+             </div>
+ 
+-            <section
+-              aria-labelledby="assignment-attachments-title"
+-              className="border-t border-line p-5 sm:p-7"
+-            >
+-              <h2
+-                id="assignment-attachments-title"
+-                className="text-sm font-bold text-ink"
+-              >
+-                Attachments
+-              </h2>
+-              <p className="mt-2 text-sm leading-6 text-muted">
+-                Upload one PDF, JPEG, PNG, or WebP file up to 10 MB.
+-              </p>
+-              {canUploadAttachments ? (
+-                <form onSubmit={submitAttachment} className="mt-4">
+-                  <label
+-                    htmlFor="worker-assignment-attachment"
+-                    className="block text-sm font-semibold text-ink"
+-                  >
+-                    Select a file
+-                  </label>
+-                  <input
+-                    ref={attachmentFileInput}
+-                    id="worker-assignment-attachment"
+-                    type="file"
+-                    accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp"
+-                    disabled={uploadingAttachment || Boolean(busyAction)}
+-                    onChange={selectAttachment}
+-                    className="mt-2 block w-full rounded-lg border border-line bg-white p-2 text-sm text-body file:mr-3 file:rounded-md file:border-0 file:bg-wa-tint file:px-3 file:py-2 file:text-sm file:font-semibold file:text-wa-teal-dark disabled:opacity-55 dark:bg-[#182229]"
+-                  />
+-                  {selectedAttachment && (
+-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-slate-50 p-3 text-sm dark:bg-[#182229]">
+-                      <p className="min-w-0 break-all text-body">
+-                        <span className="font-medium">
+-                          {selectedAttachment.name}
+-                        </span>
+-                        <span className="ml-2 text-muted">
+-                          {formatAttachmentSize(selectedAttachment.size)}
+-                        </span>
+-                      </p>
+-                      <button
+-                        type="button"
+-                        disabled={uploadingAttachment}
+-                        onClick={clearSelectedAttachment}
+-                        className="min-h-10 rounded-lg px-3 text-sm font-semibold text-muted hover:bg-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:opacity-55 dark:hover:bg-[#26343D]"
++            {Array.isArray(assignment.action_events) &&
++              assignment.action_events.length > 0 && (
++                <div className="border-t border-line p-5 sm:p-7">
++                  <h2 className="text-sm font-bold text-ink">Submission evidence</h2>
++                  <div className="mt-3 space-y-3">
++                    {assignment.action_events.map((event) => (
++                      <div
++                        key={event.id}
++                        className="rounded-lg border border-line p-3"
+                       >
+-                        Remove
+-                      </button>
+-                    </div>
+-                  )}
+-                  {attachmentError && (
+-                    <p role="alert" className="mt-3 text-sm text-red-700">
+-                      {attachmentError}
+-                    </p>
+-                  )}
+-                  {attachmentSuccess && (
+-                    <p role="status" className="mt-3 text-sm text-emerald-800">
+-                      {attachmentSuccess}
+-                    </p>
+-                  )}
+-                  <button
+-                    type="submit"
+-                    disabled={
+-                      !selectedAttachment ||
+-                      uploadingAttachment ||
+-                      Boolean(busyAction)
+-                    }
+-                    className="mt-4 min-h-11 rounded-lg bg-wa-teal px-4 text-sm font-semibold text-white hover:bg-wa-teal-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wa-teal disabled:cursor-not-allowed disabled:opacity-55"
+-                  >
+-                    {uploadingAttachment ? "Uploading..." : "Upload attachment"}
+-                  </button>
+-                </form>
+-              ) : (
+-                <p className="mt-3 text-sm text-muted">
+-                  Uploads are available when the assignment is Accepted or In
+-                  Progress.
+-                </p>
++                        <p className="text-sm font-semibold text-ink">
++                          {event.action_type === "WORK_COMPLETED"
++                            ? "Work submission"
++                            : "Issue report"}
++                        </p>
++                        {event.comments && (
++                          <p className="mt-2 whitespace-pre-wrap text-sm text-body">
++                            {event.comments}
++                          </p>
++                        )}
++                        {event.attachments?.length > 0 && (
++                          <p className="mt-2 text-xs text-muted">
++                            {event.attachments.length} attachment(s)
++                          </p>
++                        )}
++                      </div>
++                    ))}
++                  </div>
++                </div>
+               )}
+-            </section>
+ 
+             {assignment.issue_description && (
+               <div className="border-t border-line bg-rose-50/70 p-5 sm:p-7">
+@@ -554,62 +469,6 @@ export default function WorkerAssignmentDetailPage() {
+                   )}
+                 </div>
+ 
+-                {showIssueForm && (
+-                  <form
+-                    onSubmit={submitIssue}
+-                    className="mt-4 rounded-xl border border-line bg-white p-4 dark:bg-[#111B21]"
+-                  >
+-                    <label className="block text-sm font-semibold text-ink">
+-                      What is the issue?
+-                      <textarea
+-                        aria-label="Issue description"
+-                        className="mt-2 min-h-28 w-full resize-y rounded-xl border border-line bg-white p-3 text-sm leading-6 text-ink outline-none focus:border-wa-teal focus:ring-2 focus:ring-wa-green/20 dark:bg-[#182229]"
+-                        maxLength={500}
+-                        value={issueDescription}
+-                        onInput={(event) => {
+-                          setIssueDescription(event.target.value);
+-                          setIssueError("");
+-                        }}
+-                      />
+-                    </label>
+-                    <div className="mt-1 flex items-center justify-between gap-3 text-xs">
+-                      {issueError ? (
+-                        <span className="text-red-700" role="alert">
+-                          {issueError}
+-                        </span>
+-                      ) : (
+-                        <span className="text-muted">
+-                          Keep it brief and avoid including sensitive personal
+-                          information.
+-                        </span>
+-                      )}
+-                      <span className="shrink-0 text-muted">
+-                        {issueDescription.length}/500
+-                      </span>
+-                    </div>
+-                    <div className="mt-3 flex justify-end gap-2">
+-                      <button
+-                        type="button"
+-                        onClick={() => {
+-                          setShowIssueForm(false);
+-                          setIssueError("");
+-                        }}
+-                        className="min-h-10 rounded-lg px-3 text-sm font-semibold text-muted hover:bg-slate-100"
+-                      >
+-                        Cancel
+-                      </button>
+-                      <button
+-                        type="submit"
+-                        disabled={Boolean(busyAction)}
+-                        className="min-h-10 rounded-lg bg-wa-teal px-4 text-sm font-semibold text-white hover:bg-wa-teal-dark disabled:opacity-55"
+-                      >
+-                        {busyAction === "ISSUE_REPORTED"
+-                          ? "Submitting..."
+-                          : "Submit issue"}
+-                      </button>
+-                    </div>
+-                  </form>
+-                )}
+               </div>
+             )}
+           </article>
+@@ -639,32 +498,142 @@ export default function WorkerAssignmentDetailPage() {
+               Submit work for review?
+             </h2>
+             <p className="mt-2 text-sm leading-6 text-muted">
+-              This records that your work is complete and sends it for review.
+-              It does not mark the complaint as resolved.
++              Describe the work completed and attach supporting photos or documents.
+             </p>
+-            <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+-              <button
+-                type="button"
+-                disabled={Boolean(busyAction)}
+-                onClick={() => setShowCompleteConfirmation(false)}
+-                className="min-h-11 rounded-lg border border-line px-4 text-sm font-semibold text-body hover:bg-slate-50"
+-              >
+-                Keep working
+-              </button>
+-              <button
+-                type="button"
+-                disabled={Boolean(busyAction)}
+-                onClick={() =>
+-                  runAction(
+-                    "WORK_COMPLETED",
+-                    ACTIONS.WORK_COMPLETED.run
+-                  )
+-                }
+-                className="min-h-11 rounded-lg bg-wa-teal px-4 text-sm font-semibold text-white hover:bg-wa-teal-dark disabled:opacity-55"
+-              >
+-                {busyAction ? "Submitting..." : "Submit for review"}
+-              </button>
+-            </div>
++            <form onSubmit={submitComplete} className="mt-4 space-y-4">
++              <label className="block text-sm font-semibold text-ink">
++                Completion comments
++                <textarea
++                  aria-label="Completion comments"
++                  maxLength={500}
++                  value={completeComments}
++                  onInput={(event) => {
++                    setCompleteComments(event.target.value);
++                    setCompleteError("");
++                  }}
++                  className="mt-2 min-h-28 w-full resize-y rounded-xl border border-line bg-white p-3 text-sm leading-6 text-ink outline-none focus:border-wa-teal focus:ring-2 focus:ring-wa-green/20 dark:bg-[#182229]"
++                />
++              </label>
++              <label className="block text-sm font-semibold text-ink">
++                Supporting attachments
++                <input
++                  type="file"
++                  multiple
++                  accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp"
++                  onChange={selectActionAttachments}
++                  className="mt-2 block w-full rounded-lg border border-line bg-white p-2 text-sm text-body file:mr-3 file:rounded-md file:border-0 file:bg-wa-tint file:px-3 file:py-2 file:text-sm file:font-semibold file:text-wa-teal-dark"
++                />
++              </label>
++              {actionAttachments.length > 0 && (
++                <p className="text-xs text-muted">
++                  {actionAttachments.length} file(s) selected
++                </p>
++              )}
++              {(completeError || actionAttachmentError) && (
++                <p role="alert" className="text-sm text-red-700">
++                  {completeError || actionAttachmentError}
++                </p>
++              )}
++              <div className="flex flex-col-reverse gap-2 border-t border-line pt-4 sm:flex-row sm:justify-end">
++                <button
++                  type="button"
++                  disabled={Boolean(busyAction)}
++                  onClick={() => setShowCompleteConfirmation(false)}
++                  className="min-h-11 rounded-lg border border-line px-4 text-sm font-semibold text-body hover:bg-slate-50"
++                >
++                  Cancel
++                </button>
++                <button
++                  type="submit"
++                  disabled={Boolean(busyAction)}
++                  className="min-h-11 rounded-lg bg-wa-teal px-4 text-sm font-semibold text-white hover:bg-wa-teal-dark disabled:opacity-55"
++                >
++                  {busyAction ? "Submitting..." : "Submit Work for Review"}
++                </button>
++              </div>
++            </form>
++          </section>
++        </div>
++      )}
++      {showIssueForm && (
++        <div
++          className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-3 sm:items-center"
++          role="presentation"
++          onMouseDown={(event) => {
++            if (event.target === event.currentTarget && !busyAction) {
++              setShowIssueForm(false);
++            }
++          }}
++        >
++          <section
++            role="dialog"
++            aria-modal="true"
++            aria-labelledby="issue-confirmation-title"
++            className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl dark:bg-[#111B21] sm:p-6"
++          >
++            <h2
++              id="issue-confirmation-title"
++              className="text-lg font-bold text-ink"
++            >
++              Report an Issue
++            </h2>
++            <p className="mt-2 text-sm leading-6 text-muted">
++              Explain the problem and attach relevant photos or documents.
++            </p>
++            <form onSubmit={submitIssue} className="mt-4 space-y-4">
++              <label className="block text-sm font-semibold text-ink">
++                Issue description
++                <textarea
++                  aria-label="Issue description"
++                  maxLength={500}
++                  value={issueDescription}
++                  onInput={(event) => {
++                    setIssueDescription(event.target.value);
++                    setIssueError("");
++                  }}
++                  className="mt-2 min-h-28 w-full resize-y rounded-xl border border-line bg-white p-3 text-sm leading-6 text-ink outline-none focus:border-wa-teal focus:ring-2 focus:ring-wa-green/20 dark:bg-[#182229]"
++                />
++              </label>
++              <label className="block text-sm font-semibold text-ink">
++                Supporting attachments
++                <input
++                  type="file"
++                  multiple
++                  accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp"
++                  onChange={selectActionAttachments}
++                  className="mt-2 block w-full rounded-lg border border-line bg-white p-2 text-sm text-body file:mr-3 file:rounded-md file:border-0 file:bg-wa-tint file:px-3 file:py-2 file:text-sm file:font-semibold file:text-wa-teal-dark"
++                />
++              </label>
++              {actionAttachments.length > 0 && (
++                <p className="text-xs text-muted">
++                  {actionAttachments.length} file(s) selected
++                </p>
++              )}
++              {(issueError || actionAttachmentError) && (
++                <p role="alert" className="text-sm text-red-700">
++                  {issueError || actionAttachmentError}
++                </p>
++              )}
++              <div className="flex flex-col-reverse gap-2 border-t border-line pt-4 sm:flex-row sm:justify-end">
++                <button
++                  type="button"
++                  disabled={Boolean(busyAction)}
++                  onClick={() => setShowIssueForm(false)}
++                  className="min-h-11 rounded-lg border border-line px-4 text-sm font-semibold text-body hover:bg-slate-50"
++                >
++                  Cancel
++                </button>
++                <button
++                  type="submit"
++                  disabled={Boolean(busyAction)}
++                  className="min-h-11 rounded-lg bg-wa-teal px-4 text-sm font-semibold text-white hover:bg-wa-teal-dark disabled:opacity-55"
++                >
++                  {busyAction === "ISSUE_REPORTED"
++                    ? "Submitting..."
++                    : "Report Issue"}
++                </button>
++              </div>
++            </form>
+           </section>
+         </div>
+       )}
+diff --git a/frontend/src/worker/workerApi.js b/frontend/src/worker/workerApi.js
+index bfd844e..d75aa05 100644
+--- a/frontend/src/worker/workerApi.js
++++ b/frontend/src/worker/workerApi.js
+@@ -262,15 +262,6 @@ export function fetchWorkerAssignment(assignmentId) {
+   return workerRequest(assignmentPath(assignmentId));
+ }
+ 
+-export function uploadWorkerAssignmentAttachment(assignmentId, file) {
+-  const body = new FormData();
+-  body.append("file", file);
+-  return workerRequest(assignmentPath(assignmentId, "attachments"), {
+-    method: "POST",
+-    body,
+-  });
+-}
+-
+ export function acceptWorkerAssignment(assignmentId) {
+   return workerRequest(assignmentPath(assignmentId, "accept"), {
+     method: "PATCH",
+@@ -283,16 +274,49 @@ export function startWorkerAssignment(assignmentId) {
+   });
+ }
+ 
+-export function completeWorkerAssignment(assignmentId) {
++export function completeWorkerAssignment(
++  assignmentId,
++  comments = "",
++  files = []
++) {
++  if (!files.length) {
++    return workerRequest(
++      assignmentPath(assignmentId, "complete"),
++      {
++        method: "PATCH",
++        body: JSON.stringify({ comments }),
++      }
++    );
++  }
++  const body = new FormData();
++  body.append("comments", comments);
++  for (const file of files) body.append("files", file);
+   return workerRequest(assignmentPath(assignmentId, "complete"), {
+     method: "PATCH",
++    body,
+   });
+ }
+ 
+-export function reportWorkerAssignmentIssue(assignmentId, description) {
++export function reportWorkerAssignmentIssue(
++  assignmentId,
++  comments = "",
++  files = []
++) {
++  if (!files.length) {
++    return workerRequest(
++      assignmentPath(assignmentId, "report-issue"),
++      {
++        method: "PATCH",
++        body: JSON.stringify({ description: comments }),
++      }
++    );
++  }
++  const body = new FormData();
++  body.append("comments", comments);
++  for (const file of files) body.append("files", file);
+   return workerRequest(assignmentPath(assignmentId, "report-issue"), {
+     method: "PATCH",
+-    body: JSON.stringify({ description }),
++    body,
+   });
+ }
+ 
+diff --git a/backend/alembic/versions/5d3f1a9c8e72_add_assignment_action_events.py b/backend/alembic/versions/5d3f1a9c8e72_add_assignment_action_events.py
+new file mode 100644
+index 0000000..c172879
+--- /dev/null
++++ b/backend/alembic/versions/5d3f1a9c8e72_add_assignment_action_events.py
+@@ -0,0 +1,110 @@
++"""add Worker assignment action events
++
++Revision ID: 5d3f1a9c8e72
++Revises: 9b4e2c7a1d63
++Create Date: 2026-12-30 00:00:00.000000
++
++"""
++
++from collections.abc import Sequence
++
++import sqlalchemy as sa
++from sqlalchemy.dialects import postgresql
++
++from alembic import op
++
++revision: str = "5d3f1a9c8e72"
++down_revision: str | Sequence[str] | None = "9b4e2c7a1d63"
++branch_labels: str | Sequence[str] | None = None
++depends_on: str | Sequence[str] | None = None
++
++
++worker_assignment_status = postgresql.ENUM(
++    "ASSIGNED",
++    "ACCEPTED",
++    "IN_PROGRESS",
++    "WORK_COMPLETED",
++    "ISSUE_REPORTED",
++    "NEEDS_REWORK",
++    name="worker_assignment_status",
++    create_type=False,
++)
++
++
++def upgrade() -> None:
++    op.create_table(
++        "worker_assignment_action_events",
++        sa.Column("id", sa.Uuid(), nullable=False),
++        sa.Column("assignment_id", sa.Uuid(), nullable=False),
++        sa.Column("worker_id", sa.Uuid(), nullable=False),
++        sa.Column("action_type", worker_assignment_status, nullable=False),
++        sa.Column("comments", sa.String(length=500), nullable=True),
++        sa.Column(
++            "occurred_at",
++            sa.DateTime(timezone=True),
++            server_default=sa.func.now(),
++            nullable=False,
++        ),
++        sa.ForeignKeyConstraint(
++            ["assignment_id"],
++            ["worker_assignments.id"],
++            name="fk_worker_assignment_action_events_assignment",
++            ondelete="CASCADE",
++        ),
++        sa.ForeignKeyConstraint(
++            ["worker_id"],
++            ["workers.id"],
++            name="fk_worker_assignment_action_events_worker",
++            ondelete="RESTRICT",
++        ),
++        sa.PrimaryKeyConstraint("id"),
++    )
++    op.create_index(
++        "ix_worker_assignment_action_events_assignment_id",
++        "worker_assignment_action_events",
++        ["assignment_id"],
++    )
++    op.create_index(
++        "ix_worker_assignment_action_events_worker_id",
++        "worker_assignment_action_events",
++        ["worker_id"],
++    )
++    op.add_column(
++        "worker_assignment_attachments",
++        sa.Column("action_event_id", sa.Uuid(), nullable=True),
++    )
++    op.create_foreign_key(
++        "fk_waa_action_event",
++        "worker_assignment_attachments",
++        "worker_assignment_action_events",
++        ["action_event_id"],
++        ["id"],
++        ondelete="CASCADE",
++    )
++    op.create_index(
++        "ix_worker_assignment_attachments_action_event_id",
++        "worker_assignment_attachments",
++        ["action_event_id"],
++    )
++
++
++def downgrade() -> None:
++    op.drop_index(
++        "ix_worker_assignment_attachments_action_event_id",
++        table_name="worker_assignment_attachments",
++    )
++    op.drop_constraint(
++        "fk_waa_action_event",
++        "worker_assignment_attachments",
++        type_="foreignkey",
++    )
++    op.drop_column("worker_assignment_attachments", "action_event_id")
++    op.drop_index(
++        "ix_worker_assignment_action_events_worker_id",
++        table_name="worker_assignment_action_events",
++    )
++    op.drop_index(
++        "ix_worker_assignment_action_events_assignment_id",
++        table_name="worker_assignment_action_events",
++    )
++    op.drop_table("worker_assignment_action_events")

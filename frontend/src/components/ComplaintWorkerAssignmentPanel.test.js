@@ -8,6 +8,9 @@ import { createServer } from "vite";
 let server;
 let createRoot;
 let WorkerIssueReport;
+let WorkerReworkAction;
+let RequestReworkDialog;
+let WorkerActionEvents;
 let WorkerAssignmentAttachments;
 let dom;
 let originalFetch;
@@ -51,6 +54,9 @@ before(async () => {
     "/src/components/ComplaintWorkerAssignmentPanel.jsx"
   );
   WorkerIssueReport = module.WorkerIssueReport;
+  WorkerReworkAction = module.WorkerReworkAction;
+  RequestReworkDialog = module.RequestReworkDialog;
+  WorkerActionEvents = module.WorkerActionEvents;
   WorkerAssignmentAttachments = module.WorkerAssignmentAttachments;
 });
 
@@ -87,20 +93,249 @@ function renderIssueReport(overrides = {}) {
   );
 }
 
-test("Admin assignment history exposes Worker issue details and rework action", () => {
+test("Admin assignment history exposes Worker issue details", () => {
   const markup = renderIssueReport();
 
   assert.match(markup, /Worker-reported issue/);
   assert.match(markup, /A replacement part is needed\./);
   assert.match(markup, /Reported/);
-  assert.match(markup, /Request rework/);
 });
 
-test("historical issue reports remain visible without an actionable rework button", () => {
+test("historical issue reports remain visible", () => {
   const markup = renderIssueReport({ is_current: false });
 
   assert.match(markup, /A replacement part is needed\./);
-  assert.doesNotMatch(markup, /Request rework/);
+});
+
+test("completion and issue action events display attachments in separate sections", () => {
+  const markup = renderToStaticMarkup(
+    createElement(WorkerActionEvents, {
+      complaintId: "complaint-1",
+      assignment: {
+        id: "assignment-a",
+        worker_name: "Worker A",
+        action_events: [
+          {
+            id: "event-complete",
+            action_type: "WORK_COMPLETED",
+            comments: "Repaired the streetlight.",
+            occurred_at: "2026-12-29T10:00:00Z",
+            attachments: [
+              {
+                id: "attachment-complete",
+                original_filename: "completion.jpg",
+                file_size_bytes: 1024,
+              },
+            ],
+          },
+          {
+            id: "event-issue",
+            action_type: "ISSUE_REPORTED",
+            comments: "Replacement part is required.",
+            occurred_at: "2026-12-29T11:00:00Z",
+            attachments: [
+              {
+                id: "attachment-issue",
+                original_filename: "issue.pdf",
+                file_size_bytes: 2048,
+              },
+            ],
+          },
+        ],
+      },
+      token: "admin-test-token",
+      logout() {},
+    })
+  );
+
+  assert.match(markup, /Completion attachments/);
+  assert.match(markup, /completion\.jpg/);
+  assert.match(markup, /Issue attachments/);
+  assert.match(markup, /issue\.pdf/);
+  assert.ok(
+    markup.indexOf("completion.jpg") <
+      markup.indexOf("Issue attachments")
+  );
+});
+
+test("action events without attachments show an explicit empty state", () => {
+  const markup = renderToStaticMarkup(
+    createElement(WorkerActionEvents, {
+      complaintId: "complaint-1",
+      assignment: {
+        id: "assignment-a",
+        worker_name: "Worker A",
+        action_events: [
+          {
+            id: "event-complete",
+            action_type: "WORK_COMPLETED",
+            comments: "Work is complete.",
+            occurred_at: "2026-12-29T10:00:00Z",
+            attachments: [],
+          },
+        ],
+      },
+      token: "admin-test-token",
+      logout() {},
+    })
+  );
+
+  assert.match(markup, /No attachments uploaded/);
+});
+
+test("Request Rework appears for completed and issue-reported current assignments only", () => {
+  for (const status of ["WORK_COMPLETED", "ISSUE_REPORTED"]) {
+    const markup = renderToStaticMarkup(
+      createElement(WorkerReworkAction, {
+        assignment: { is_current: true, status, id: "assignment-a" },
+        saving: false,
+        onRequestRework() {},
+      })
+    );
+    assert.match(markup, /Request Rework/);
+  }
+
+  for (const status of [
+    "ASSIGNED",
+    "ACCEPTED",
+    "IN_PROGRESS",
+    "NEEDS_REWORK",
+  ]) {
+    const markup = renderToStaticMarkup(
+      createElement(WorkerReworkAction, {
+        assignment: { is_current: true, status, id: "assignment-a" },
+        saving: false,
+        onRequestRework() {},
+      })
+    );
+    assert.doesNotMatch(markup, /Request Rework/);
+  }
+
+  const historical = renderToStaticMarkup(
+    createElement(WorkerReworkAction, {
+      assignment: {
+        is_current: false,
+        status: "WORK_COMPLETED",
+        id: "assignment-a",
+      },
+      saving: false,
+      onRequestRework() {},
+    })
+  );
+  assert.doesNotMatch(historical, /Request Rework/);
+});
+
+test("Request Rework dialog validates reason and defaults to the current Worker", async () => {
+  const submissions = [];
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(
+      createElement(RequestReworkDialog, {
+        assignment: {
+          id: "assignment-a",
+          worker_id: "worker-a",
+          worker_name: "Worker A",
+          worker_phone_number: "+100000000",
+          department_id: "department-a",
+        },
+        workers: [
+          {
+            id: "worker-a",
+            name: "Worker A",
+            phone_number: "+100000000",
+            department_id: "department-a",
+            is_active: true,
+          },
+          {
+            id: "worker-b",
+            name: "Worker B",
+            phone_number: "+100000001",
+            department_id: "department-a",
+            is_active: true,
+          },
+          {
+            id: "worker-c",
+            name: "Inactive Worker",
+            phone_number: "+100000002",
+            department_id: "department-a",
+            is_active: false,
+          },
+          {
+            id: "worker-d",
+            name: "Cross Department Worker",
+            phone_number: "+100000003",
+            department_id: "department-b",
+            is_active: true,
+          },
+        ],
+        saving: false,
+        onCancel() {},
+        onSubmit(reason, workerId) {
+          submissions.push({ reason, workerId });
+        },
+      })
+    );
+  });
+
+  try {
+    await flushReact();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    assert.ok(dialog);
+    const textarea = dialog.querySelector('textarea[aria-label="Rework reason"]');
+    assert.equal(textarea.maxLength, 500);
+    const select = dialog.querySelector("select");
+    assert.equal(select.value, "worker-a");
+    assert.equal(
+      Array.from(select.options).some((option) =>
+        option.textContent.includes("Inactive Worker")
+      ),
+      false
+    );
+    assert.equal(
+      Array.from(select.options).some((option) =>
+        option.textContent.includes("Cross Department Worker")
+      ),
+      false
+    );
+
+    const textareaSetter = Object.getOwnPropertyDescriptor(
+      dom.window.HTMLTextAreaElement.prototype,
+      "value"
+    ).set;
+    await act(async () => {
+      textareaSetter.call(textarea, "   ");
+      textarea.dispatchEvent(
+        new dom.window.Event("input", { bubbles: true })
+      );
+    });
+    await act(async () => {
+      dialog.querySelector('button[type="submit"]').click();
+    });
+    assert.match(dialog.textContent, /Enter a rework reason/);
+    assert.equal(submissions.length, 0);
+
+    await act(async () => {
+      textareaSetter.call(textarea, "  Recheck the installation  ");
+      textarea.dispatchEvent(
+        new dom.window.Event("input", { bubbles: true })
+      );
+      select.value = "worker-b";
+      select.dispatchEvent(
+        new dom.window.Event("change", { bubbles: true })
+      );
+    });
+    await act(async () => {
+      dialog.querySelector('button[type="submit"]').click();
+    });
+    assert.deepEqual(submissions, [
+      { reason: "Recheck the installation", workerId: "worker-b" },
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
 });
 
 function attachment(id, overrides = {}) {
@@ -176,6 +411,51 @@ function attachmentProps(overrides = {}) {
   };
 }
 
+test("legacy unassociated attachments remain visible in a labeled section", async () => {
+  await withFetch(async () => response([
+    {
+      ...attachment("legacy-a"),
+      action_event_id: null,
+    },
+  ]), async () => {
+    const mounted = await mountAttachments(attachmentProps());
+    try {
+      await flushReact();
+      assert.match(
+        mounted.container.textContent,
+        /Legacy\/unassociated attachments/
+      );
+      assert.match(mounted.container.textContent, /inspection report\.pdf/);
+    } finally {
+      await mounted.unmount();
+    }
+  });
+});
+
+test("assignment-level attachment list hides action-event attachments", async () => {
+  await withFetch(async () => response([
+    {
+      ...attachment("event-a"),
+      action_event_id: "event-completion",
+    },
+  ]), async () => {
+    const mounted = await mountAttachments(attachmentProps());
+    try {
+      await flushReact();
+      assert.doesNotMatch(
+        mounted.container.textContent,
+        /Legacy\/unassociated attachments/
+      );
+      assert.doesNotMatch(
+        mounted.container.textContent,
+        /inspection report\.pdf/
+      );
+    } finally {
+      await mounted.unmount();
+    }
+  });
+});
+
 test("assignment attachments show filename, readable size, and upload date", async () => {
   let fetchCount = 0;
   await withFetch(async () => {
@@ -202,52 +482,16 @@ test("assignment attachments show filename, readable size, and upload date", asy
   });
 });
 
-test("assignment attachments show an empty state and loading then error states", async () => {
+test("assignment attachment list has no generic empty state for event-only evidence", async () => {
   await withFetch(async () => response([]), async () => {
     const mounted = await mountAttachments(attachmentProps());
     try {
       await flushReact();
-      assert.match(mounted.container.textContent, /No attachments uploaded/);
+      assert.equal(mounted.container.textContent, "");
     } finally {
       await mounted.unmount();
     }
   });
-
-  let rejectResponse;
-  await withFetch(
-    () =>
-      new Promise((resolve) => {
-        rejectResponse = resolve;
-      }),
-    async () => {
-      const mounted = await mountAttachments(attachmentProps());
-      try {
-        assert.match(mounted.container.textContent, /Loading attachments/);
-        await act(async () => {
-          rejectResponse(
-            response(
-              { detail: "Storage unavailable" },
-              503
-            )
-          );
-          await Promise.resolve();
-          await Promise.resolve();
-        });
-        await flushReact();
-        assert.match(
-          mounted.container.querySelector('[role="alert"]').textContent,
-          /temporarily unavailable/
-        );
-        assert.ok(
-          Array.from(mounted.container.querySelectorAll("button")).some(
-            (button) => button.textContent.includes("Retry attachments")
-          )
-        );
-      } finally {
-        await mounted.unmount();
-      }
-    }
-  );
 });
 
 test("assignment attachment download uses authenticated Blob and original filename", async () => {

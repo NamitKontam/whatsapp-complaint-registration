@@ -17,6 +17,7 @@ from app.schemas.worker_assignments import (
     WorkerAssignmentListResponse,
     WorkerAssignmentResponse,
     WorkerAssignmentStatus,
+    WorkerAssignmentReworkRequest,
 )
 from app.services.worker_assignment_service import (
     assign_worker_to_complaint,
@@ -129,6 +130,7 @@ async def read_worker_assignment_attachment(
 def patch_worker_assignment_request_rework(
     complaint_id: uuid.UUID,
     assignment_id: uuid.UUID,
+    payload: WorkerAssignmentReworkRequest,
     current_admin: Admin = Depends(
         require_admin_role(AdminRole.ADMIN)
     ),
@@ -139,6 +141,8 @@ def patch_worker_assignment_request_rework(
         complaint_id=complaint_id,
         assignment_id=assignment_id,
         admin=current_admin,
+        rework_reason=payload.rework_reason,
+        worker_id=payload.worker_id,
     )
 
 

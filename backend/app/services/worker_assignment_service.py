@@ -1,8 +1,10 @@
+import hashlib
 import logging
 import uuid
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, status
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -17,6 +19,9 @@ from app.models.worker_assignment import (
     WorkerAssignmentStatus,
 )
 from app.models.worker_assignment_attachment import WorkerAssignmentAttachment
+from app.models.worker_assignment_action_event import (
+    WorkerAssignmentActionEvent,
+)
 from app.schemas.worker_assignment_attachments import (
     WorkerAssignmentAttachmentResponse,
 )
@@ -38,8 +43,10 @@ from app.services.supabase_storage_service import (
 
 _CURRENT_ASSIGNMENT_INDEX = "uq_worker_assignments_current_complaint"
 _ASSIGNMENT_NOTIFICATION_EVENT = "worker_assignment_created"
+_REWORK_NOTIFICATION_EVENT = "worker_assignment_rework_requested"
 
 logger = logging.getLogger(__name__)
+_EMAIL_ADAPTER = TypeAdapter(EmailStr)
 
 
 def _worker_assignment_detail_url(assignment_id: uuid.UUID) -> str:
@@ -97,6 +104,66 @@ def _enqueue_assignment_notification(
     )
 
 
+def _enqueue_rework_notification(
+    db: Session,
+    *,
+    assignment: WorkerAssignment,
+    complaint: Complaint,
+    worker: Worker,
+    rework_reason: str,
+) -> None:
+    if not worker.email or not worker.email.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The selected Worker does not have an email address",
+        )
+
+    try:
+        valid_email = str(
+            _EMAIL_ADAPTER.validate_python(worker.email.strip())
+        )
+    except ValidationError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The selected Worker has an invalid email address",
+        ) from None
+
+    detail_url = _worker_assignment_detail_url(assignment.id)
+    if not detail_url:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Worker Portal URL is not configured",
+        )
+
+    requested_at = assignment.rework_requested_at
+    if requested_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Rework request timestamp is missing",
+        )
+
+    reason_hash = hashlib.sha256(
+        rework_reason.encode("utf-8")
+    ).hexdigest()
+    persisted_timestamp = requested_at.isoformat(timespec="microseconds")
+    complaint_reference = complaint.complaint_number or str(complaint.id)
+    enqueue_email(
+        db,
+        idempotency_key=(
+            f"{_REWORK_NOTIFICATION_EVENT}:{assignment.id}:"
+            f"{persisted_timestamp}:{reason_hash}"
+        ),
+        recipient=valid_email,
+        subject=f"Rework requested: {complaint_reference}",
+        body=(
+            f"Rework has been requested for complaint "
+            f"{complaint_reference}.\n\n"
+            f"Rework reason:\n{rework_reason}\n\n"
+            f"View the assignment: {detail_url}"
+        ),
+    )
+
+
 def _assignment_response_query():
     return (
         select(
@@ -113,7 +180,69 @@ def _assignment_response_query():
     )
 
 
-def _assignment_response(row) -> WorkerAssignmentResponse:
+def _action_events_for_admin_assignment(
+    db: Session,
+    assignment_id: uuid.UUID,
+) -> list:
+    events = db.scalars(
+        select(WorkerAssignmentActionEvent)
+        .where(
+            WorkerAssignmentActionEvent.assignment_id == assignment_id
+        )
+        .order_by(
+            WorkerAssignmentActionEvent.occurred_at.asc(),
+            WorkerAssignmentActionEvent.id.asc(),
+        )
+    ).all()
+    event_ids = {event.id for event in events}
+    attachments = (
+        db.scalars(
+            select(WorkerAssignmentAttachment)
+            .where(
+                WorkerAssignmentAttachment.action_event_id.in_(event_ids)
+            )
+            .order_by(
+                WorkerAssignmentAttachment.created_at.asc(),
+                WorkerAssignmentAttachment.id.asc(),
+            )
+        ).all()
+        if event_ids
+        else []
+    )
+    attachments_by_event = {}
+    for attachment in attachments:
+        attachments_by_event.setdefault(
+            attachment.action_event_id,
+            [],
+        ).append(
+            WorkerAssignmentAttachmentResponse(
+                id=attachment.id,
+                assignment_id=attachment.assignment_id,
+                original_filename=attachment.original_filename,
+                mime_type=attachment.mime_type,
+                file_size_bytes=attachment.file_size_bytes,
+                uploader_worker_id=attachment.uploader_worker_id,
+                action_event_id=attachment.action_event_id,
+                created_at=attachment.created_at,
+            )
+        )
+    from app.schemas.worker_assignments import (
+        WorkerAssignmentActionEventResponse,
+    )
+    return [
+        WorkerAssignmentActionEventResponse(
+            id=event.id,
+            action_type=event.action_type,
+            comments=event.comments,
+            occurred_at=event.occurred_at,
+            worker_id=event.worker_id,
+            attachments=attachments_by_event.get(event.id, []),
+        )
+        for event in events
+    ]
+
+
+def _assignment_response(row, action_events=None) -> WorkerAssignmentResponse:
     (
         assignment,
         worker_name,
@@ -140,8 +269,11 @@ def _assignment_response(row) -> WorkerAssignmentResponse:
         completed_at=assignment.completed_at,
         issue_reported_at=assignment.issue_reported_at,
         issue_description=assignment.issue_description,
+        rework_reason=assignment.rework_reason,
+        rework_requested_at=assignment.rework_requested_at,
         created_at=assignment.created_at,
         updated_at=assignment.updated_at,
+        action_events=action_events or [],
     )
 
 
@@ -316,7 +448,13 @@ def list_complaint_worker_assignments(
         )
     ).all()
     return WorkerAssignmentHistoryResponse(
-        items=[_assignment_response(row) for row in rows],
+        items=[
+            _assignment_response(
+                row,
+                _action_events_for_admin_assignment(db, row[0].id),
+            )
+            for row in rows
+        ],
         total=len(rows),
     )
 
@@ -327,6 +465,8 @@ def request_worker_assignment_rework(
     complaint_id: uuid.UUID,
     assignment_id: uuid.UUID,
     admin: Admin,
+    rework_reason: str,
+    worker_id: uuid.UUID | None = None,
 ) -> WorkerAssignmentResponse:
     if admin.role is not AdminRole.ADMIN:
         raise HTTPException(
@@ -334,7 +474,7 @@ def request_worker_assignment_rework(
             detail="Only Department Admins can review Worker submissions",
         )
     access_scope = get_complaint_access_scope(db, admin)
-    _load_authorized_complaint(
+    complaint = _load_authorized_complaint(
         db,
         complaint_id=complaint_id,
         access_scope=access_scope,
@@ -355,21 +495,111 @@ def request_worker_assignment_rework(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Current Worker assignment not found",
         )
-    if assignment.status is not WorkerAssignmentStatus.ISSUE_REPORTED:
+    if assignment.status not in {
+        WorkerAssignmentStatus.WORK_COMPLETED,
+        WorkerAssignmentStatus.ISSUE_REPORTED,
+    }:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Only reported Worker issues can be sent for rework",
+            detail=(
+                "Only completed work or reported Worker issues "
+                "can be sent for rework"
+            ),
         )
 
-    assignment.status = WorkerAssignmentStatus.NEEDS_REWORK
+    normalized_reason = rework_reason.strip()
+    if not normalized_reason or len(normalized_reason) > 500:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Rework reason must contain 1 to 500 characters",
+        )
+
+    selected_worker_id = worker_id or assignment.worker_id
+    selected_worker = db.scalar(
+        select(Worker)
+        .where(Worker.id == selected_worker_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if selected_worker is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Worker not found",
+        )
+    if not selected_worker.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Inactive workers cannot be assigned rework",
+        )
+    if selected_worker.department_id != complaint.department_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Worker must belong to the complaint department",
+        )
+    if not selected_worker.email or not selected_worker.email.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The selected Worker does not have an email address",
+        )
     try:
+        str(_EMAIL_ADAPTER.validate_python(selected_worker.email.strip()))
+    except ValidationError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The selected Worker has an invalid email address",
+        ) from None
+    if not _worker_assignment_detail_url(assignment.id):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Worker Portal URL is not configured",
+        )
+
+    rework_requested_at = db.scalar(select(func.now()))
+    if selected_worker.id == assignment.worker_id:
+        target_assignment = assignment
+        target_assignment.status = WorkerAssignmentStatus.NEEDS_REWORK
+        target_assignment.rework_reason = normalized_reason
+        target_assignment.rework_requested_at = rework_requested_at
+    else:
+        assignment.is_current = False
+        target_assignment = None
+
+    try:
+        if target_assignment is None:
+            db.flush()
+            target_assignment = WorkerAssignment(
+                complaint_id=complaint.id,
+                worker_id=selected_worker.id,
+                department_id=complaint.department_id,
+                assigned_by_admin_id=admin.id,
+                status=WorkerAssignmentStatus.NEEDS_REWORK,
+                is_current=True,
+                rework_reason=normalized_reason,
+                rework_requested_at=rework_requested_at,
+            )
+            db.add(target_assignment)
+            db.flush()
+        else:
+            db.flush()
+        _enqueue_rework_notification(
+            db,
+            assignment=target_assignment,
+            complaint=complaint,
+            worker=selected_worker,
+            rework_reason=normalized_reason,
+        )
         db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        _raise_assignment_conflict(exc)
     except Exception:
         db.rollback()
         raise
 
     row = db.execute(
-        _assignment_response_query().where(WorkerAssignment.id == assignment_id)
+        _assignment_response_query().where(
+            WorkerAssignment.id == target_assignment.id
+        )
     ).one()
     return _assignment_response(row)
 
@@ -449,6 +679,7 @@ def _worker_assignment_attachment_response(
         mime_type=attachment.mime_type,
         file_size_bytes=attachment.file_size_bytes,
         uploader_worker_id=attachment.uploader_worker_id,
+        action_event_id=attachment.action_event_id,
         created_at=attachment.created_at,
     )
 

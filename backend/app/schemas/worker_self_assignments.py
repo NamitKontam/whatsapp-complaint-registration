@@ -5,6 +5,20 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.complaint import ComplaintStatus
 from app.models.worker_assignment import WorkerAssignmentStatus
+from app.schemas.worker_assignment_attachments import (
+    WorkerAssignmentAttachmentResponse,
+)
+
+
+class WorkerAssignmentActionEventResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    action_type: WorkerAssignmentStatus
+    comments: str | None
+    occurred_at: datetime
+    worker_id: uuid.UUID
+    attachments: list[WorkerAssignmentAttachmentResponse] = []
 
 
 class WorkerAssignmentIssueReportRequest(BaseModel):
@@ -30,6 +44,8 @@ class WorkerSelfAssignmentResponse(BaseModel):
     completed_at: datetime | None
     issue_reported_at: datetime | None
     issue_description: str | None
+    rework_reason: str | None
+    rework_requested_at: datetime | None
     created_at: datetime
     updated_at: datetime
     complaint_id: uuid.UUID
@@ -40,6 +56,7 @@ class WorkerSelfAssignmentResponse(BaseModel):
     department_name: str
     location_name: str | None
     location_address: str | None
+    action_events: list[WorkerAssignmentActionEventResponse] = []
 
 
 class WorkerSelfAssignmentListResponse(BaseModel):

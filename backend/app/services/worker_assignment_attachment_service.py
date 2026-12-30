@@ -92,6 +92,7 @@ def _attachment_response(
         mime_type=attachment.mime_type,
         file_size_bytes=attachment.file_size_bytes,
         uploader_worker_id=attachment.uploader_worker_id,
+        action_event_id=attachment.action_event_id,
         created_at=attachment.created_at,
     )
 
