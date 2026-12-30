@@ -12,6 +12,8 @@ let WorkerReworkAction;
 let RequestReworkDialog;
 let WorkerActionEvents;
 let WorkerAssignmentAttachments;
+let WorkerAssignmentHistoryTimeline;
+let buildAssignmentHistoryTimeline;
 let dom;
 let originalFetch;
 let originalGlobals;
@@ -58,6 +60,8 @@ before(async () => {
   RequestReworkDialog = module.RequestReworkDialog;
   WorkerActionEvents = module.WorkerActionEvents;
   WorkerAssignmentAttachments = module.WorkerAssignmentAttachments;
+  WorkerAssignmentHistoryTimeline = module.WorkerAssignmentHistoryTimeline;
+  buildAssignmentHistoryTimeline = module.buildAssignmentHistoryTimeline;
 });
 
 after(async () => {
@@ -156,6 +160,212 @@ test("completion and issue action events display attachments in separate section
     markup.indexOf("completion.jpg") <
       markup.indexOf("Issue attachments")
   );
+});
+
+test("assignment history timeline combines milestones and action events chronologically", () => {
+  const assignment = {
+    id: "assignment-a",
+    worker_name: "Worker A",
+    accepted_at: "2026-12-29T09:00:00Z",
+    started_at: "2026-12-29T11:00:00Z",
+    completed_at: "2026-12-29T13:00:00Z",
+    action_events: [
+      {
+        id: "event-issue",
+        action_type: "ISSUE_REPORTED",
+        comments: "Replacement part is required.",
+        occurred_at: "2026-12-29T10:00:00Z",
+        attachments: [],
+      },
+      {
+        id: "event-rework",
+        action_type: "NEEDS_REWORK",
+        comments: "Please replace the damaged panel.",
+        occurred_at: "2026-12-29T12:00:00Z",
+        attachments: [],
+      },
+    ],
+  };
+  const timeline = buildAssignmentHistoryTimeline(assignment);
+
+  assert.deepEqual(
+    timeline.map((entry) =>
+      entry.kind === "milestone" ? entry.label : entry.event.action_type
+    ),
+    ["Accepted", "ISSUE_REPORTED", "Started", "NEEDS_REWORK", "Completed"]
+  );
+});
+
+test("timeline suppresses duplicate milestones represented by action events", () => {
+  const timeline = buildAssignmentHistoryTimeline({
+    accepted_at: "2026-12-29T09:00:00Z",
+    started_at: "2026-12-29T10:00:00Z",
+    completed_at: "2026-12-29T13:00:00Z",
+    action_events: [
+      { id: "a", action_type: "ACCEPTED", occurred_at: "2026-12-29T09:00:00Z" },
+      { id: "i", action_type: "IN_PROGRESS", occurred_at: "2026-12-29T10:00:00Z" },
+      { id: "c", action_type: "WORK_COMPLETED", occurred_at: "2026-12-29T13:00:00Z" },
+    ],
+  });
+
+  assert.equal(
+    timeline.some((entry) => entry.kind === "milestone"),
+    false
+  );
+});
+
+test("timeline suppresses legacy issue fallback and keeps multiple issue reports", () => {
+  const timeline = buildAssignmentHistoryTimeline({
+    issue_description: "Assignment-level duplicate.",
+    issue_reported_at: "2026-12-29T09:30:00Z",
+    action_events: [
+      {
+        id: "issue-1",
+        action_type: "ISSUE_REPORTED",
+        occurred_at: "2026-12-29T10:00:00Z",
+      },
+      {
+        id: "issue-2",
+        action_type: "ISSUE_REPORTED",
+        occurred_at: "2026-12-29T11:00:00Z",
+      },
+    ],
+  });
+
+  const issues = timeline.filter(
+    (entry) =>
+      entry.kind === "action" &&
+      entry.event.action_type === "ISSUE_REPORTED"
+  );
+  assert.equal(issues.length, 2);
+  assert.equal(
+    timeline.some((entry) => entry.kind === "legacy_issue"),
+    false
+  );
+});
+
+test("timeline renders legacy issue fallback when no issue action event exists", () => {
+  const timeline = buildAssignmentHistoryTimeline({
+    issue_description: "Legacy access problem.",
+    issue_reported_at: "2026-12-29T09:30:00Z",
+    action_events: [],
+  });
+
+  assert.equal(timeline.length, 1);
+  assert.equal(timeline[0].kind, "legacy_issue");
+});
+
+test("timeline preserves original order for equal timestamps", () => {
+  const timeline = buildAssignmentHistoryTimeline({
+    action_events: [
+      {
+        id: "first",
+        action_type: "ISSUE_REPORTED",
+        occurred_at: "2026-12-29T10:00:00Z",
+      },
+      {
+        id: "second",
+        action_type: "ISSUE_REPORTED",
+        occurred_at: "2026-12-29T10:00:00Z",
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    timeline.map((entry) => entry.event.id),
+    ["first", "second"]
+  );
+});
+
+test("timeline places missing and invalid timestamps after valid timestamps", () => {
+  const timeline = buildAssignmentHistoryTimeline({
+    action_events: [
+      {
+        id: "missing",
+        action_type: "ISSUE_REPORTED",
+        occurred_at: null,
+      },
+      {
+        id: "valid",
+        action_type: "WORK_COMPLETED",
+        occurred_at: "2026-12-29T10:00:00Z",
+      },
+      {
+        id: "invalid",
+        action_type: "ISSUE_REPORTED",
+        occurred_at: "not-a-timestamp",
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    timeline.map((entry) => entry.event.id),
+    ["valid", "missing", "invalid"]
+  );
+});
+
+test("timeline issue and completion attachments stay in their event cards", () => {
+  const markup = renderToStaticMarkup(
+    createElement(WorkerAssignmentHistoryTimeline, {
+      complaintId: "complaint-1",
+      assignment: {
+        id: "assignment-a",
+        worker_name: "Worker A",
+        action_events: [
+          {
+            id: "event-complete",
+            action_type: "WORK_COMPLETED",
+            comments: "Repaired the streetlight.",
+            occurred_at: "2026-12-29T10:00:00Z",
+            attachments: [
+              {
+                id: "attachment-complete",
+                original_filename: "completion.jpg",
+                file_size_bytes: 1024,
+              },
+            ],
+          },
+          {
+            id: "event-issue",
+            action_type: "ISSUE_REPORTED",
+            comments: "Replacement part is required.",
+            occurred_at: "2026-12-29T11:00:00Z",
+            attachments: [
+              {
+                id: "attachment-issue",
+                original_filename: "issue.pdf",
+                file_size_bytes: 2048,
+              },
+            ],
+          },
+        ],
+      },
+      token: "admin-test-token",
+      logout() {},
+    })
+  );
+
+  assert.match(markup, /Repaired the streetlight\./);
+  assert.match(markup, /Completion attachments/);
+  assert.match(markup, /completion\.jpg/);
+  assert.match(markup, /Replacement part is required\./);
+  assert.match(markup, /Issue attachments/);
+  assert.match(markup, /issue\.pdf/);
+  assert.ok(markup.indexOf("completion.jpg") < markup.indexOf("Issue attachments"));
+});
+
+test("Worker issue fallback is hidden when an issue action event exists", () => {
+  const markup = renderIssueReport({
+    action_events: [
+      {
+        id: "issue-event",
+        action_type: "ISSUE_REPORTED",
+        occurred_at: "2026-01-05T03:04:05Z",
+      },
+    ],
+  });
+
+  assert.doesNotMatch(markup, /Worker-reported issue/);
 });
 
 test("action events without attachments show an explicit empty state", () => {

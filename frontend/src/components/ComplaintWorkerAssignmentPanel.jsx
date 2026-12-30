@@ -519,19 +519,11 @@ export function DepartmentAdminWorkerAssignmentPanel({
                     {getWorkerAssignmentStatusLabel(assignment.status)}
                   </span>
                 </div>
-                <dl className="mt-3 grid grid-cols-1 gap-2 text-xs text-muted sm:grid-cols-3">
-                  <AssignmentTimestamp label="Accepted" value={assignment.accepted_at} />
-                  <AssignmentTimestamp label="Started" value={assignment.started_at} />
-                  <AssignmentTimestamp label="Completed" value={assignment.completed_at} />
-                </dl>
-                <WorkerActionEvents
+                <WorkerAssignmentHistoryTimeline
                   complaintId={complaint.id}
                   assignment={assignment}
                   token={token}
                   logout={logout}
-                />
-                <WorkerIssueReport
-                  assignment={assignment}
                 />
                 <WorkerReworkAction
                   assignment={assignment}
@@ -568,6 +560,240 @@ export function DepartmentAdminWorkerAssignmentPanel({
         />
       )}
     </section>
+  );
+}
+
+function getValidTimestamp(value) {
+  if (!value) return null;
+  const timestamp = new Date(value).getTime();
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+export function buildAssignmentHistoryTimeline(assignment) {
+  const actionEvents = Array.isArray(assignment.action_events)
+    ? assignment.action_events
+    : [];
+  const actionTypes = new Set(
+    actionEvents
+      .map((event) => event?.action_type)
+      .filter(Boolean)
+  );
+  const entries = [];
+  let originalIndex = 0;
+
+  const milestones = [
+    ["Accepted", assignment.accepted_at, "ACCEPTED"],
+    ["Started", assignment.started_at, "IN_PROGRESS"],
+    ["Completed", assignment.completed_at, "WORK_COMPLETED"],
+  ];
+
+  for (const [label, timestamp, actionType] of milestones) {
+    if (timestamp && !actionTypes.has(actionType)) {
+      entries.push({
+        kind: "milestone",
+        key: `milestone-${actionType}`,
+        label,
+        timestamp,
+        originalIndex: originalIndex++,
+      });
+    }
+  }
+
+  actionEvents.forEach((event, eventIndex) => {
+    entries.push({
+      kind: "action",
+      key: event.id || `action-${eventIndex}`,
+      event,
+      timestamp: event.occurred_at,
+      originalIndex: originalIndex++,
+    });
+  });
+
+  if (
+    assignment.issue_description &&
+    !actionTypes.has("ISSUE_REPORTED")
+  ) {
+    entries.push({
+      kind: "legacy_issue",
+      key: "legacy-issue",
+      timestamp: assignment.issue_reported_at,
+      originalIndex: originalIndex++,
+    });
+  }
+
+  return [...entries].sort((left, right) => {
+    const leftTimestamp = getValidTimestamp(left.timestamp);
+    const rightTimestamp = getValidTimestamp(right.timestamp);
+
+    if (leftTimestamp !== null && rightTimestamp !== null) {
+      if (leftTimestamp !== rightTimestamp) {
+        return leftTimestamp - rightTimestamp;
+      }
+      return left.originalIndex - right.originalIndex;
+    }
+    if (leftTimestamp !== null) return -1;
+    if (rightTimestamp !== null) return 1;
+    return left.originalIndex - right.originalIndex;
+  });
+}
+
+export function WorkerAssignmentHistoryTimeline({
+  complaintId,
+  assignment,
+  token,
+  logout,
+}) {
+  const [downloadingId, setDownloadingId] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+  const entries = buildAssignmentHistoryTimeline(assignment);
+
+  async function downloadAttachment(attachment) {
+    setDownloadingId(attachment.id);
+    setDownloadError("");
+    try {
+      const blob = await downloadComplaintWorkerAssignmentAttachment(
+        token,
+        complaintId,
+        assignment.id,
+        attachment.id
+      );
+      const objectUrl = URL.createObjectURL(blob);
+      let link;
+      try {
+        link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = attachment.original_filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        link.click();
+      } finally {
+        if (link) link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      }
+    } catch (requestError) {
+      if (
+        requestError.status === 401 ||
+        requestError.message === "UNAUTHORIZED"
+      ) {
+        logout();
+      }
+      setDownloadError(
+        getWorkerManagementErrorMessage(
+          requestError,
+          "Unable to download this attachment."
+        )
+      );
+    } finally {
+      setDownloadingId("");
+    }
+  }
+
+  if (entries.length === 0) return null;
+
+  return (
+    <div className="mt-3 space-y-3">
+      {entries.map((entry) => {
+        if (entry.kind === "milestone") {
+          return (
+            <dl
+              key={entry.key}
+              className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-muted dark:bg-slate-900/40"
+            >
+              <div>
+                <dt>{entry.label}</dt>
+                <dd className="mt-0.5 text-body">
+                  {formatTimestamp(entry.timestamp)}
+                </dd>
+              </div>
+            </dl>
+          );
+        }
+
+        if (entry.kind === "legacy_issue") {
+          return (
+            <div
+              key={entry.key}
+              className="rounded-lg border border-rose-200 bg-rose-50/70 p-3 text-sm text-rose-950 dark:border-rose-900/60 dark:bg-rose-950/20 dark:text-rose-100"
+            >
+              <h5 className="font-semibold">Worker-reported issue</h5>
+              {assignment.issue_reported_at && (
+                <p className="mt-1 text-xs">
+                  Reported {formatTimestamp(assignment.issue_reported_at)}
+                </p>
+              )}
+              <p className="mt-2 whitespace-pre-wrap">
+                {assignment.issue_description}
+              </p>
+            </div>
+          );
+        }
+
+        const event = entry.event;
+        return (
+          <div
+            key={entry.key}
+            className={
+              event.action_type === "WORK_COMPLETED"
+                ? "rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-sm dark:border-emerald-900/60 dark:bg-emerald-950/20"
+                : "rounded-lg border border-rose-200 bg-rose-50/70 p-3 text-sm dark:border-rose-900/60 dark:bg-rose-950/20"
+            }
+          >
+            <h5 className="font-semibold text-ink">
+              {event.action_type === "WORK_COMPLETED"
+                ? "Work submission"
+                : "Issue report"}
+            </h5>
+            <p className="mt-1 text-xs text-muted">
+              Worker {assignment.worker_name} · {formatTimestamp(event.occurred_at)}
+            </p>
+            {event.comments && (
+              <p className="mt-2 whitespace-pre-wrap text-body">
+                {event.comments}
+              </p>
+            )}
+            {event.attachments?.length > 0 && (
+              <div className="mt-2">
+                <h6 className="text-xs font-semibold text-ink">
+                  {event.action_type === "WORK_COMPLETED"
+                    ? "Completion attachments"
+                    : "Issue attachments"}
+                </h6>
+                <ul className="mt-1 space-y-1">
+                  {event.attachments.map((attachment) => (
+                    <li
+                      key={attachment.id}
+                      className="flex items-center justify-between gap-2"
+                    >
+                      <span className="break-all text-xs text-muted">
+                        {attachment.original_filename} · {formatFileSize(attachment.file_size_bytes)}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Download ${attachment.original_filename}`}
+                        disabled={Boolean(downloadingId)}
+                        onClick={() => void downloadAttachment(attachment)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-line px-2 py-1 text-xs font-semibold text-body disabled:opacity-50"
+                      >
+                        <Download className="h-3 w-3" aria-hidden="true" />
+                        {downloadingId === attachment.id ? "Downloading..." : "Download"}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {(!event.attachments || event.attachments.length === 0) && (
+              <p className="mt-2 text-xs text-muted">No attachments uploaded</p>
+            )}
+          </div>
+        );
+      })}
+      {downloadError && (
+        <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+          {downloadError}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -698,6 +924,11 @@ export function WorkerIssueReport({
   assignment,
 }) {
   if (!assignment.issue_description) return null;
+  const hasIssueActionEvent = Array.isArray(assignment.action_events)
+    && assignment.action_events.some(
+      (event) => event?.action_type === "ISSUE_REPORTED"
+    );
+  if (hasIssueActionEvent) return null;
 
   return (
     <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50/70 p-3 text-sm text-rose-950 dark:border-rose-900/60 dark:bg-rose-950/20 dark:text-rose-100">
