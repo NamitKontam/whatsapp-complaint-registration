@@ -460,3 +460,66 @@ test("login with no requested complaint keeps the default root behavior", async 
   assert.equal(dom.window.location.pathname, "/");
   await unmountApp();
 });
+
+test("logging in as an Admin after a Super Admin logout returns to the dashboard", async () => {
+  let currentRole = "SUPER_ADMIN";
+  const fetchMock = async (input, options) => {
+    const path = new URL(input, "http://localhost").pathname;
+    if (path === "/api/admin/auth/me") {
+      return jsonResponse({
+        id: "admin-1",
+        name: currentRole === "ADMIN" ? "Department Admin" : "Super Admin",
+        role: currentRole,
+        is_active: true,
+      });
+    }
+    if (path === "/api/admin/auth/logout") {
+      return jsonResponse({ message: "Logged out" });
+    }
+    if (path === "/api/admin/auth/login") {
+      currentRole = "ADMIN";
+      return jsonResponse({ access_token: "admin-access" });
+    }
+    return defaultFetch()(input, options);
+  };
+  await mountApp(fetchMock, "/admin-management", "super-admin-token");
+
+  const logoutButton = container.querySelector(
+    'button[aria-label="Logout"]'
+  );
+  assert.ok(logoutButton);
+  await act(async () => logoutButton.click());
+  await flushReact();
+  const dialog = document.querySelector('[role="dialog"]');
+  const confirmButton = Array.from(dialog.querySelectorAll("button")).find(
+    (button) => button.textContent.trim() === "Log out"
+  );
+  await act(async () => confirmButton.click());
+  await flushReact();
+
+  assert.match(container.textContent, /Admin Login/);
+  assert.equal(dom.window.location.pathname, "/admin-management");
+
+  const email = container.querySelector('input[type="email"]');
+  const password = container.querySelector('input[type="password"]');
+  const form = container.querySelector("form");
+  const setValue = Object.getOwnPropertyDescriptor(
+    dom.window.HTMLInputElement.prototype,
+    "value"
+  ).set;
+  await act(async () => {
+    setValue.call(email, "admin@example.com");
+    email.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    setValue.call(password, "password");
+    password.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    form.dispatchEvent(
+      new dom.window.Event("submit", { bubbles: true, cancelable: true })
+    );
+  });
+  await flushReact();
+
+  assert.equal(dom.window.location.pathname, "/");
+  assert.match(container.textContent, /Dashboard Overview/);
+  assert.doesNotMatch(container.textContent, /Access denied/);
+  await unmountApp();
+});

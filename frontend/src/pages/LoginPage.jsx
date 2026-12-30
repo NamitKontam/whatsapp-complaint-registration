@@ -23,7 +23,7 @@ export default function LoginPage() {
         location.pathname,
         location.search
       );
-      if (target) navigate(target, { replace: true });
+      navigate(target || "/", { replace: true });
     } catch (err) {
       setError(err.message || "Login failed");
     } finally {
