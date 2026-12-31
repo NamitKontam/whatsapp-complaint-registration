@@ -124,6 +124,20 @@ test("Worker management errors preserve safe backend conflict and validation det
   );
 });
 
+test("Worker rework reports a clear error when the portal URL is not configured", () => {
+  assert.equal(
+    getWorkerManagementErrorMessage({
+      status: 503,
+      detail: "Worker Portal URL is not configured",
+    }),
+    "Worker Portal URL is not configured. Contact your administrator before requesting rework."
+  );
+  assert.equal(
+    getWorkerManagementErrorMessage({ status: 503, detail: "Other failure" }),
+    "The Worker service is temporarily unavailable. Please try again."
+  );
+});
+
 test("assignment choices require classified, active-work complaints", () => {
   assert.equal(
     getWorkerAssignmentAvailability({

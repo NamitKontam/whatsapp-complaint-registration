@@ -455,6 +455,7 @@ test("Request Rework dialog validates reason and defaults to the current Worker"
             id: "worker-a",
             name: "Worker A",
             phone_number: "+100000000",
+            email: "worker-a@example.com",
             department_id: "department-a",
             is_active: true,
           },
@@ -462,6 +463,7 @@ test("Request Rework dialog validates reason and defaults to the current Worker"
             id: "worker-b",
             name: "Worker B",
             phone_number: "+100000001",
+            email: "worker-b@example.com",
             department_id: "department-a",
             is_active: true,
           },
@@ -509,6 +511,16 @@ test("Request Rework dialog validates reason and defaults to the current Worker"
       ),
       false
     );
+    assert.equal(
+      Array.from(select.options).find((option) => option.value === "worker-a")
+        .disabled,
+      false
+    );
+    assert.equal(
+      Array.from(select.options).find((option) => option.value === "worker-b")
+        .disabled,
+      false
+    );
 
     const textareaSetter = Object.getOwnPropertyDescriptor(
       dom.window.HTMLTextAreaElement.prototype,
@@ -542,6 +554,156 @@ test("Request Rework dialog validates reason and defaults to the current Worker"
     assert.deepEqual(submissions, [
       { reason: "Recheck the installation", workerId: "worker-b" },
     ]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+test("rework dialog keeps email-less Workers visible but disabled", async () => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const submissions = [];
+  await act(async () => {
+    root.render(
+      createElement(RequestReworkDialog, {
+        assignment: {
+          id: "assignment-a",
+          worker_id: "worker-null-email",
+          department_id: "department-a",
+        },
+        workers: [
+          {
+            id: "worker-null-email",
+            name: "Null Email",
+            phone_number: "+100000010",
+            email: null,
+            department_id: "department-a",
+            is_active: true,
+          },
+          {
+            id: "worker-undefined-email",
+            name: "Undefined Email",
+            phone_number: "+100000011",
+            department_id: "department-a",
+            is_active: true,
+          },
+          {
+            id: "worker-blank-email",
+            name: "Blank Email",
+            phone_number: "+100000012",
+            email: "   ",
+            department_id: "department-a",
+            is_active: true,
+          },
+          {
+            id: "worker-valid-email",
+            name: "Valid Email",
+            phone_number: "+100000013",
+            email: "valid@example.com",
+            department_id: "department-a",
+            is_active: true,
+          },
+        ],
+        saving: false,
+        onCancel() {},
+        onSubmit(reason, workerId) {
+          submissions.push({ reason, workerId });
+        },
+      })
+    );
+  });
+
+  try {
+    await flushReact();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    const select = dialog.querySelector("select");
+    for (const id of [
+      "worker-null-email",
+      "worker-undefined-email",
+      "worker-blank-email",
+    ]) {
+      const option = Array.from(select.options).find((item) => item.value === id);
+      assert.ok(option);
+      assert.equal(option.disabled, true);
+      assert.match(option.textContent, /Email required for rework notification/);
+    }
+    const validOption = Array.from(select.options).find(
+      (item) => item.value === "worker-valid-email"
+    );
+    assert.ok(validOption);
+    assert.equal(validOption.disabled, false);
+    assert.equal(select.value, "");
+
+    await act(async () => {
+      select.value = "worker-valid-email";
+      select.dispatchEvent(
+        new dom.window.Event("change", { bubbles: true })
+      );
+    });
+    assert.equal(select.value, "worker-valid-email");
+
+    const textarea = dialog.querySelector('textarea[aria-label="Rework reason"]');
+    const textareaSetter = Object.getOwnPropertyDescriptor(
+      dom.window.HTMLTextAreaElement.prototype,
+      "value"
+    ).set;
+    await act(async () => {
+      textareaSetter.call(textarea, "Please correct the installation");
+      textarea.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      dialog.querySelector('button[type="submit"]').click();
+    });
+    assert.deepEqual(submissions, [
+      {
+        reason: "Please correct the installation",
+        workerId: "worker-valid-email",
+      },
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+test("rework dialog explains when no department Worker has an email", async () => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(
+      createElement(RequestReworkDialog, {
+        assignment: {
+          id: "assignment-a",
+          worker_id: "worker-a",
+          department_id: "department-a",
+        },
+        workers: [
+          {
+            id: "worker-a",
+            name: "Worker A",
+            email: null,
+            department_id: "department-a",
+            is_active: true,
+          },
+        ],
+        saving: false,
+        onCancel() {},
+        onSubmit() {},
+      })
+    );
+  });
+
+  try {
+    await flushReact();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    assert.match(
+      dialog.textContent,
+      /Rework requires an active Worker in this department with an email address/
+    );
+    assert.equal(dialog.querySelector('option[value="worker-a"]').disabled, true);
   } finally {
     await act(async () => root.unmount());
     container.remove();

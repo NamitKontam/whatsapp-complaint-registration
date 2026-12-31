@@ -276,6 +276,11 @@ export default function WorkerAssignmentDetailPage() {
   const canReportIssue =
     assignment?.is_current &&
     ["ASSIGNED", "ACCEPTED", "IN_PROGRESS"].includes(currentStatus);
+  const reworkReason =
+    typeof assignment?.rework_reason === "string"
+      ? assignment.rework_reason.trim()
+      : "";
+  const hasReworkInstructions = reworkReason.length > 0;
 
   return (
     <section>
@@ -366,6 +371,36 @@ export default function WorkerAssignmentDetailPage() {
                 </p>
               )}
             </div>
+
+            {hasReworkInstructions && (
+              <aside
+                aria-labelledby="rework-instructions-title"
+                className={`border-b p-5 sm:p-7 ${
+                  currentStatus === "NEEDS_REWORK"
+                    ? "border-orange-300 bg-orange-50 text-orange-950 dark:border-orange-800 dark:bg-orange-950/30 dark:text-orange-100"
+                    : "border-amber-200 bg-amber-50/70 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/20 dark:text-amber-100"
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <h2
+                    id="rework-instructions-title"
+                    className="text-sm font-bold"
+                  >
+                    {currentStatus === "NEEDS_REWORK"
+                      ? "Action required: rework instructions"
+                      : "Rework instructions"}
+                  </h2>
+                  {assignment.rework_requested_at && (
+                    <p className="text-xs">
+                      Requested {formatWorkerDate(assignment.rework_requested_at)}
+                    </p>
+                  )}
+                </div>
+                <p className="mt-2 whitespace-pre-wrap text-sm leading-6">
+                  {reworkReason}
+                </p>
+              </aside>
+            )}
 
             <div className="grid gap-0 border-b border-line sm:grid-cols-2 sm:divide-x sm:divide-line">
               <div className="p-5 sm:p-7">

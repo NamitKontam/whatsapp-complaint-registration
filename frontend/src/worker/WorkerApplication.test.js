@@ -9,6 +9,7 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
+import { formatWorkerDate } from "./workerStatus.js";
 import { createServer } from "vite";
 
 let server;
@@ -69,6 +70,8 @@ function assignment(overrides = {}) {
     completed_at: null,
     issue_reported_at: null,
     issue_description: null,
+    rework_reason: null,
+    rework_requested_at: null,
     created_at: "2026-01-02T03:04:05Z",
     updated_at: "2026-01-02T03:04:05Z",
     complaint_id: "complaint-1",
@@ -1800,6 +1803,75 @@ test("Worker can resume an assignment after Admin requests rework", async () => 
   ]);
   assert.match(container.textContent, /Work started/);
   await unmount();
+});
+
+test("Worker sees rework instructions and request time while rework is needed", async () => {
+  dom.window.sessionStorage.clear();
+  const requestedAt = "2026-01-03T03:04:05Z";
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(input, "http://localhost");
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return jsonResponse(
+        assignment({
+          status: "NEEDS_REWORK",
+          rework_reason: "Replace the damaged connector and attach a photo.",
+          rework_requested_at: requestedAt,
+        })
+      );
+    }
+    calls.push({ path: url.pathname, method });
+    return jsonResponse(
+      assignment({ status: "IN_PROGRESS", started_at: requestedAt })
+    );
+  };
+
+  await render(createDetailHarness());
+  await flushReact();
+
+  assert.match(container.textContent, /Action required: rework instructions/);
+  assert.match(
+    container.textContent,
+    /Replace the damaged connector and attach a photo\./
+  );
+  assert.ok(
+    container.textContent.includes(`Requested ${formatWorkerDate(requestedAt)}`)
+  );
+
+  const resumeButton = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent.includes("Resume work")
+  );
+  assert.ok(resumeButton);
+  await act(async () => resumeButton.click());
+  await flushReact();
+  assert.deepEqual(calls, [
+    {
+      path: "/api/worker/assignments/assignment-1/start",
+      method: "PATCH",
+    },
+  ]);
+  await unmount();
+});
+
+test("Worker rework instructions are omitted when the reason is missing or blank", async () => {
+  for (const reworkReason of [null, "   "]) {
+    dom.window.sessionStorage.clear();
+    globalThis.fetch = async () =>
+      jsonResponse(
+        assignment({
+          status: "NEEDS_REWORK",
+          rework_reason: reworkReason,
+          rework_requested_at: "2026-01-03T03:04:05Z",
+        })
+      );
+
+    await render(createDetailHarness());
+    await flushReact();
+    assert.doesNotMatch(container.textContent, /rework instructions/i);
+    assert.match(container.textContent, /Resume work/);
+    await unmount();
+  }
 });
 
 test("issue reporting trims a valid reason and rejects whitespace-only input", async () => {

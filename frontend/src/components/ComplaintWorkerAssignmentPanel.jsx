@@ -983,10 +983,13 @@ export function RequestReworkDialog({
       worker.is_active === true &&
       worker.department_id === assignment?.department_id
   );
+  const workersWithEmail = eligibleWorkers.filter(
+    (worker) => typeof worker.email === "string" && worker.email.trim().length > 0
+  );
   const [workerId, setWorkerId] = useState(
-    eligibleWorkers.some((worker) => worker.id === assignment?.worker_id)
+    workersWithEmail.some((worker) => worker.id === assignment?.worker_id)
       ? assignment.worker_id
-      : eligibleWorkers[0]?.id || ""
+      : ""
   );
   const [reasonError, setReasonError] = useState("");
   const submitButtonRef = useRef(null);
@@ -998,12 +1001,15 @@ export function RequestReworkDialog({
         worker.is_active === true &&
         worker.department_id === assignment?.department_id
     );
+    const nextWorkersWithEmail = nextEligibleWorkers.filter(
+      (worker) => typeof worker.email === "string" && worker.email.trim().length > 0
+    );
     setWorkerId(
-      nextEligibleWorkers.some(
+      nextWorkersWithEmail.some(
         (worker) => worker.id === assignment?.worker_id
       )
         ? assignment.worker_id
-        : nextEligibleWorkers[0]?.id || ""
+        : ""
     );
     setReasonError("");
   }, [assignment?.id, assignment?.worker_id, assignment?.department_id, workers]);
@@ -1086,15 +1092,32 @@ export function RequestReworkDialog({
               required
               className="w-full rounded-lg border border-line bg-white px-3 py-2.5 text-sm text-ink outline-none focus:border-wa-green focus:ring-4 focus:ring-wa-green/25 disabled:opacity-60 dark:bg-[#182229]"
             >
+              <option value="">Select a Worker</option>
               {workerOptions.map((worker) => (
-                <option key={worker.id} value={worker.id}>
+                <option
+                  key={worker.id}
+                  value={worker.id}
+                  disabled={
+                    typeof worker.email !== "string" ||
+                    worker.email.trim().length === 0
+                  }
+                >
                   {worker.name} · {worker.phone_number}
                   {worker.id === assignment.worker_id
                     ? " (currently assigned)"
                     : ""}
+                  {typeof worker.email !== "string" ||
+                  worker.email.trim().length === 0
+                    ? " — Email required for rework notification."
+                    : ""}
                 </option>
               ))}
             </select>
+            {workersWithEmail.length === 0 && (
+              <p className="mt-2 text-xs text-amber-800 dark:text-amber-200">
+                Rework requires an active Worker in this department with an email address.
+              </p>
+            )}
           </label>
 
           {error && (

@@ -67,6 +67,12 @@ export function getWorkerManagementErrorMessage(
   ) {
     return "Worker invitation delivery is not configured. Configure an approved WhatsApp invitation template before granting consent.";
   }
+  if (
+    error?.status === 503 &&
+    error.detail === "Worker Portal URL is not configured"
+  ) {
+    return "Worker Portal URL is not configured. Contact your administrator before requesting rework.";
+  }
   if (error?.status >= 500) {
     return "The Worker service is temporarily unavailable. Please try again.";
   }
