@@ -609,6 +609,21 @@ export function buildAssignmentHistoryTimeline(assignment) {
     });
   });
 
+  const reworkReason =
+    typeof assignment.rework_reason === "string"
+      ? assignment.rework_reason.trim()
+      : "";
+  if (reworkReason) {
+    entries.push({
+      kind: "rework",
+      key: "admin-rework",
+      label: "Admin requested rework",
+      description: reworkReason,
+      timestamp: assignment.rework_requested_at,
+      originalIndex: originalIndex++,
+    });
+  }
+
   if (
     assignment.issue_description &&
     !actionTypes.has("ISSUE_REPORTED")
@@ -724,6 +739,23 @@ export function WorkerAssignmentHistoryTimeline({
               <p className="mt-2 whitespace-pre-wrap">
                 {assignment.issue_description}
               </p>
+            </div>
+          );
+        }
+
+        if (entry.kind === "rework") {
+          return (
+            <div
+              key={entry.key}
+              className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/20 dark:text-amber-100"
+            >
+              <h5 className="font-semibold">{entry.label}</h5>
+              {entry.timestamp && (
+                <p className="mt-1 text-xs">
+                  Requested {formatTimestamp(entry.timestamp)}
+                </p>
+              )}
+              <p className="mt-2 whitespace-pre-wrap">{entry.description}</p>
             </div>
           );
         }

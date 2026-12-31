@@ -169,6 +169,8 @@ test("assignment history timeline combines milestones and action events chronolo
     accepted_at: "2026-12-29T09:00:00Z",
     started_at: "2026-12-29T11:00:00Z",
     completed_at: "2026-12-29T13:00:00Z",
+    rework_reason: "  Please replace the damaged panel.  ",
+    rework_requested_at: "2026-12-29T12:00:00Z",
     action_events: [
       {
         id: "event-issue",
@@ -177,23 +179,109 @@ test("assignment history timeline combines milestones and action events chronolo
         occurred_at: "2026-12-29T10:00:00Z",
         attachments: [],
       },
-      {
-        id: "event-rework",
-        action_type: "NEEDS_REWORK",
-        comments: "Please replace the damaged panel.",
-        occurred_at: "2026-12-29T12:00:00Z",
-        attachments: [],
-      },
     ],
   };
   const timeline = buildAssignmentHistoryTimeline(assignment);
 
   assert.deepEqual(
     timeline.map((entry) =>
-      entry.kind === "milestone" ? entry.label : entry.event.action_type
+      entry.kind === "milestone" || entry.kind === "rework"
+        ? entry.label
+        : entry.event.action_type
     ),
-    ["Accepted", "ISSUE_REPORTED", "Started", "NEEDS_REWORK", "Completed"]
+    [
+      "Accepted",
+      "ISSUE_REPORTED",
+      "Started",
+      "Admin requested rework",
+      "Completed",
+    ]
   );
+  const reworkEntries = timeline.filter((entry) => entry.kind === "rework");
+  assert.equal(reworkEntries.length, 1);
+  assert.equal(
+    reworkEntries[0].description,
+    "Please replace the damaged panel."
+  );
+  assert.equal(reworkEntries[0].timestamp, "2026-12-29T12:00:00Z");
+});
+
+test("timeline keeps Admin rework reason when its timestamp is missing", () => {
+  const timeline = buildAssignmentHistoryTimeline({
+    rework_reason: "  Check the final measurement.  ",
+    rework_requested_at: null,
+    action_events: [],
+  });
+
+  assert.equal(timeline.length, 1);
+  assert.equal(timeline[0].kind, "rework");
+  assert.equal(timeline[0].description, "Check the final measurement.");
+  assert.equal(timeline[0].timestamp, null);
+});
+
+test("timeline omits Admin rework for blank or missing reasons", () => {
+  for (const reworkReason of ["", "   ", null, undefined]) {
+    const timeline = buildAssignmentHistoryTimeline({
+      rework_reason: reworkReason,
+      rework_requested_at: "2026-12-29T12:00:00Z",
+      action_events: [],
+    });
+
+    assert.equal(timeline.some((entry) => entry.kind === "rework"), false);
+  }
+});
+
+test("multiple Worker action events produce only one Admin rework entry", () => {
+  const timeline = buildAssignmentHistoryTimeline({
+    rework_reason: "Correct the final section.",
+    rework_requested_at: "2026-12-29T11:30:00Z",
+    action_events: [
+      {
+        id: "issue-a",
+        action_type: "ISSUE_REPORTED",
+        occurred_at: "2026-12-29T10:00:00Z",
+      },
+      {
+        id: "completed-a",
+        action_type: "WORK_COMPLETED",
+        occurred_at: "2026-12-29T11:00:00Z",
+      },
+      {
+        id: "issue-b",
+        action_type: "ISSUE_REPORTED",
+        occurred_at: "2026-12-29T12:00:00Z",
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    timeline.map((entry) =>
+      entry.kind === "rework" ? entry.label : entry.event.action_type
+    ),
+    ["ISSUE_REPORTED", "WORK_COMPLETED", "Admin requested rework", "ISSUE_REPORTED"]
+  );
+  assert.equal(timeline.filter((entry) => entry.kind === "rework").length, 1);
+});
+
+test("Admin rework timeline entry renders distinctly with its reason and timestamp", () => {
+  const markup = renderToStaticMarkup(
+    createElement(WorkerAssignmentHistoryTimeline, {
+      complaintId: "complaint-1",
+      assignment: {
+        id: "assignment-a",
+        worker_name: "Worker A",
+        rework_reason: "  Replace the damaged connector.  ",
+        rework_requested_at: "2026-12-29T12:00:00Z",
+        action_events: [],
+      },
+      token: "admin-test-token",
+      logout() {},
+    })
+  );
+
+  assert.equal((markup.match(/Admin requested rework/g) || []).length, 1);
+  assert.match(markup, /Replace the damaged connector\./);
+  assert.match(markup, /Requested/);
 });
 
 test("timeline suppresses duplicate milestones represented by action events", () => {
